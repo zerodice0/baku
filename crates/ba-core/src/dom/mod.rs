@@ -723,6 +723,7 @@ impl Drop for ModalPhase {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LocalEditKind {
+    Frame,
     Transform,
     Pose,
     ObjectName,
@@ -733,7 +734,7 @@ enum LocalEditKind {
     Material,
 }
 
-/// Edits in a single dependency domain since the last evaluated revision.
+/// Proven local changes since the last evaluated revision.
 #[derive(Clone)]
 struct LocalEdits {
     kind: LocalEditKind,
@@ -743,6 +744,9 @@ struct LocalEdits {
     pose_channels: im::HashMap<u64, im::HashSet<u64>>,
     /// Modifier stacks dirtied independently of their source mesh ID.
     modifiers: im::HashSet<u64>,
+    applied_modifiers: im::HashSet<u64>,
+    keyframes: im::HashSet<u64>,
+    frame_changed: bool,
     meshes: im::HashSet<u64>,
     material_owners: im::HashSet<u64>,
     links: im::Vector<(u64, u64, bool)>,
@@ -751,17 +755,31 @@ struct LocalEdits {
     bases: im::Vector<(u64, u64, bool)>,
 }
 
+impl LocalEdits {
+    fn new(kind: LocalEditKind, base: u64, plain_mesh_basis: bool) -> Self {
+        Self {
+            kind, base, plain_mesh_basis,
+            owners: im::HashSet::new(), pose_channels: im::HashMap::new(),
+            modifiers: im::HashSet::new(), applied_modifiers: im::HashSet::new(),
+            keyframes: im::HashSet::new(), frame_changed: kind == LocalEditKind::Frame,
+            meshes: im::HashSet::new(), material_owners: im::HashSet::new(), links: im::Vector::new(),
+            child_links: im::Vector::new(), bases: im::Vector::new(),
+        }
+    }
+}
+
 impl LocalEditKind {
     fn merge(self, next: Self) -> Option<Self> {
-        if self == next {
+        if self == next || next == Self::Frame {
             return Some(self);
+        }
+        if self == Self::Frame {
+            return Some(next);
         }
         if matches!((self, next), (Self::Transform, Self::LocalAnimation) | (Self::LocalAnimation, Self::Transform)) {
             return Some(Self::LocalAnimation);
         }
-        let structural = |kind| matches!(kind, Self::Transform | Self::ObjectName | Self::ObjectStructure | Self::LocalModifier);
-        ((structural(self) || self == Self::Material) && (structural(next) || next == Self::Material))
-            .then_some(Self::ObjectStructure)
+        (self != Self::Pose && next != Self::Pose).then_some(Self::ObjectStructure)
     }
 }
 
@@ -1592,10 +1610,15 @@ impl Document {
         if !preserve_plan_rev {
             self.transform_original_matrices = None;
         }
-        let base = (!self.dirty || self.lazy.flushed.get().is_some()
-            || (self.plain_mesh_validated && self.mesh_rows.is_none())).then_some(self.plan_rev);
+        let evaluated_basis = !self.dirty || self.lazy.flushed.get().is_some();
+        let base = (evaluated_basis || (self.plain_mesh_validated && self.mesh_rows.is_none()))
+            .then_some(self.plan_rev);
         let keys = || finished.added.iter().chain(&finished.deleted).chain(&finished.changed_keys);
-        let kind = if preserve_plan_rev || (base.is_none() && self.local_edits.is_none()) {
+        let kind = if base.is_none() && self.local_edits.is_none() {
+            None
+        } else if frame_only && !metadata_only {
+            Some(LocalEditKind::Frame)
+        } else if preserve_plan_rev {
             None
         } else if finished.object_transforms_only {
             Some(LocalEditKind::Transform)
@@ -1763,21 +1786,17 @@ impl Document {
         }
 
         if let Some(kind) = kind {
-            if let Some(base) = base {
-                self.local_edits = Some(LocalEdits {
-                    kind, base, plain_mesh_basis,
-                    owners: im::HashSet::new(), pose_channels: im::HashMap::new(),
-                    modifiers: im::HashSet::new(), meshes: im::HashSet::new(),
-                    material_owners: im::HashSet::new(), links: im::Vector::new(),
-                    child_links: im::Vector::new(), bases: im::Vector::new(),
-                });
+            if let Some(base) = base.filter(|_| self.local_edits.is_none() || evaluated_basis) {
+                self.local_edits = Some(LocalEdits::new(kind, base, plain_mesh_basis));
             }
             self.local_edits = self.local_edits.take().and_then(|mut edits| {
                 edits.kind = edits.kind.merge(kind)?;
                 Some(edits)
             });
             if let Some(edits) = &mut self.local_edits {
-                if let Some((owners, meshes)) = finished.plain_objects {
+                if kind == LocalEditKind::Frame {
+                    edits.frame_changed = true;
+                } else if let Some((owners, meshes)) = finished.plain_objects {
                     edits.owners.extend(owners);
                     edits.meshes.extend(meshes);
                     edits.links.extend(finished.ops.iter().filter_map(|op| match *op {
@@ -2020,15 +2039,20 @@ impl Document {
             doc.external_reads = doc.eval_cache.external_reads(external_start);
             return Ok(doc);
         }
-        if !tracking_pending && !stretch_pending && !doc.tracking_writeback
-            && let Some((sidecar, graph)) = self.lower_local_journal(confined)?
-        {
-            doc.file = sidecar;
-            doc.graph = graph;
-            doc.external_reads = doc.eval_cache.external_reads(external_start);
-            return Ok(doc);
+        let mut local_frame_basis = false;
+        if !tracking_pending && !stretch_pending && !doc.tracking_writeback {
+            match self.lower_local_journal(confined)? {
+                eval::LocalLowering::Current(sidecar, graph) => {
+                    doc.file = sidecar;
+                    doc.graph = graph;
+                    doc.external_reads = doc.eval_cache.external_reads(external_start);
+                    return Ok(doc);
+                }
+                eval::LocalLowering::PreviousFrame => local_frame_basis = true,
+                eval::LocalLowering::Unavailable => {}
+            }
         }
-        if refresh && !confined {
+        if refresh && !confined && !local_frame_basis {
             self.eval_cache.clear();
         }
         crate::blend_bridge::with_denoise_use_gpu_override(self.denoise_use_gpu_override, || -> Result<()> {
@@ -2107,49 +2131,14 @@ impl Document {
         doc.external_reads = doc.eval_cache.external_reads(external_start);
         Ok(doc)
     }
-    fn lower_local_journal(&self, confined: bool) -> Result<Option<(Arc<crate::blend_bridge::BlendSidecar>, Arc<Snapshot>)>> {
-        let Some(edits) = &self.local_edits else { return Ok(None); };
-        if !self.stacks.is_empty() || confined && (self.external_reads || !matches!(edits.kind,
+    fn lower_local_journal(&self, confined: bool) -> Result<eval::LocalLowering> {
+        let Some(edits) = &self.local_edits else { return Ok(eval::LocalLowering::Unavailable); };
+        if !self.stacks.is_empty() || confined && (edits.frame_changed || self.external_reads || !matches!(edits.kind,
             LocalEditKind::Transform | LocalEditKind::Pose | LocalEditKind::LocalAnimation | LocalEditKind::ObjectName))
         {
-            return Ok(None);
+            return Ok(eval::LocalLowering::Unavailable);
         }
         eval::lower_local_edits(&self.file, &self.path, &self.eval_cache, self.plan_rev, edits)
-    }
-
-    /// Structural edits validated at the command boundary can install their
-    /// exact local snapshot instead of scanning the topology for deferral.
-    fn validate_local_structure(&self) -> Result<Option<Document>> {
-        if !self.local_edits.as_ref().is_some_and(|edits| matches!(
-            edits.kind, LocalEditKind::ObjectStructure | LocalEditKind::ApplyModifier
-        )) || self.mesh_rows.is_some() || self.pending_frame.is_some() || self.pending_bind.is_some()
-            || !self.pending_studio_props.is_empty() || !self.pending_writes.is_empty()
-            || self.tracking_result().is_some()
-            || rig_constraints::tracking_has_pending(self.blend())
-            || self.stretch_unmeasured && rig_constraints::stretch_has_pending(self.blend())
-        {
-            return Ok(None);
-        }
-        if let Some(doc) = self.lazy.flushed.get() {
-            return Ok(Some((**doc).clone()));
-        }
-        let external_start = crate::blend_bridge::eval::external_touches();
-        let Some((file, graph)) = self.lower_local_journal(crate::blend_bridge::external_reads_confined())?
-        else { return Ok(None) };
-        let mut doc = self.clone();
-        doc.file = file;
-        doc.graph = graph;
-        doc.lazy = Arc::new(LazyDoc::default());
-        doc.dirty = false;
-        doc.validate_library_geometry = false;
-        doc.evaluated = None;
-        doc.local_edits = None;
-        doc.plain_mesh_validated &= doc.mesh_rows.is_none() && doc.mesh_topology.is_none();
-        doc.mesh_rows = None;
-        doc.mesh_topology = None;
-        doc.object_ids = Arc::new(OnceLock::new());
-        doc.external_reads = self.eval_cache.external_reads(external_start);
-        Ok(Some(doc))
     }
 
     fn evaluation(&self) -> Result<&Document> {
@@ -3218,54 +3207,105 @@ impl NativeEngine {
             return None;
         }
         let mut edits = if !self.doc.dirty || self.doc.lazy.flushed.get().is_some() {
-            LocalEdits {
-                kind: LocalEditKind::LocalAnimation,
-                base: self.doc.plan_rev,
-                plain_mesh_basis: false,
-                owners: im::HashSet::new(),
-                pose_channels: im::HashMap::new(),
-                modifiers: im::HashSet::new(),
-                meshes: im::HashSet::new(),
-                material_owners: im::HashSet::new(),
-                links: im::Vector::new(),
-                child_links: im::Vector::new(),
-                bases: im::Vector::new(),
-            }
+            LocalEdits::new(LocalEditKind::LocalAnimation, self.doc.plan_rev, false)
         } else {
             self.doc.local_edits.as_ref()?.clone()
         };
         edits.kind = edits.kind.merge(LocalEditKind::LocalAnimation)?;
         edits.owners.insert(object.old());
+        edits.keyframes.insert(object.old());
         Some(edits)
     }
 
-    fn modifier_apply_base(&self, object: Handle) -> Option<u64> {
+    fn modifier_apply_base(&self, object: Handle) -> Option<LocalEdits> {
         if self.transaction_pending_link.is_some() {
             return None;
         }
-        if !self.doc.dirty || self.doc.lazy.flushed.get().is_some() {
-            return Some(self.doc.plan_rev);
-        }
-        let edits = self.doc.local_edits.as_ref()?;
-        (edits.kind == LocalEditKind::LocalModifier && edits.owners.len() == 1
-            && edits.owners.contains(&object.old())).then_some(edits.base)
+        let mut edits = if !self.doc.dirty || self.doc.lazy.flushed.get().is_some() {
+            LocalEdits::new(LocalEditKind::ApplyModifier, self.doc.plan_rev, false)
+        } else {
+            self.doc.local_edits.as_ref()?.clone()
+        };
+        edits.kind = if edits.kind == LocalEditKind::LocalModifier && edits.owners.len() == 1
+            && edits.owners.contains(&object.old())
+        {
+            LocalEditKind::ApplyModifier
+        } else {
+            edits.kind.merge(LocalEditKind::ApplyModifier)?
+        };
+        Some(edits)
     }
 
-    fn note_modifier_apply(&mut self, base: Option<u64>, object: Handle) {
-        if let Some(base) = base {
-            self.doc.local_edits = Some(LocalEdits {
-                kind: LocalEditKind::ApplyModifier,
-                base,
-                plain_mesh_basis: false,
-                owners: [object.old()].into_iter().collect(),
-                pose_channels: im::HashMap::new(),
-                modifiers: im::HashSet::new(),
-                meshes: im::HashSet::new(),
-                material_owners: im::HashSet::new(),
-                links: im::Vector::new(),
-                child_links: im::Vector::new(),
-                bases: im::Vector::new(),
-            });
+    fn note_modifier_apply(&mut self, edits: Option<LocalEdits>, object: Handle) {
+        if let Some(mut edits) = edits {
+            edits.owners.insert(object.old());
+            edits.modifiers.insert(object.old());
+            edits.applied_modifiers.insert(object.old());
+            self.doc.local_edits = Some(edits);
+        }
+    }
+
+    /// Use the exact local snapshot as the topology proof when a mixed edit
+    /// costs less to lower than to discover its dependents. The snapshot stays
+    /// private until a consumer evaluates; the authored document stays dirty.
+    fn validate_small_local_topology(&mut self) -> Result<bool> {
+        let (Some(edits), Some(topology)) = (&self.doc.local_edits, &self.doc.mesh_topology)
+        else { return Ok(false); };
+        if edits.kind != LocalEditKind::ObjectStructure || topology.unchecked.is_empty()
+            || self.transaction_pending_link.is_some() || self.doc.mesh_rows.is_some()
+            || self.has_live_observers() || self.renderer.is_some()
+            || self.doc.pending_frame.is_some() || self.doc.pending_bind.is_some()
+            || !self.doc.pending_studio_props.is_empty() || !self.doc.pending_writes.is_empty()
+            || self.doc.tracking_result().is_some() || rig_constraints::tracking_has_pending(self.doc.blend())
+            || self.doc.stretch_unmeasured && rig_constraints::stretch_has_pending(self.doc.blend())
+        {
+            return Ok(false);
+        }
+        const IMMEDIATE_TOUCHES: usize = 64;
+        if edits.owners.len() + edits.meshes.len() + edits.material_owners.len()
+            + edits.links.len() + edits.child_links.len() + edits.bases.len()
+            + topology.unchecked.len() > IMMEDIATE_TOUCHES
+        {
+            return Ok(false);
+        }
+        let file = self.doc.blend();
+        let mut meshes: std::collections::HashSet<_> =
+            topology.unchecked.iter().chain(&edits.meshes).copied().collect();
+        for &old in &edits.owners {
+            let Some(owner) = file.get(old).filter(|owner| owner.ty() == "Object") else { continue; };
+            // Authored row counts bound local construction only without a
+            // remaining stack that could expand the evaluated geometry.
+            if owner.ptr("modifiers.first") != 0 {
+                return Ok(false);
+            }
+            if owner.int("type") == 1 {
+                meshes.insert(owner.ptr("data"));
+            }
+        }
+        // Count all domains: a few very large faces must not pass a face-only limit.
+        const IMMEDIATE_ROWS: usize = 4096;
+        let mut remaining = IMMEDIATE_ROWS;
+        for old in meshes {
+            let Some(mesh) = file.get(old).filter(|mesh| mesh.ty() == "Mesh") else { return Ok(false); };
+            for (modern, legacy) in [("verts_num", "totvert"), ("edges_num", "totedge"),
+                ("faces_num", "totpoly"), ("corners_num", "totloop")]
+            {
+                let count = mesh.field(modern).or_else(|| mesh.field(legacy)).map(|v| v.int(""));
+                let Some(next) = count.and_then(|count| usize::try_from(count).ok())
+                    .and_then(|count| remaining.checked_sub(count))
+                else { return Ok(false); };
+                remaining = next;
+            }
+        }
+        match self.doc.lower_local_journal(crate::blend_bridge::external_reads_confined())? {
+            eval::LocalLowering::Unavailable => Ok(false),
+            eval::LocalLowering::Current(..) | eval::LocalLowering::PreviousFrame => {
+                // The journal has been folded into the evaluation cache. A
+                // later edit can start on that basis even before publication.
+                self.doc.local_edits = Some(LocalEdits::new(LocalEditKind::Frame, self.doc.plan_rev, false));
+                self.doc.lazy = Arc::new(LazyDoc { topology_validation: OnceLock::from(true), ..Default::default() });
+                Ok(true)
+            }
         }
     }
 
@@ -3276,31 +3316,27 @@ impl NativeEngine {
             && self.defer_eval_depth == 0
             && self.doc.doc_generation != checkpoint.document.doc_generation
             && self.has_deferred_eval()
+            && !self.validate_small_local_topology()?
+            && !self.can_defer_mesh_row_evaluation()
+            && !self.doc.lazy.viewport_modifiers.get().is_some_and(Option::is_some)
         {
-            if self.transaction_pending_link.is_none() && let Some(doc) = self.doc.validate_local_structure()? {
-                return self.publish_evaluation(doc);
-            }
-            if !self.can_defer_mesh_row_evaluation()
-                && !self.doc.lazy.viewport_modifiers.get().is_some_and(Option::is_some)
+            if std::mem::take(&mut self.doc.validate_library_geometry)
+                && self.doc.stacks.is_empty()
+                && self.doc.pending_frame.is_none()
+                && self.doc.pending_bind.is_none()
+                && self.doc.pending_studio_props.is_empty()
+                && self.renderer.is_none()
+                && !self.has_live_observers()
             {
-                if std::mem::take(&mut self.doc.validate_library_geometry)
-                    && self.doc.stacks.is_empty()
-                    && self.doc.pending_frame.is_none()
-                    && self.doc.pending_bind.is_none()
-                    && self.doc.pending_studio_props.is_empty()
-                    && self.renderer.is_none()
-                    && !self.has_live_observers()
-                {
-                    self.materialize_pending_link()?;
-                    if Self::validate_plain_mesh_scene(
-                        self.doc.blend(), &self.doc.path,
-                        (self.doc.file.namespace(), self.doc.file.document_id()), true,
-                    ) {
-                        return Ok(());
-                    }
+                self.materialize_pending_link()?;
+                if Self::validate_plain_mesh_scene(
+                    self.doc.blend(), &self.doc.path,
+                    (self.doc.file.namespace(), self.doc.file.document_id()), true,
+                ) {
+                    return Ok(());
                 }
-                self.flush_deferred_eval()?;
             }
+            self.flush_deferred_eval()?;
         }
         if self.doc.lazy.topology_validation.get() == Some(&true)
             && let Some(edits) = &mut self.doc.mesh_topology

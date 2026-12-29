@@ -193,6 +193,7 @@ impl NameEntries {
 #[derive(Clone, Default)]
 struct NameInner {
     names: HashMap<[u8; 2], ByName>,
+    looked_up: HashSet<[u8; 2]>,
     hints: CowMap<([u8; 2], String), usize>,
 }
 
@@ -220,6 +221,7 @@ impl NameIndex {
     pub fn reset(&self) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.names.clear();
+        inner.looked_up.clear();
         inner.hints.clear();
     }
 
@@ -3237,6 +3239,12 @@ impl<'a> Blend<'a> {
 
     fn id_rows(&self, code: [u8; 4]) -> impl Iterator<Item = Value<'_>> {
         let key = id_code(code);
+        let data = (key == *b"DATA").then_some(self.layout.blocks.iter()).into_iter().flatten()
+            .filter(|b| b.code == *b"DATA").filter_map(|b| self.get(b.old));
+        self.id_blocks(key).filter_map(|block| Value::from_raw(self, block, 0)).chain(data)
+    }
+
+    fn id_blocks(&self, key: [u8; 4]) -> impl Iterator<Item = &Block> {
         let ov = self.overlay.as_deref().filter(|ov| ov.structural);
         let base = self.layout.id_indices(key).iter().map(|&i| &self.layout.blocks[i])
             .filter(move |b| !ov.is_some_and(|ov| ov.deleted_ids.contains(&b.old)));
@@ -3244,9 +3252,37 @@ impl<'a> Blend<'a> {
             ov.added_ids_by_code.get(&key).into_iter().flat_map(|slots| slots.iter())
                 .filter_map(|&slot| ov.added[slot].as_ref().map(|entry| &entry.block))
         });
-        let data = (key == *b"DATA").then_some(self.layout.blocks.iter()).into_iter().flatten()
-            .filter(|b| b.code == *b"DATA").filter_map(|b| self.get(b.old));
-        base.chain(added).filter_map(|block| Value::from_raw(self, block, 0)).chain(data)
+        base.chain(added)
+    }
+
+    /// Visit Object IDs with at least one non-null pointer at the given paths.
+    /// Decode `Value` only for candidates; the payload includes unsaved overrides.
+    pub fn objects_with_any_pointer<const N: usize>(&self, paths: [&'static str; N]) -> impl Iterator<Item = Value<'_>> {
+        let mut sdna = None;
+        let mut layout = None;
+        self.id_blocks(*b"OB\0\0").filter_map(move |block| {
+            if sdna != Some(block.sdna) {
+                sdna = Some(block.sdna);
+                layout = (self.header.pointer_size == 8 && self.header.endian == crate::Endian::Little
+                    && block.sdna != 0 && u16::try_from(block.sdna).is_ok()).then(|| {
+                    let Some(st) = self.dna.structure(block.sdna) else { return (0, [None; N]); };
+                    (st.size, paths.map(|path| self.dna.path_layout(block.sdna, path).and_then(
+                        |(offset, size, pointer)| (size >= 8 && pointer && offset.checked_add(size)? <= st.size).then_some(offset),
+                    )))
+                });
+            }
+            if let Some((size, offsets)) = layout {
+                let data = self.payload_raw(block).get(..size)?;
+                if !offsets.iter().flatten().any(|&offset| {
+                    data[offset..offset + 8] != [0; 8]
+                }) {
+                    return None;
+                }
+                Value::from_payload(self, block, block.start, 0, data)
+            } else {
+                Value::from_raw(self, block, 0).filter(|value| paths.iter().any(|path| value.ptr(path) != 0))
+            }
+        })
     }
 
     /// Test ID records without materializing the ordered address index.
@@ -3273,8 +3309,19 @@ impl<'a> Blend<'a> {
             .map(|(_, candidates)| candidates.clone());
         let candidates = cached.unwrap_or_else(|| {
             let mut candidates = OrdMap::new();
+            let mut layout = None;
+            let mut scale_offset = None;
             self.visit_index_rows(*b"OB\0\0", |value| {
-                if crate::scene::object_scale(value).iter().any(|axis| axis.abs() <= threshold) {
+                if layout != Some(value.sdna()) {
+                    layout = Some(value.sdna());
+                    scale_offset = value.path_layout("scale").or_else(|| value.path_layout("size"))
+                        .and_then(|(offset, size, pointer)| (size == 12 && !pointer).then_some(offset));
+                }
+                let scale = scale_offset.map_or_else(
+                    || crate::scene::object_scale(value),
+                    |offset| [0, 4, 8].map(|axis| f32::from_bits(value.u32_at(offset + axis))),
+                );
+                if scale.iter().any(|axis| axis.abs() <= threshold) {
                     candidates.insert(value.raw_start(), value.old());
                 }
             });
@@ -3358,6 +3405,20 @@ impl<'a> Blend<'a> {
     fn find_id_inner(&self, code: &str, name: &str, rna: bool) -> Option<Value<'_>> {
         let key = code_pair(code)?;
         let mut names = self.names.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if !names.names.contains_key(&key) && names.looked_up.insert(key) {
+            drop(names);
+            // One exact lookup need not allocate names for the entire ID type.
+            // Match the indexed path's local/placeholder preference and file order.
+            return self.id_rows([key[0], key[1], 0, 0]).filter_map(|value| {
+                let placeholder = value.ty() == "ID";
+                let label = if rna && placeholder { value.string("name") } else { value.id_name() };
+                if label != name {
+                    return None;
+                }
+                let linked = !placeholder && value.ptr("id.lib") != 0;
+                Some(((linked, value.raw_start()), value))
+            }).min_by_key(|(order, _)| *order).map(|(_, value)| value);
+        }
         NameIndex::ensure(&mut names, self, key);
         names.names.get(&key)?.get(name)?.as_slice().iter().filter_map(|entry| {
             let block = self.global_raw(entry.old)?;

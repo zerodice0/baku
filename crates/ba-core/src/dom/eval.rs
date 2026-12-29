@@ -95,20 +95,32 @@ pub(super) fn lower_existing_sidecar_rev(
     ))
 }
 
+pub(super) enum LocalLowering {
+    Unavailable,
+    Current(Arc<BlendSidecar>, Arc<Snapshot>),
+    PreviousFrame,
+}
+
 pub(super) fn lower_local_edits(
     sidecar: &BlendSidecar,
     path: &Path,
     cache: &blend_bridge::EvalCache,
     plan_rev: u64,
     edits: &super::LocalEdits,
-) -> Result<Option<(Arc<BlendSidecar>, Arc<Snapshot>)>> {
+) -> Result<LocalLowering> {
+    if edits.kind == super::LocalEditKind::Frame {
+        return Ok(LocalLowering::Unavailable);
+    }
+    let previous_frame = edits.frame_changed.then(|| cache.local_basis_frame(edits.base, sidecar)).flatten();
+    let sidecar = previous_frame.as_ref().unwrap_or(sidecar);
     let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
     let structural = || cache.lower_object_structure(
         sidecar, dir, path.file_stem(), edits.base, plan_rev, &edits.owners, &edits.meshes, &edits.modifiers,
-        &edits.material_owners, &edits.links, &edits.child_links, &edits.bases,
+        &edits.applied_modifiers, &edits.keyframes, &edits.material_owners, &edits.links, &edits.child_links, &edits.bases,
         edits.kind == super::LocalEditKind::Transform,
     );
     let lowered = match edits.kind {
+        super::LocalEditKind::Frame => unreachable!(),
         super::LocalEditKind::Transform => match cache.lower_transform_edits(
             sidecar, dir, path.file_stem(), edits.base, plan_rev, &edits.owners, false,
         )? {
@@ -134,12 +146,17 @@ pub(super) fn lower_local_edits(
         ),
     };
     let Some((snapshot, warnings, polygons)) = lowered? else {
-        return Ok(None);
+        return Ok(LocalLowering::Unavailable);
     };
-    Ok(Some((
+    if previous_frame.is_some() {
+        // The revision now has a complete plan at the previous time. The
+        // ordinary frame path samples it, including drivers and channels.
+        return Ok(LocalLowering::PreviousFrame);
+    }
+    Ok(LocalLowering::Current(
         Arc::new(sidecar.with_original_and_polygons(Arc::clone(&snapshot), warnings, polygons)),
         snapshot,
-    )))
+    ))
 }
 
 fn snapshot_name(snapshot: &Snapshot, name: ba_scene_graph::H) -> String {

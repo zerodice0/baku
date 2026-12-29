@@ -507,7 +507,7 @@ impl NativeEngine {
                 "Modifier cannot be applied to a mesh with shape keys",
             ));
         }
-        let base = (!shared).then(|| self.modifier_apply_base(object)).flatten();
+        let mut base = (!shared).then(|| self.modifier_apply_base(object)).flatten();
         if !shared && key == 0 {
             let direct = if kind == "ARMATURE" {
                 self.direct_armature(object, modifier, mesh)
@@ -526,7 +526,7 @@ impl NativeEngine {
                 }
                 let proof = engine.topology_proof(mesh);
                 engine.remove_object_modifier(object, modifier)?;
-                engine.note_modifier_apply(base, object);
+                engine.note_modifier_apply(base.take(), object);
                 engine.finish_topology_rewrite(topology_basis, mesh, proof);
                 Ok(true)
             })? {

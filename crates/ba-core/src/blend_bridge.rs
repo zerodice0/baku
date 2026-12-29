@@ -50,6 +50,10 @@ pub(crate) use eval::stack_ops::decimate::edit_reduction;
 pub(crate) fn with_scene_time(
     file: &Blend<'_>, scene: ba_blend::Value<'_>, frame: i32, subframe: f32,
 ) -> Result<Blend<'static>> {
+    Ok(file.with_block_overrides([(scene.block_start(), scene_time_bytes(file, scene, frame, subframe)?)])?)
+}
+
+fn scene_time_bytes(file: &Blend<'_>, scene: ba_blend::Value<'_>, frame: i32, subframe: f32) -> Result<Vec<u8>> {
     let mut bytes = file.id_payload(scene.old()).context("missing scene payload")?.to_vec();
     for (name, bits) in [("r.cfra", frame as u32), ("r.subframe", subframe.to_bits())] {
         let field = scene.field(name).context("missing scene time field")?;
@@ -60,7 +64,7 @@ pub(crate) fn with_scene_time(
         };
         bytes.get_mut(start..start + 4).context("invalid scene time field")?.copy_from_slice(&data);
     }
-    Ok(file.with_block_overrides([(scene.block_start(), bytes)])?)
+    Ok(bytes)
 }
 
 pub use eval::{ExternalReadResolver, with_external_read_resolver, without_external_reads};
@@ -1704,6 +1708,26 @@ impl EvalCache {
         true
     }
 
+    /// A journal only records genuine frame writes, so the old timestamp can
+    /// be restored in a temporary view without reverting any other edit.
+    pub(crate) fn local_basis_frame(&self, revision: u64, sidecar: &BlendSidecar) -> Option<BlendSidecar> {
+        let (frame, subframe) = {
+            let guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            let last = guard.last.as_ref().filter(|last| last.authored_rev == Some(revision))?;
+            (last.base_scene.frame, last.base_scene.subframe)
+        };
+        let blend = sidecar.blend();
+        if scene_frame(blend) == (frame, subframe) {
+            return None;
+        }
+        let scene = source_scene(blend)?;
+        let bytes = scene_time_bytes(blend, scene, frame, subframe).ok()?;
+        sidecar.with_view_delta(ba_blend::BlockDelta {
+            changed_ids: vec![(scene.old(), bytes)],
+            ..Default::default()
+        }).ok()
+    }
+
     /// Read an object and its ancestors without evaluating geometry. The
     /// journal carries links not yet reflected in the validated plan.
     pub(crate) fn pending_object_world(
@@ -1758,10 +1782,11 @@ impl EvalCache {
         let world = if let Some(world) = blend.object_world(object) {
             world
         } else {
-            if keyframes_changed {
-                return None;
-            }
-            let inputs = (plan.cached_actions.as_slice(), plan.cached_stacks.as_ref());
+            let current = keyframes_changed.then(|| eval_plan::ActionInputs::read(blend));
+            let inputs = current.as_ref().map_or(
+                (plan.cached_actions.as_slice(), plan.cached_stacks.as_ref()),
+                |inputs| (inputs.actions.as_slice(), &inputs.stacks),
+            );
             let mut chain = Vec::new();
             let mut seen = HashSet::new();
             let mut old = object;
@@ -2016,6 +2041,8 @@ impl EvalCache {
         owners: &im::HashSet<u64>,
         mesh_edits: &im::HashSet<u64>,
         modifier_edits: &im::HashSet<u64>,
+        applied_modifiers: &im::HashSet<u64>,
+        keyframes: &im::HashSet<u64>,
         material_edits: &im::HashSet<u64>,
         links: &im::Vector<(u64, u64, bool)>,
         child_links: &im::Vector<(u64, u64)>,
@@ -2048,8 +2075,22 @@ impl EvalCache {
             };
             edits
         };
+        let material_geometry = |id: &Id| {
+            changed_materials.fingerprints.get(id).or_else(|| last.material_fingerprints.get(id))
+                .map(|fingerprint| &fingerprint.geometry)
+        };
         let (Some(plan), Some(previous)) = (&mut last.plan, &last.snapshot) else { return Ok(None) };
         let Some(plain) = &mut plan.plain_objects else { return Ok(None) };
+        if !applied_modifiers.is_empty() && (!plan.can_incremental
+            || plan.path_dependent && polygon_path_dependent(blend))
+        {
+            return Ok(None);
+        }
+        let updated_inputs = (!keyframes.is_empty()).then(|| eval_plan::ActionInputs::read(blend));
+        let inputs = updated_inputs.as_ref().map_or(
+            (plan.cached_actions.as_slice(), plan.cached_stacks.as_ref()),
+            |inputs| (inputs.actions.as_slice(), &inputs.stacks),
+        );
         // A collection edit can affect every receiver of linked lights.
         if !transforms_only && (!owners.is_empty() || !child_links.is_empty()) && plain.light_settings.is_none()
         {
@@ -2158,11 +2199,17 @@ impl EvalCache {
                     return Ok(None);
                 }
                 let Some(mut object) = blend.object(old) else { return Ok(None) };
+                if applied_modifiers.contains(&old)
+                    && !isolated_modifier_apply(blend, &object, plan.isolated_transforms.contains(&old))
+                {
+                    return Ok(None);
+                }
                 let world = if raw.ptr("adt") != 0 {
-                    let inputs = (plan.cached_actions.as_slice(), plan.cached_stacks.as_ref());
+                    let Some(action) = eval_plan::transform_action(blend, raw, inputs.0) else { return Ok(None); };
                     if !matches!(object.ty, ObjectType::Mesh | ObjectType::Empty)
                         || plain.children.contains_key(&old)
-                        || eval_plan::transform_action(blend, raw, inputs.0).is_none()
+                        || keyframes.contains(&old) && blend.id_referrers().of(action).into_iter()
+                            .any(|block| block.owner != old && block.owner != action)
                     {
                         return Ok(None);
                     }
@@ -2264,13 +2311,18 @@ impl EvalCache {
                             )).then(|| mesh_input_hash(
                                     blend, object.data, geometry, &slots, Some(&object),
                                     &HashMap::new(), &HashMap::new(), &HashMap::new(), &HashMap::new(),
-                                    &last.material_fingerprints,
+                                    material_geometry,
                                 ));
                             (stack.mesh, stack.polygon, stack.warnings, input)
                         } else {
                             let Ok(mesh) = geometry::lower(&source, slots) else { return Ok(None); };
                             let polygon = preview_polygons(&source, &mesh);
-                            (Arc::new(mesh), polygon, Vec::new(), None)
+                            let input = mesh_input_hash(
+                                blend, object.data, geometry, &mesh.slots, None,
+                                &HashMap::new(), &HashMap::new(), &HashMap::new(), &HashMap::new(),
+                                material_geometry,
+                            );
+                            (Arc::new(mesh), polygon, Vec::new(), Some(input))
                         };
                         let safe_local_positions = !evaluated && mesh.positions.iter().flatten().copied().all(safe_local_position);
                         mesh_updates.insert(geometry, (CachedMesh {
@@ -2668,6 +2720,10 @@ impl EvalCache {
         for object in animated {
             eval_plan::remember_dynamic_pose(plan, object, true);
         }
+        if let Some(inputs) = updated_inputs {
+            plan.cached_actions = Arc::new(inputs.actions);
+            plan.cached_stacks = Arc::new(inputs.stacks);
+        }
         if has_evaluated_geometry {
             plan.all_plain_meshes = false;
         }
@@ -2769,7 +2825,8 @@ impl EvalCache {
                 };
                 let input = (!applied && stack.evaluated).then(|| mesh_input_hash(
                     blend, object.data, id, &stack.mesh.slots, Some(&object),
-                    &HashMap::new(), &HashMap::new(), &HashMap::new(), &HashMap::new(), &last.material_fingerprints,
+                    &HashMap::new(), &HashMap::new(), &HashMap::new(), &HashMap::new(),
+                    |id| last.material_fingerprints.get(id).map(|fingerprint| &fingerprint.geometry),
                 ));
                 (id, Arc::unwrap_or_clone(stack.mesh), stack.polygon, input, stack.warnings)
             } else {
@@ -3143,7 +3200,7 @@ pub(crate) fn topology_dependencies(
 #[derive(Default)]
 struct MaterialEdits {
     graphs: HashMap<Id, MaterialGraph>,
-    fingerprints: Vec<(Id, MaterialFingerprint)>,
+    fingerprints: HashMap<Id, MaterialFingerprint>,
     unalias: HashSet<Id>,
     aliases: Vec<Id>,
 }
@@ -3159,7 +3216,7 @@ impl MaterialEdits {
             ..Scene::default()
         };
         let mut warnings = Vec::new();
-        let mut edits = Self { fingerprints: Vec::with_capacity(owners.len()), ..Default::default() };
+        let mut edits = Self { fingerprints: HashMap::with_capacity(owners.len()), ..Default::default() };
         for &owner in owners {
             let id = key(last.namespace, b"MA", owner);
             let old = last.base_scene.materials.get(&id);
@@ -3185,10 +3242,10 @@ impl MaterialEdits {
                 edits.graphs.insert(id, graph);
             }
             let authored = material_fingerprint(blend, owner);
-            edits.fingerprints.push((id, MaterialFingerprint {
+            edits.fingerprints.insert(id, MaterialFingerprint {
                 authored,
                 geometry: last.material_fingerprints.get(&id).map_or(authored, |previous| previous.geometry),
-            }));
+            });
             if blend.is_default_material(owner) {
                 if !last.canonical_materials.contains(&id) {
                     edits.aliases.push(id);
@@ -4023,7 +4080,7 @@ pub(super) fn simplify_subdiv_cap(blend: &Blend<'_>) -> Option<u32> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn mesh_input_hash(
+fn mesh_input_hash<'m>(
     blend: &Blend<'_>,
     mesh_old: u64,
     id: Id,
@@ -4033,7 +4090,7 @@ fn mesh_input_hash(
     worlds: &HashMap<u64, Mat4>,
     skins: &HashMap<u64, graph::MeshArray<[f32; 3]>>,
     poses: &HashMap<u64, rigs::Pose>,
-    material_fps: &HashMap<Id, MaterialFingerprint>,
+    material_geometry: impl Fn(&Id) -> Option<&'m [u8; 32]>,
 ) -> (u64, bool) {
     let mut hasher = blake3::Hasher::new();
     hasher.update(&id);
@@ -4046,8 +4103,8 @@ fn mesh_input_hash(
     hasher.update(&mesh_old.to_le_bytes());
     for slot in slots {
         hasher.update(slot);
-        if let Some(fp) = material_fps.get(slot) {
-            hasher.update(&fp.geometry);
+        if let Some(fingerprint) = material_geometry(slot) {
+            hasher.update(fingerprint);
         } else {
             hasher.update(&[0u8; 32]);
         }
@@ -5444,7 +5501,8 @@ fn lower_impl(
         if collect_cache || reuse.is_some() {
             mesh_input_hash(
                 blend, mesh_old, binding_id, slots, owner,
-                &object_index, &worlds, &skins, &poses, &material_fps,
+                &object_index, &worlds, &skins, &poses,
+                |id| material_fps.get(id).map(|fingerprint| &fingerprint.geometry),
             )
         } else {
             (0, false)
