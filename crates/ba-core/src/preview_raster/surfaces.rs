@@ -104,6 +104,19 @@ impl SurfaceRaster {
     pub fn new(mesh: &Mesh, camera: Camera, width: usize, height: usize,
         uv: bool, colors: &[[Vec4;3]], normals: &[[Vec3;3]], clipping: &[Vec4], fixed_coverage: bool, track_sources: bool,
     ) -> Result<Self> {
+        Self::prepare(mesh,camera,width,height,uv,colors,normals,clipping,fixed_coverage,track_sources,None)
+    }
+
+    pub fn for_workbench(mesh: &Mesh, camera: Camera, width: usize, height: usize,
+        uv: bool, colors: &[[Vec4;3]], normals: &[[Vec3;3]], clipping: &[Vec4], face_forward: Option<&dyn Fn(u32) -> bool>,
+    ) -> Result<Self> {
+        Self::prepare(mesh,camera,width,height,uv,colors,normals,clipping,false,false,face_forward)
+    }
+
+    fn prepare(mesh: &Mesh, camera: Camera, width: usize, height: usize,
+        uv: bool, colors: &[[Vec4;3]], normals: &[[Vec3;3]], clipping: &[Vec4], fixed_coverage: bool, track_sources: bool,
+        face_forward: Option<&dyn Fn(u32) -> bool>,
+    ) -> Result<Self> {
         pixels(width, height, false)?;
         mesh.validate()?;
         let view = View::new(camera, width, height)?;
@@ -112,7 +125,7 @@ impl SurfaceRaster {
         let mut projected = Vec::new();
         let mut sources = Vec::new();
         let triangles = surface_clip::prepare_with_varying(mesh,&view,&options,uv,colors,normals,clipping,&mut varyings,
-            fixed_coverage.then_some(&mut projected),track_sources.then_some(&mut sources))?;
+            fixed_coverage.then_some(&mut projected),track_sources.then_some(&mut sources),face_forward)?;
         Ok(Self { triangles,varyings,projected,sources,view,width,height })
     }
 

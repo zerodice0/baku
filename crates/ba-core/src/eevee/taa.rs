@@ -16,7 +16,11 @@ pub(super) fn samples(samples: u32) -> &'static [Sample] {
         LazyLock::new(|| table(16)), LazyLock::new(|| table(32)),
     ];
     &TABLE[match samples {
-        0..=1 => return &[],
+        0 => return &[],
+        1 => {
+            static CENTER: LazyLock<[Sample; 1]> = LazyLock::new(|| [Sample::new(Vec2::ZERO)]);
+            return &*CENTER;
+        }
         2..=5 => 0,
         6..=8 => 1,
         9..=11 => 2,
@@ -220,6 +224,18 @@ pub(super) fn constant_background(color: [f32;4], samples: &[Sample], workbench:
 }
 
 fn compress(value: f32) -> f32 { (1.+value.clamp(0.,1e10)).log2() }
+
+pub(super) fn resolve_workbench(pixels: &mut [[f32; 4]]) {
+    for pixel in pixels {
+        for value in &mut pixel[..3] { *value = value.exp2() - 1.; }
+        if pixel[3] > 0.999 { pixel[3] = 1.; }
+    }
+}
+
+pub(super) fn log_color(mut color: [f32; 4]) -> [f32; 4] {
+    color[..3].iter_mut().for_each(|v| *v = compress(*v));
+    color
+}
 
 fn luma_denominator([r,g,b,_]: [f32;4], exposure: f32) -> f32 {
     // Blender accumulates in YCoCg with an unnormalized Y channel.

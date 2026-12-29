@@ -223,7 +223,7 @@ impl<'a> Pass<'a> {
                     let normal = (normal_basis * (q * short)).normalize_or_zero();
                     let normal = if normal.dot(incident) < 0. { -normal } else { normal };
                     let surface = Surface::shader_input(p.to_array(), normal.to_array());
-                    let material = Material::workbench([0.8; 3], 1., 0., 0.4)
+                    let material = Material::workbench([0.8; 3], 1., 0., 0.4, 1.)
                         .with_workbench_texture(0.8 * color);
                     color = shade(&surface, &material);
                 }

@@ -42,13 +42,14 @@ fn clip(poly: &mut Vec<Vertex>, scratch: &mut Vec<Vertex>, distance: impl Fn(Vec
 }
 
 pub(super) fn prepare(mesh: &Mesh, view: &View, s: &Settings, clipping: &[Vec4]) -> Result<Vec<Triangle>> {
-    prepare_with_varying(mesh,view,s,false,&[],&[],clipping,&mut Vec::new(),None,None)
+    prepare_with_varying(mesh,view,s,false,&[],&[],clipping,&mut Vec::new(),None,None,None)
 }
 
 pub(super) fn prepare_with_varying(
     mesh: &Mesh, view: &View, s: &Settings, uv: bool, colors: &[[Vec4;3]], corners: &[[Vec3;3]],
     clipping: &[Vec4], varyings: &mut Vec<[Vec4;3]>, mut projected: Option<&mut Vec<[Vec2;3]>>,
     mut sources: Option<&mut Vec<TriangleSource>>,
+    face_forward: Option<&dyn Fn(u32) -> bool>,
 ) -> Result<Vec<Triangle>> {
     let planes = if clipping.is_empty() { Vec::new() } else {
         let world_from_view_t = view.world_to_view.inverse().transpose();
@@ -84,6 +85,7 @@ pub(super) fn prepare_with_varying(
     let mut scratch = Vec::with_capacity(10);
     for (face,f) in mesh.faces.iter().enumerate() {
         let count = f.corners.len();
+        let face_forward = face_forward.is_some_and(|orient| orient(f.material));
         let normal = view
             .world_to_view
             .transform_vector3(f.area(&mesh.positions))
@@ -134,7 +136,11 @@ pub(super) fn prepare_with_varying(
                     j + 1 == poly.len() && corners[0].wire,
                     j == 2 && corners[1].wire,
                 ];
-                let n = corners.map(|v| v.normal / view.w(v.p));
+                let back = face_forward && (xy[1] - xy[0]).perp_dot(xy[2] - xy[0]) > 0.;
+                let n = corners.map(|v| {
+                    let n = v.normal / view.w(v.p);
+                    if back { -n } else { n }
+                });
                 if let Some(t) = Triangle::new(xy, z, n, wire, smooth, s, f.material) {
                     if has_varyings { varyings.push(corners.map(|v| v.varying / view.w(v.p))); }
                     if let Some(projected) = projected.as_deref_mut() { projected.push(xy); }

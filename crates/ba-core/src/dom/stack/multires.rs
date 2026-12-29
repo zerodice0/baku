@@ -20,6 +20,10 @@ fn corner_data(mesh: Value<'_>) -> &'static str {
     if mesh.field("corner_data").is_some() { "corner_data" } else { "ldata" }
 }
 
+fn multires_external_field(record: Value<'_>) -> &'static str {
+    if record.field("filepath").is_some() { "filepath" } else { "filename" }
+}
+
 fn resized_grid(edit: &mut Edit<'_>, owner: Key, input: Option<&[u8]>, width: usize, old: usize, new: usize) -> Result<u64> {
     let data = edit.raw_zeroed(owner.old,new*new*width)?;
     if let Some(input) = input {
@@ -537,7 +541,8 @@ impl NativeEngine {
         let path = crate::dom::library::storage_path(&self.file_path(),absolute,relative);
         self.edit(|e| {
             let key = if external == 0 { e.add(mesh.old(),"CustomDataExternal",1)? } else { Key::data(mesh.old(),external) };
-            e.string(key,"filename",&path)?;
+            let field = multires_external_field(e.value(key)?);
+            e.string(key,field,&path)?;
             e.ptr(mesh.key,&format!("{domain}.external"),key.old)?;
             set_layer_flag(e,mesh.old(),address,index,flags | EXTERNAL | IN_MEMORY)
         })
@@ -550,7 +555,47 @@ impl NativeEngine {
             .ok_or_else(|| ShimError::missing("Multires external path"))?;
         let resident = layer.int("flag") & IN_MEMORY != 0 && layer.array("data")
             .all(|grid| grid.int("totdisp") == 0 || grid.ptr("disps") != 0 && grid.data("disps").is_some());
-        Ok(Some((path.string("filename").into(),resident)))
+        Ok(Some((path.string(multires_external_field(path)).into(),resident)))
+    }
+
+    fn multires_modifier_mesh(&self, modifier: Handle) -> Result<Handle> {
+        if self.value(modifier)?.ty() != "MultiresModifierData" {
+            return Err(ShimError::rna_type("expected a MultiresModifier"));
+        }
+        let object = self.handle(Key::id(modifier.owner()))?;
+        self.ptr(object, "data")?.ok_or_else(|| ShimError::missing("Multires mesh"))
+    }
+
+    pub fn multires_modifier_is_external(&self, modifier: Handle) -> Result<bool> {
+        let mesh = self.value(self.multires_modifier_mesh(modifier)?)?;
+        Ok(displacements(mesh).is_some_and(|(layer, _)| layer.int("flag") & EXTERNAL != 0))
+    }
+
+    pub fn multires_modifier_filepath(&self, modifier: Handle) -> Result<&str> {
+        let mesh = self.value(self.multires_modifier_mesh(modifier)?)?;
+        Ok(mesh.follow(&format!("{}.external", corner_data(mesh)))
+            .map_or("", |external| external.string(multires_external_field(external))))
+    }
+
+    pub fn set_multires_modifier_filepath(&mut self, modifier: Handle, path: &str) -> Result<()> {
+        self.writable(modifier)?;
+        let mesh = self.multires_modifier_mesh(modifier)?;
+        self.writable(mesh)?;
+        let value = self.value(mesh)?;
+        let domain = corner_data(value);
+        let Some(external) = value.follow(&format!("{domain}.external")) else { return Ok(()); };
+        let field = multires_external_field(external);
+        if external.string(field) == path { return Ok(()); }
+        let key = Key::data(mesh.old(), external.old());
+        let layers = value.ptr(&format!("{domain}.layers"));
+        let external_displacements = displacements(value).map(|(layer, index)| (index, layer.int("flag")));
+        self.edit(|e| {
+            e.string(key, field, path)?;
+            if let Some((index, flags)) = external_displacements.filter(|&(_, flags)| flags & EXTERNAL != 0) {
+                set_layer_flag(e, mesh.old(), layers, index, flags & !IN_MEMORY)?;
+            }
+            Ok(())
+        })
     }
 
     pub fn multires_pack_external(&mut self, mesh: Handle, bytes: Option<&[u8]>) -> Result<()> {
