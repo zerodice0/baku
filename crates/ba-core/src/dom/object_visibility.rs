@@ -1,4 +1,4 @@
-use super::{Handle, Key, NativeEngine, Result, ShimError};
+use super::{Handle, Key, NativeEngine, Result, ShimError, ViewData};
 use ba_blend::{Value, scene::object_restrict_bits};
 use std::collections::{HashMap, HashSet};
 
@@ -10,6 +10,44 @@ const DEFAULT_VISIBLE: u8 = 1;
 const SELECTABLE: u8 = 2;
 const ENABLED: u8 = 4;
 const DEFAULT_SELECTABLE: u8 = 8;
+
+fn base_rows<'a>(view: Value<'a>, cached: Option<&'a ViewData>) -> impl Iterator<Item = Value<'a>> {
+    cached.into_iter()
+        .flat_map(|data| data.order.iter().copied().filter(|&old| old != 0))
+        .filter_map(move |old| view.get(old))
+        .chain(cached.is_none().then(|| view.list("object_bases")).into_iter().flatten())
+}
+
+#[derive(Clone, Copy)]
+struct BaseWord<'a> {
+    field: &'a str,
+    layout: Option<(u16, usize, usize, u32)>,
+}
+
+impl<'a> BaseWord<'a> {
+    fn new(view: Value<'_>, field: &'a str) -> Self {
+        let dna = view.file().dna();
+        let layout = dna.find("Base").and_then(|sdna| {
+            let member = dna.field(sdna, field)?;
+            let ty = dna.type_name(member.ty);
+            if member.pointer || member.count != 1 || !matches!(member.size, 1 | 2 | 4 | 8) {
+                return None;
+            }
+            let signed = !ty.starts_with('u') && !matches!(ty, "bool" | "char");
+            let shift = if signed { (64 - 8 * member.size) as u32 } else { 0 };
+            Some((sdna as u16, member.offset, member.size, shift))
+        });
+        Self { field, layout }
+    }
+
+    fn get(self, base: Value<'_>) -> i64 {
+        match self.layout {
+            Some((sdna, offset, size, shift)) if base.sdna() == sdna =>
+                ((base.uint_at(offset, size) << shift) as i64) >> shift,
+            _ => base.int(self.field),
+        }
+    }
+}
 
 struct Layer<'a> {
     record: Value<'a>,
@@ -93,6 +131,10 @@ fn local_objects(nodes: &[Layer<'_>], mask: i64) -> HashSet<u64> {
 }
 
 impl NativeEngine {
+    fn cached_view_order(&self, layer: Handle) -> Option<std::sync::Arc<ViewData>> {
+        self.doc.cache.inner.lock().unwrap_or_else(|e| e.into_inner()).views.get(&layer.key).cloned()
+    }
+
     pub fn object_base_hidden(&mut self, object: Handle, layer: Handle, set: Option<bool>) -> Result<bool> {
         if set.is_some() { self.materialize_pending_link()?; }
         let view = self.value(layer)?;
@@ -163,10 +205,12 @@ impl NativeEngine {
         self.materialize_pending_link()?;
         self.writable(layer)?;
         let view = self.value(layer)?;
+        let cached = self.cached_view_order(layer);
+        let flag = BaseWord::new(view, "flag");
         let restrictions = object_restrictions(&layers(view));
         let mut changes = Vec::new();
-        for base in view.list("object_bases") {
-            let flag = base.int("flag");
+        for base in base_rows(view, cached.as_deref()) {
+            let flag = flag.get(base);
             if flag & HIDDEN != 0 { continue; }
             let Some(object) = base.follow("object") else { continue; };
             let state = object_restrict_bits(object);
@@ -176,6 +220,7 @@ impl NativeEngine {
                 || (bits & DEFAULT_SELECTABLE != 0 && state & 3 == 0 && object.int("type") == code);
             if next != selected { changes.push((base.old(), next)); }
         }
+        drop(cached);
         self.apply_view_selection(layer, &changes, None)
     }
 
@@ -188,10 +233,14 @@ impl NativeEngine {
         let local_view = space.filter(|s| s.ptr("localvd") != 0).map(|s| s.int("local_view_uid"));
         let local_collections = space.filter(|s| s.int("flag") & 1 != 0).map(|s| s.int("local_collections_uid"));
         let excluded = space.map_or(0, |s| s.int("object_type_exclude_viewport") | s.int("object_type_exclude_select"));
+        let cached = self.cached_view_order(layer);
+        let flag = BaseWord::new(record, "flag");
+        let view_bits = BaseWord::new(record, "local_view_bits");
+        let collection_bits = BaseWord::new(record, "local_collections_bits");
         let visible = |base: Value<'_>, flags: i64| {
             if flags & (2 | HIDDEN) != 2
-                || local_view.is_some_and(|uid| uid & base.int("local_view_bits") == 0)
-                || !local_collections.map_or(flags & (1 << 4) != 0, |uid| uid & base.int("local_collections_bits") != 0)
+                || local_view.is_some_and(|uid| uid & view_bits.get(base) == 0)
+                || !local_collections.map_or(flags & (1 << 4) != 0, |uid| uid & collection_bits.get(base) != 0)
             {
                 return false;
             }
@@ -199,28 +248,28 @@ impl NativeEngine {
             object_restrict_bits(object) & 1 == 0
                 && (excluded == 0 || excluded & 1_i64.checked_shl(object.int("type") as u32).unwrap_or(0) == 0)
         };
-        let action = if action == "TOGGLE" {
-            if record.list("object_bases").any(|base| {
-                let flags = base.int("flag");
-                flags & SELECTED != 0 && visible(base, flags)
-            }) {
-                "DESELECT"
-            } else { "SELECT" }
-        } else { action };
+        let mut action = action;
         let mut any = false;
         let mut requested = false;
         let mut changes = Vec::new();
-        for base in record.list("object_bases") {
-            let flags = base.int("flag");
+        for base in base_rows(record, cached.as_deref()) {
+            let flags = flag.get(base);
             if !visible(base, flags) { continue; }
             any = true;
             let selected = flags & SELECTED != 0;
-            let next = match action { "SELECT" => true, "DESELECT" => false, _ => !selected };
+            if action == "TOGGLE" && selected {
+                // A visible selection makes toggle a deselect. Before finding
+                // it every visited Base was unselected.
+                changes.clear();
+                action = "DESELECT";
+            }
+            let next = match action { "SELECT" | "TOGGLE" => true, "DESELECT" => false, _ => !selected };
             if selected != next {
                 requested = true;
                 if !next || flags & 4 != 0 { changes.push((base.old(), next)); }
             }
         }
+        drop(cached);
         self.apply_view_selection(layer, &changes, None)?;
         Ok(any.then_some(requested))
     }
@@ -254,14 +303,18 @@ impl NativeEngine {
         let local_view = space.filter(|s| s.ptr("localvd") != 0).map(|s| s.int("local_view_uid"));
         let local_collections = space.filter(|s| s.int("flag") & 1 != 0).map(|s| s.int("local_collections_uid"));
         let type_exclude = space.map_or(0, |s| s.int("object_type_exclude_viewport"));
+        let cached = self.cached_view_order(layer);
+        let flag = BaseWord::new(view, "flag");
+        let view_bits = BaseWord::new(view, "local_view_bits");
+        let collection_bits = BaseWord::new(view, "local_collections_bits");
         let restrictions = if !reveal { object_restrictions(&layers(view)) } else { HashMap::new() };
         let mut changes = Vec::new();
         let mut selections = Vec::new();
-        for base in view.list("object_bases") {
-            if local_view.is_some_and(|uid| uid & base.int("local_view_bits") == 0) {
+        for base in base_rows(view, cached.as_deref()) {
+            if local_view.is_some_and(|uid| uid & view_bits.get(base) == 0) {
                 continue;
             }
-            let flag = base.int("flag");
+            let flag = flag.get(base);
             if reveal {
                 if flag & HIDDEN != 0 {
                     let next = (flag & !HIDDEN) | if option { SELECTED } else { 0 };
@@ -275,10 +328,13 @@ impl NativeEngine {
                 && let Some(object) = base.follow("object")
             {
                 let bits = restrictions.get(&object.old()).copied().unwrap_or(0);
-                let ty_bit = u32::try_from(object.int("type")).ok().and_then(|ty| 1_i64.checked_shl(ty)).unwrap_or(0);
-                if object_restrict_bits(object) & 1 == 0 && type_exclude & ty_bit == 0
+                let type_visible = || {
+                    type_exclude == 0 || u32::try_from(object.int("type")).ok()
+                        .and_then(|ty| 1_i64.checked_shl(ty)).is_none_or(|bit| type_exclude & bit == 0)
+                };
+                if object_restrict_bits(object) & 1 == 0 && type_visible()
                     && local_collections.map_or(bits & DEFAULT_VISIBLE != 0, |uid| {
-                        bits & ENABLED != 0 && uid & base.int("local_collections_bits") != 0
+                        bits & ENABLED != 0 && uid & collection_bits.get(base) != 0
                     })
                 {
                     if flag & SELECTED != 0 {
@@ -291,6 +347,7 @@ impl NativeEngine {
         if changes.is_empty() {
             return Ok(false);
         }
+        drop(cached);
         // Base hide is per-view-layer state. Preserve the evaluated scene and
         // update the authored, sampled and cached view-layer records together.
         self.apply_view_flags(layer, &changes, &selections, None)?;
@@ -407,5 +464,59 @@ impl NativeEngine {
             Ok(())
         })?;
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dom::{Kind, ResetSpec};
+
+    #[test]
+    fn bulk_flags_preserve_hidden_base_and_active_object_through_reload() -> Result<()> {
+        let original = ResetSpec { factory: true, ..Default::default() }.encode()?;
+        let mut engine = NativeEngine::from_bytes(&original)?;
+        let cube = engine.find(Kind::Object, "Cube")?;
+        let camera = engine.find(Kind::Object, "Camera")?;
+        let light = engine.find(Kind::Object, "Light")?;
+        let layer = engine.view_layer()?;
+        engine.select(&[cube], Some(cube))?;
+        assert_eq!(engine.selected_objects()?, vec![cube]);
+        engine.object_base_hidden(camera, layer, Some(true))?;
+
+        assert_eq!(engine.object_select_all_view(layer, None, "TOGGLE")?, Some(true));
+        assert!(engine.selected_objects()?.is_empty());
+        assert_eq!(engine.object_select_all_view(layer, None, "SELECT")?, Some(true));
+        assert!(engine.object_selected(cube)?);
+        assert!(engine.object_selected(light)?);
+        assert!(!engine.object_selected(camera)?);
+        assert_eq!(engine.object_select_all_view(layer, None, "INVERT")?, Some(true));
+        assert!(engine.selected_objects()?.is_empty());
+
+        engine.select_objects_by_type(layer, 1, false)?;
+        assert_eq!(engine.selected_objects()?, vec![cube]);
+        assert!(engine.object_hide_view(layer, None, false, false)?);
+        assert!(engine.object_base_hidden(cube, layer, None)?);
+        assert!(engine.object_base_hidden(camera, layer, None)?);
+        assert!(engine.selected_objects()?.is_empty());
+        assert_eq!(engine.active_object(), Some(cube));
+
+        let checkpoint = engine.checkpoint();
+        assert!(engine.object_hide_view(layer, None, true, true)?);
+        assert!(engine.object_selected(cube)?);
+        assert!(engine.object_selected(camera)?);
+        assert!(!engine.object_selected(light)?);
+        engine.restore(&checkpoint)?;
+        assert_eq!(engine.exact_save(), checkpoint.exact_save());
+
+        let mut reloaded = NativeEngine::from_bytes(engine.exact_save())?;
+        let layer = reloaded.view_layer()?;
+        let cube = reloaded.find(Kind::Object, "Cube")?;
+        let camera = reloaded.find(Kind::Object, "Camera")?;
+        assert!(reloaded.object_base_hidden(cube, layer, None)?);
+        assert!(reloaded.object_base_hidden(camera, layer, None)?);
+        assert!(reloaded.selected_objects()?.is_empty());
+        assert_eq!(reloaded.active_object(), Some(cube));
+        Ok(())
     }
 }

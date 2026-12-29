@@ -386,8 +386,17 @@ pub fn ensure_session(paths: &Paths, name: &str, start: Start) -> Result<Session
     if let Err(error) = ba_supervisor::validate_session_id(name) {
         return Err(map_sup_err(error));
     }
-    let mgr = paths.manager();
-    if let Some(fast) = fast_record_session(&mgr, name) {
+    let (mgr, fast) = SessionManager::for_existing(paths.root.clone())
+        .and_then(|mgr| {
+            let fast = fast_record_session(&mgr, name)?;
+            Some((mgr, Some(fast)))
+        })
+        .unwrap_or_else(|| {
+            let mgr = paths.manager();
+            let session = fast_record_session(&mgr, name);
+            (mgr, session)
+        });
+    if let Some(fast) = fast {
         // This call merely attached to a live worker another caller may have started: record
         // its generation as adopted, so that caller's exit does not close it. A session about
         // to be stopped needs no adoption.
@@ -978,6 +987,25 @@ pub fn resolve_for_call(globals: &Globals, start: Start) -> Result<Session, CliE
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[test]
+    fn warm_attach_only_uses_existing_private_runtime_dirs() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("runtime");
+        assert!(ba_supervisor::SessionManager::for_existing(Some(root.clone())).is_none());
+        assert!(!root.exists());
+        let paths = super::Paths::resolve(Some(&root));
+        let initialized = paths.manager();
+        assert!(ba_supervisor::SessionManager::for_existing(Some(root.clone())).is_some());
+        std::fs::set_permissions(&initialized.sessions_dir, std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+        assert!(ba_supervisor::SessionManager::for_existing(Some(root.clone())).is_none());
+        let result = super::ensure_session(&paths, "not_running", super::Start::Disabled);
+        assert!(result.is_err());
+        assert_eq!(initialized.sessions_dir.metadata().unwrap().permissions().mode() & 0o777, 0o700);
+    }
+
     use super::*;
 
     #[test]
