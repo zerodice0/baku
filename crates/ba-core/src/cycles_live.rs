@@ -3784,6 +3784,84 @@ mod projection_tests {
         Ok(())
     }
 
+    /// A warm worker must drop objects that leave the scene, both when their
+    /// mesh goes with them and when another object still uses it.
+    #[test]
+    fn deleted_objects_leave_the_warm_worker() -> Result<()> {
+        let Some(worker) = std::env::var_os("BA_CYCLES_WORKER").map(PathBuf::from) else {
+            eprintln!("skipped: BA_CYCLES_WORKER is not set");
+            return Ok(());
+        };
+        const CAMERA: [u8; 16] = [9; 16];
+        let scene = |objects: &[(u8, u8)]| -> Result<Snapshot> {
+            let mut scene = Scene::default();
+            let mut glow = MaterialGraph::principled([0.; 3]);
+            for node in glow.nodes.values_mut() {
+                node.params.insert("emission_strength", ba_scene_graph::shader::Value::F32(1.));
+            }
+            scene.materials.insert([3; 16], glow);
+            for &(id, mesh) in objects {
+                let mut object = Entity::new([id; 16]);
+                object.geometry = [mesh; 16];
+                object.transform[3] = f32::from(id) - 11.5;
+                scene.entities.insert([id; 16], object);
+                scene.meshes.entry([mesh; 16]).or_insert_with(|| Mesh {
+                    positions: vec![[0., -1., 0.], [0.8, -1., 0.], [0., 1., 0.]].into(),
+                    indices: vec![[0, 1, 2]].into(),
+                    slots: vec![[3; 16]],
+                    tri_flags: vec![0].into(),
+                    tri_material: vec![0].into(),
+                    ..Default::default()
+                });
+            }
+            let mut camera = Entity::new(CAMERA);
+            camera.transform[11] = 5.;
+            scene.entities.insert(CAMERA, camera);
+            scene.cameras.insert(
+                CAMERA,
+                ba_scene_graph::Camera {
+                    entity: CAMERA,
+                    projection: 2,
+                    fit: 0,
+                    lens_mm: 50.,
+                    sensor_x_mm: 36.,
+                    sensor_y_mm: 24.,
+                    shift_x: 0.,
+                    shift_y: 0.,
+                    ortho_scale: 4.,
+                    near: 0.1,
+                    far: 100.,
+                    focus_m: 0.,
+                    fstop: 0.,
+                    aperture_ratio: 1.,
+                    blade_rotation: 0.,
+                    blades: 0,
+                    options: ba_scene_graph::NULL,
+                },
+            );
+            (scene.render.width, scene.render.height) = (32, 32);
+            scene.render.samples = 4;
+            scene.render.camera = CAMERA;
+            Ok(scene.build()?)
+        };
+        let config = LiveConfig::new(worker, 32, 32, vec![4]).with_device("CPU");
+        let wait = Duration::from_secs(60);
+        let store = SceneStore::new(scene(&[(10, 20), (11, 20), (12, 21)])?);
+        let warm = LiveRenderer::start(&store, config.clone())?;
+        let mut previous = warm.recv_timeout(wait)?;
+        for objects in [&[(10, 20), (12, 21)][..], &[(10, 20)], &[(13, 22)]] {
+            store.publish(store.head().revision(), "test", scene(objects)?)?;
+            let frame = warm.recv_timeout(wait)?;
+            assert_eq!(frame.revision, store.head().revision(), "{objects:?}");
+            let fresh = LiveRenderer::start(&SceneStore::new(scene(objects)?), config.clone())?
+                .recv_timeout(wait)?;
+            assert_eq!(frame.rgba8, fresh.rgba8, "stale object in {objects:?}");
+            assert_ne!(frame.rgba8, previous.rgba8, "{objects:?}");
+            previous = frame;
+        }
+        Ok(())
+    }
+
     fn projection_scene(miniature: bool) -> Scene {
         let mut scene = Scene::default();
         scene
