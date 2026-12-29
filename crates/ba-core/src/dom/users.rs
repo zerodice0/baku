@@ -40,6 +40,20 @@ impl UserCounts {
     pub(super) fn all(&self, file: &Blend<'_>) -> &HashMap<u64, i64> {
         self.bulk.get_or_init(|| compute_id_users(file))
     }
+
+    /// The first cached count that differs from a full recount: `(id, cached, full)`.
+    pub(super) fn mismatch(&self, file: &Blend<'_>) -> Option<(u64, i64, i64)> {
+        if self.is_empty() { return None; }
+        let full = compute_id_users(file);
+        let count = |old: &u64| full.get(old).copied().unwrap_or(0);
+        self.first.get().map(|&(old, cached)| (old, cached, count(&old)))
+            .into_iter()
+            .chain(self.bulk.get().into_iter().flat_map(|bulk| {
+                bulk.keys().chain(full.keys())
+                    .map(|old| (*old, bulk.get(old).copied().unwrap_or(0), count(old)))
+            }))
+            .find(|&(_, cached, full)| cached != full)
+    }
 }
 
 fn anim_data<'a>(value: Value<'a>, bump: &mut impl FnMut(u64)) {

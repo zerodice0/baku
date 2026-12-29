@@ -716,6 +716,8 @@ struct LocalEdits {
     plain_mesh_basis: bool,
     owners: im::HashSet<u64>,
     pose_channels: im::HashMap<u64, im::HashSet<u64>>,
+    /// Modifier stacks dirtied independently of their source mesh ID.
+    modifiers: im::HashSet<u64>,
     meshes: im::HashSet<u64>,
     links: im::Vector<(u64, u64, bool)>,
     child_links: im::Vector<(u64, u64)>,
@@ -731,8 +733,8 @@ impl LocalEditKind {
         if matches!((self, next), (Self::Transform, Self::LocalAnimation) | (Self::LocalAnimation, Self::Transform)) {
             return Some(Self::LocalAnimation);
         }
-        let plain = |kind| matches!(kind, Self::Transform | Self::ObjectName | Self::ObjectStructure);
-        (plain(self) && plain(next)).then_some(Self::ObjectStructure)
+        let structural = |kind| matches!(kind, Self::Transform | Self::ObjectName | Self::ObjectStructure | Self::LocalModifier);
+        (structural(self) && structural(next)).then_some(Self::ObjectStructure)
     }
 }
 
@@ -1727,7 +1729,7 @@ impl Document {
                 self.local_edits = Some(LocalEdits {
                     kind, base, plain_mesh_basis,
                     owners: im::HashSet::new(), pose_channels: im::HashMap::new(),
-                    meshes: im::HashSet::new(), links: im::Vector::new(),
+                    modifiers: im::HashSet::new(), meshes: im::HashSet::new(), links: im::Vector::new(),
                     child_links: im::Vector::new(), bases: im::Vector::new(),
                 });
             }
@@ -1755,6 +1757,9 @@ impl Document {
                     }));
                 } else {
                     edits.owners.extend(keys().map(|key| key.owner));
+                    if kind == LocalEditKind::LocalModifier {
+                        edits.modifiers.extend(keys().map(|key| key.owner));
+                    }
                     if kind == LocalEditKind::Pose {
                         for key in &finished.changed_keys {
                             edits.pose_channels.entry(key.owner).or_default().insert(key.old);
@@ -1800,12 +1805,13 @@ impl Document {
         }
 
         let frame_only = preserve_authored_rev && preserve_plan_rev;
-        self.driver_state = Arc::new(if frame_only {
+        let independent_fields = finished.object_transforms_only || finished.object_names_only;
+        self.driver_state = Arc::new(if frame_only || independent_fields {
             self.driver_state.next_frame(self.file.blend())
         } else {
             self.driver_state.next(self.file.blend())
         });
-        if !frame_only && frame_bindings_changed {
+        if !frame_only && !independent_fields && frame_bindings_changed {
             self.frame_bindings = Arc::new(OnceLock::new());
         }
         let old_generation = self.doc_generation;
@@ -1822,7 +1828,9 @@ impl Document {
         if self.object_ids.get().is_some() || Arc::strong_count(&self.object_ids) > 1 {
             self.object_ids = Arc::new(OnceLock::new());
         }
-        if !self.users_cache.is_empty() || Arc::strong_count(&self.users_cache) > 1 {
+        if !frame_only && !independent_fields
+            && (!self.users_cache.is_empty() || Arc::strong_count(&self.users_cache) > 1)
+        {
             self.users_cache = Arc::default();
         }
         if !preserve_authored_rev {
@@ -1956,7 +1964,6 @@ impl Document {
         doc.mesh_rows = None;
         doc.mesh_topology = None;
         doc.object_ids = Arc::new(OnceLock::new());
-        doc.users_cache = Arc::default();
         let confined = crate::blend_bridge::external_reads_confined();
         if crate::blend_bridge::position_page_trace_enabled() {
             eprintln!("BA_MESH_PAGES lower rows={} confined={confined} tracking={} stacks={}",
@@ -3140,6 +3147,7 @@ impl NativeEngine {
                 plain_mesh_basis: false,
                 owners: im::HashSet::new(),
                 pose_channels: im::HashMap::new(),
+                modifiers: im::HashSet::new(),
                 meshes: im::HashSet::new(),
                 links: im::Vector::new(),
                 child_links: im::Vector::new(),
@@ -3173,6 +3181,7 @@ impl NativeEngine {
                 plain_mesh_basis: false,
                 owners: [object.old()].into_iter().collect(),
                 pose_channels: im::HashMap::new(),
+                modifiers: im::HashSet::new(),
                 meshes: im::HashSet::new(),
                 links: im::Vector::new(),
                 child_links: im::Vector::new(),

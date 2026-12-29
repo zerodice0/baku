@@ -733,6 +733,10 @@ fn stereo_camera_pose(data: ba_blend::Value<'_>, pose: Mat4, left: bool) -> (Mat
     (unscaled * local * scale, shift)
 }
 
+fn camera_focus_target(camera: &Camera) -> Option<u64> {
+    camera.focus_object.filter(|_| camera.use_dof && camera.focus_subtarget.is_empty())
+}
+
 fn camera(
     entity: Id,
     c: &Camera,
@@ -1679,19 +1683,34 @@ impl EvalCache {
         Ok(Some((snapshot, polygons)))
     }
 
-    /// Read a translation from the same validated basis as the last snapshot.
-    /// Commands still publish one checked graph containing all their edits.
-    pub(crate) fn pending_world_translation(
+    pub(crate) fn visit_parent_children(
+        &self, revision: u64, parents: impl Iterator<Item = u64>, mut visit: impl FnMut(u64, u64),
+    ) -> bool {
+        let guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(plain) = guard.last.as_ref().filter(|last| last.authored_rev == Some(revision))
+            .and_then(|last| last.plan.as_ref()?.plain_objects.as_ref())
+        else { return false; };
+        for parent in parents {
+            if let Some(children) = plain.children.get(&parent) {
+                for &child in children {
+                    visit(parent, child);
+                }
+            }
+        }
+        true
+    }
+
+    /// Read an object and its ancestors without evaluating geometry. The
+    /// journal carries links not yet reflected in the validated plan.
+    pub(crate) fn pending_object_world(
         &self,
         sidecar: &BlendSidecar,
         path: &Path,
         base: u64,
-        owners: &im::HashSet<u64>,
+        links: Option<&im::Vector<(u64, u64, bool)>>,
+        keyframes_changed: bool,
         object: u64,
     ) -> Option<[f32; 16]> {
-        if owners.len() != 1 || !owners.contains(&object) {
-            return None;
-        }
         let guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let last = guard.last.as_ref()?;
         let blend = sidecar.blend();
@@ -1705,28 +1724,54 @@ impl EvalCache {
             || last.evaluation != blend.evaluation()
             || last.has_nonlocal_warnings()
             || !last.external_cache_inputs.is_empty()
-            || (last.frame_bits, last.subframe_bits) != frame_bits(blend)
-            || !plan.isolated_transforms.contains(&object)
+            || crate::dom::render::active_render_view(source_scene(blend)).is_some()
         {
             return None;
         }
-        let mut entity = last.snapshot.as_ref()?.entity(sidecar.object_key(object))?;
-        let basis = entity.transform;
-        let mut raw = blend.object(object)?;
-        if plan.dyn_xform_obs.contains(&object) || (raw.parent.is_some() && blend.object_world(object).is_none()) {
-            return None;
-        }
-        animation::layer_geometry::apply_plain_mode(blend, &mut raw);
-        set_object_transform(&mut entity, &raw);
-        for axis in [0, 4, 8] {
-            if entity.transform[axis..axis + 3] != basis[axis..axis + 3]
-                || !entity.transform[axis + 3].is_finite()
-            {
-                return None;
+        let plain = plan.plain_objects.as_ref()?;
+        let mut count = plain.links.get(&object).copied().unwrap_or(0);
+        for &(_, collection, added) in links.into_iter().flatten().filter(|event| event.0 == object) {
+            if plain.collections.contains(&collection) {
+                count = if added { count.checked_add(1)? } else { count.checked_sub(1)? };
             }
         }
-        // The wire format canonicalizes both signs of zero to +0.
-        Some(matrix(entity.transform.map(|x| if x == 0. { 0. } else { x })).to_cols_array())
+        if count == 0 && plan.membership.is_some()
+            && source_scene(blend).filter(|scene| scene.string("r.engine") == "CYCLES")
+                .is_none_or(|scene| adaptive_subd::camera(scene) != object)
+        {
+            return Some(Mat4::IDENTITY.to_cols_array());
+        }
+        let world = if let Some(world) = blend.object_world(object) {
+            world
+        } else {
+            if keyframes_changed {
+                return None;
+            }
+            let inputs = (plan.cached_actions.as_slice(), plan.cached_stacks.as_ref());
+            let mut chain = Vec::new();
+            let mut seen = HashSet::new();
+            let mut old = object;
+            while old != 0 {
+                let raw = blend.get(old).filter(|raw| raw.ty() == "Object")?;
+                if !seen.insert(old) || raw.ptr("id.lib") != 0 || raw.ptr("constraints.first") != 0
+                    || raw.int("partype") & 15 != 0
+                    || (raw.ptr("adt") != 0 && eval_plan::transform_action(blend, raw, inputs.0).is_none())
+                {
+                    return None;
+                }
+                chain.push(blend.object(old)?);
+                old = raw.ptr("parent");
+            }
+            let (frame, subframe) = scene_frame(blend);
+            let mut warnings = Vec::new();
+            animation::sample_actions(blend, &mut chain, frame as f32 + subframe, &mut warnings, None, Some(inputs));
+            if !warnings.is_empty() {
+                return None;
+            }
+            chain.first()?.matrix_world
+        };
+        let matrix = Mat4::from_cols_array_2d(&world);
+        matrix.is_finite().then(|| matrix.to_cols_array().map(|v| if v == 0. { 0. } else { v }))
     }
 
     pub(crate) fn lower_transform_edits(
@@ -1849,7 +1894,9 @@ impl EvalCache {
             eval_plan::remember_dynamic_pose(plan, object, true);
         }
         for (owner, entity) in entities {
-            plan.static_worlds.insert(owner, matrix(entity.transform));
+            if let Some(worlds) = &mut plan.static_worlds {
+                worlds.insert(owner, matrix(entity.transform));
+            }
             last.base_scene.entities.insert(entity.id, entity);
         }
         // Only the transform-inclusive digest became stale.
@@ -1886,13 +1933,16 @@ impl EvalCache {
         {
             return Ok(None);
         }
-        let (Some(plan), Some(previous)) = (&last.plan, &last.snapshot) else {
+        let (Some(plan), Some(previous)) = (&mut last.plan, &last.snapshot) else {
             return Ok(None);
         };
         if plan.plain_objects.is_none() {
             return Ok(None);
         }
-        let mut patch = graph::SnapshotPatch::default();
+        let named_light_settings = last.base_scene.assets.0.values()
+            .any(|data| surface::light_settings::has_object_records(data) && data.starts_with(b"BALIT001"));
+        let mut puts = Vec::new();
+        let mut renamed = Vec::new();
         for &owner in owners {
             let Some(raw) = blend.get(owner) else { return Ok(None); };
             if raw.ty() == "Mesh" {
@@ -1901,28 +1951,38 @@ impl EvalCache {
                 // the object and modifier rather than the mesh datablock.
                 continue;
             }
-            if raw.ty() != "Object" || plan.geometry_targets.contains(&owner)
+            if raw.ty() != "Object" || named_light_settings || plan.geometry_targets.contains(&owner)
                 || last.modifier_diagnostics.as_ref().is_some_and(|owners| owners.contains_key(&owner))
             {
                 return Ok(None);
             }
-            let Some(mut entity) = previous.entity(sidecar.object_key(owner)) else { continue; };
-            let name = raw.id_name();
-            entity.name = if name.is_empty() { NULL } else { patch.resources.string(name)? };
-            patch.entities_put.push(entity);
-        }
-        let snapshot = if patch.entities_put.is_empty() {
-            Arc::clone(previous)
-        } else {
-            let names = patch.resources.clone();
-            let renamed = patch.entities_put.clone();
-            let snapshot = Arc::new(previous.patch_incremental(patch)?);
-            last.base_scene.resources.extend_from(names);
-            for entity in renamed {
-                last.base_scene.entities.insert(entity.id, entity);
+            renamed.push((owner, raw.id_name()));
+            if let Some(entity) = previous.entity(sidecar.object_key(owner)) {
+                puts.push((entity, raw.id_name().to_owned()));
             }
-            snapshot
+        }
+        let snapshot = if puts.is_empty() {
+            Arc::clone(previous)
+        } else if let Some(next) = previous.patch_plain_entities(&puts, &[], None)? {
+            Arc::new(next)
+        } else {
+            let mut patch = graph::SnapshotPatch::default();
+            for (entity, name) in &puts {
+                let mut entity = entity.clone();
+                entity.name = if name.is_empty() { NULL } else { patch.resources.string(name)? };
+                patch.entities_put.push(entity);
+            }
+            Arc::new(previous.patch_incremental(patch)?)
         };
+        for (mut entity, name) in puts {
+            entity.name = if name.is_empty() { NULL } else { last.base_scene.resources.string(&name)? };
+            last.base_scene.entities.insert(entity.id, entity);
+        }
+        for (owner, name) in renamed {
+            if let Some((object, _)) = plan.dyn_base_objects.iter_mut().find(|(object, _)| object.old == owner) {
+                name.clone_into(&mut object.name);
+            }
+        }
         last.non_scene_hash = None;
         last.authored_rev = Some(plan_rev);
         last.snapshot = Some(Arc::clone(&snapshot));
@@ -1941,9 +2001,11 @@ impl EvalCache {
         plan_rev: u64,
         owners: &im::HashSet<u64>,
         mesh_edits: &im::HashSet<u64>,
+        modifier_edits: &im::HashSet<u64>,
         links: &im::Vector<(u64, u64, bool)>,
         child_links: &im::Vector<(u64, u64)>,
         bases: &im::Vector<(u64, u64, bool)>,
+        transforms_only: bool,
     ) -> Result<Option<(Arc<Snapshot>, Vec<String>, PreviewPolygonMap)>> {
         let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let Some(last) = guard.last.as_mut().and_then(Arc::get_mut) else { return Ok(None) };
@@ -1959,15 +2021,15 @@ impl EvalCache {
             || !last.axes.is_empty()
             || last.has_staged_mesh_attributes
             || (last.frame_bits, last.subframe_bits) != frame_bits(blend)
+            || crate::dom::render::active_render_view(source_scene(blend)).is_some()
         {
             return Ok(None);
         }
         let (Some(plan), Some(previous)) = (&mut last.plan, &last.snapshot) else { return Ok(None) };
         let Some(plain) = &mut plan.plain_objects else { return Ok(None) };
-        let special_lights = last.base_scene.assets.0.values().any(|data| {
-            data.starts_with(b"BALIT001") || data.starts_with(b"BALIT002")
-        });
-        if special_lights && (!owners.is_empty() || !child_links.is_empty()) {
+        // A collection edit can affect every receiver of linked lights.
+        if !transforms_only && (!owners.is_empty() || !child_links.is_empty()) && plain.light_settings.is_none()
+        {
             return Ok(None);
         }
         let mut added_collections = HashSet::new();
@@ -2022,6 +2084,8 @@ impl EvalCache {
         let mut transforms = Vec::with_capacity(affected.len());
         let mut extras = graph::SnapshotPatch::default();
         let mut mesh_updates = HashMap::new();
+        let mut cameras = HashMap::new();
+        let mut focus_targets = Vec::new();
         let mut active_camera = last.base_scene.render.camera;
         let default_id = key(last.namespace, b"MA", 0);
         let mut needs_default = false;
@@ -2031,19 +2095,27 @@ impl EvalCache {
         let mut warnings = Vec::new();
         let mut diagnostic_edits = Vec::new();
         let frame = last.base_scene.frame as f32 + last.base_scene.subframe;
+        let dicing_camera = source_scene(blend).filter(|scene| scene.string("r.engine") == "CYCLES")
+            .map_or(0, adaptive_subd::camera);
         for old in affected {
             let had_diagnostics = last.modifier_diagnostics.as_ref().is_some_and(|owners| owners.contains_key(&old));
             if blend.get(old).is_some_and(|raw| raw.ty() == "Mesh") {
                 // A data-block rename coalesced with other structural edits.
                 continue;
             }
-            if plain.camera_targets.contains(&old) || plan.geometry_targets.contains(&old)
-                || plan.dyn_geom_obs.contains(&old)
+            if plan.geometry_targets.contains(&old) || plan.dyn_geom_obs.contains(&old)
                 || plan.dyn_camera_obs.contains(&old) || plan.dyn_light_obs.contains(&old)
             {
                 return Ok(None);
             }
+            if plain.camera_targets.contains(&old) {
+                focus_targets.push(old);
+            }
             let id = sidecar.object_key(old);
+            let raw = blend.get(old);
+            if !transforms_only && plain.light_settings.as_ref().is_some_and(|settings| !settings.unchanged(id, raw)) {
+                return Ok(None);
+            }
             let previous_entity = last.base_scene.entities.get(&id);
             if previous_entity.is_some_and(|entity| entity.parent != [0; 16] || entity.attrs != NULL
                 || entity.motion != NULL || entity.override_slots != NULL)
@@ -2051,11 +2123,14 @@ impl EvalCache {
                 return Ok(None);
             }
             let count = membership.get(&old).or_else(|| plain.links.get(&old)).copied().unwrap_or(0);
-            let next = if let Some(raw) = blend.get(old) {
+            if old == dicing_camera && count == 0 {
+                // The dicing camera's membership is not described by collection links.
+                return Ok(None);
+            }
+            let next = if let Some(raw) = raw {
                 if raw.ty() != "Object" || raw.ptr("id.lib") != 0
                     || raw.ptr("constraints.first") != 0 || raw.int("partype") & 15 != 0
                     || raw.ptr("instance_collection") != 0
-                    || surface::light_settings::has_object_overrides(raw)
                 {
                     return Ok(None);
                 }
@@ -2116,10 +2191,12 @@ impl EvalCache {
                     None
                 } else {
                     if had_diagnostics && !evaluated {
-                        return Ok(None);
+                        diagnostic_edits.push((old, None));
                     }
                     if geometry != [0; 16]
-                        && (mesh_edits.contains(&object.data) || !last.meshes.contains_key(&geometry))
+                        && (mesh_edits.contains(&object.data) || modifier_edits.contains(&old)
+                            || !last.meshes.contains_key(&geometry)
+                            || had_diagnostics && !transforms_only && evaluated)
                         && !mesh_updates.contains_key(&geometry)
                     {
                         let slots = if object.material_slots.is_empty() {
@@ -2184,21 +2261,35 @@ impl EvalCache {
                     match object.ty {
                         ObjectType::Light => {
                             let Some(raw) = blend.get(object.data).filter(|raw| {
-                                raw.ptr("nodetree") == 0 && raw.ptr("adt") == 0 && raw.ptr("id.lib") == 0
+                                raw.ptr("adt") == 0 && raw.ptr("id.lib") == 0
                             }) else { return Ok(None); };
                             let Some(data) = blend.light(raw.old()) else { return Ok(None); };
                             if entity.visibility != 0 {
-                                extras.lights_put.push((id, light(id, &data, pose)));
+                                let previous = last.base_scene.lights.get(&id);
+                                let mut next = light(id, &data, pose);
+                                if raw.ptr("nodetree") != 0 {
+                                    let Some(old_light) = previous.filter(|_| plain.light_data.get(&old) == Some(&object.data))
+                                    else { return Ok(None); };
+                                    next.shader = old_light.shader;
+                                    next.options = old_light.options;
+                                }
+                                if previous != Some(&next) {
+                                    extras.lights_put.push((id, next));
+                                }
                             } else if last.base_scene.lights.contains_key(&id) {
                                 extras.lights_remove.push(id);
                             }
                         }
                         ObjectType::Camera => {
                             let Some(raw) = blend.get(object.data).filter(|raw| {
-                                raw.ptr("adt") == 0 && raw.ptr("dof.focus_object") == 0 && raw.ptr("id.lib") == 0
+                                raw.ptr("adt") == 0 && raw.ptr("id.lib") == 0
                             }) else { return Ok(None); };
                             let Some(data) = blend.camera(raw.old()) else { return Ok(None); };
-                            extras.cameras_put.push((id, camera(id, &data, pose, None)?));
+                            if camera_focus_target(&data).is_some_and(|target| plan.dyn_xform_obs.contains(&target)) {
+                                // Adding a camera with animated focus also changes the frame closure.
+                                return Ok(None);
+                            }
+                            cameras.insert(id, (data, pose));
                             if active_camera == [0; 16] {
                                 active_camera = id;
                             }
@@ -2246,6 +2337,52 @@ impl EvalCache {
                 puts.push((entity, name));
             }
         }
+        if !focus_targets.is_empty() {
+            let refs = blend.id_referrers();
+            let mut data_seen = HashSet::new();
+            let removed: HashSet<_> = removes.iter().copied().collect();
+            for target in focus_targets {
+                for reference in refs.of(target) {
+                    if reference.meta.code != *b"CA\0\0" || data_seen.contains(&reference.owner) {
+                        continue;
+                    }
+                    let Some(data) = blend.camera(reference.owner).filter(|data| camera_focus_target(data) == Some(target))
+                    else { continue; };
+                    data_seen.insert(reference.owner);
+                    if blend.get(data.old).is_none_or(|raw| raw.ptr("adt") != 0 || raw.ptr("id.lib") != 0) {
+                        return Ok(None);
+                    }
+                    for owner in blend.object_data_users(data.old) {
+                        let id = sidecar.object_key(owner);
+                        if !removed.contains(&id) && !cameras.contains_key(&id)
+                            && let Some(entity) = last.base_scene.entities.get(&id)
+                            && last.base_scene.cameras.contains_key(&id)
+                        {
+                            cameras.insert(id, (data.clone(), matrix(entity.transform)));
+                        }
+                    }
+                }
+            }
+        }
+        if !cameras.is_empty() {
+            let mut edited_worlds = HashMap::new();
+            if cameras.values().any(|(data, _)| camera_focus_target(data).is_some()) {
+                edited_worlds.extend(puts.iter().map(|(e, _)| (e.id, Some(matrix(e.transform)))));
+                edited_worlds.extend(removes.iter().map(|&id| (id, None)));
+            }
+            for (id, (data, pose)) in cameras {
+                let focus = camera_focus_target(&data).and_then(|old| {
+                    let id = sidecar.object_key(old);
+                    edited_worlds.get(&id).copied().unwrap_or_else(|| {
+                        last.base_scene.entities.get(&id).map(|e| matrix(e.transform))
+                    })
+                });
+                let next = camera(id, &data, pose, focus)?;
+                if last.base_scene.cameras.get(&id) != Some(&next) {
+                    extras.cameras_put.push((id, next));
+                }
+            }
+        }
         let mut removed_meshes = Vec::new();
         for (&id, &delta) in &geometry {
             let Some(users) = plan.geometry_users.get(&id).copied().unwrap_or(0).checked_add_signed(delta)
@@ -2256,7 +2393,8 @@ impl EvalCache {
         }
         let mut order_edit = None;
         if blend.evaluation() == ba_blend::scene::InstanceMode::Render
-            && (!links.is_empty() || !bases.is_empty() || !removes.is_empty())
+            && (!bases.is_empty() || !removes.is_empty()
+                || puts.iter().any(|(entity, _)| !last.base_scene.entities.contains_key(&entity.id)))
         {
             // Replay base changes on the previous order: new bases append,
             // removed ones drop out. Other objects keep their positions.
@@ -2462,13 +2600,23 @@ impl EvalCache {
                     plan.isolated_transforms.remove(&parent);
                 }
             }
-            if let Some((_, Some(world))) = update {
-                plan.static_worlds.insert(old, world);
-            } else {
-                plan.static_worlds.remove(&old);
+            if let Some(worlds) = &mut plan.static_worlds {
+                if let Some((_, Some(world))) = update {
+                    worlds.insert(old, world);
+                } else {
+                    worlds.remove(&old);
+                }
             }
-            if update.is_some() && !plain.children.contains_key(&old)
-                && blend.get(old).is_some_and(|raw| matches!(raw.int("type"), 0 | 1))
+            let raw = blend.get(old);
+            if !transforms_only {
+                if let Some(light) = raw.filter(|raw| raw.int("type") == 10) {
+                    plain.light_data.insert(old, light.ptr("data"));
+                } else {
+                    plain.light_data.remove(&old);
+                }
+            }
+            if update.is_some() && !plain.children.contains_key(&old) && !plain.camera_targets.contains(&old)
+                && raw.is_some_and(|raw| matches!(raw.int("type"), 0 | 1))
             {
                 plan.isolated_transforms.insert(old);
             } else {
@@ -2759,7 +2907,7 @@ impl EvalCache {
                 return Ok(None);
             }
             let graph = surface::material_graph_with_context(
-                blend, &material, &mut temp, dir, Some(&plan.static_worlds), true, &mut warnings,
+                blend, &material, &mut temp, dir, plan.static_worlds.as_ref(), true, &mut warnings,
             ).with_context(|| format!("material {}", material.name))?;
             if !warnings.is_empty() || !temp.assets.0.is_empty() || !isolated_surface(&graph) {
                 return Ok(None);
@@ -5096,9 +5244,7 @@ fn lower_impl(
     }
     warnings.extend_from_slice(&world_warnings);
     for (id, c) in camera_objects {
-        let focus = c
-            .focus_object
-            .filter(|_| c.use_dof && c.focus_subtarget.is_empty())
+        let focus = camera_focus_target(c)
             .and_then(|old| scene.entities.get(&key(b"OB", old)))
             .map(|e| matrix(e.transform));
         let mut pose = matrix(scene.entities[&id].transform);

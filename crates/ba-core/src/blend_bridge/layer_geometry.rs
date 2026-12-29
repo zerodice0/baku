@@ -151,33 +151,64 @@ pub(in crate::blend_bridge) fn apply_plain_mode(file: &Blend<'_>, object: &mut b
     }
 }
 
+/// Layer contributions are invariant across frame changes in the same plan.
+#[derive(Clone, Default)]
+pub(in crate::blend_bridge) struct Visibility {
+    excluded: HashSet<u64>,
+    indirect: HashSet<u64>,
+    holdout: HashSet<u64>,
+}
+
+impl Visibility {
+    fn from_members(mut members: Membership) -> Self {
+        members.hidden.retain(|id| !members.visible.contains(id));
+        Self { excluded: members.hidden, indirect: members.indirect, holdout: members.holdout }
+    }
+
+    pub(in crate::blend_bridge) fn prepare(file: &Blend<'_>, plain: bool) -> Option<Self> {
+        if plain {
+            return Some(Self::default());
+        }
+        let (scene, active) = scene_and_layer(file)?;
+        layer_members(scene, active).map(Self::from_members)
+    }
+
+    pub(in crate::blend_bridge) fn apply(&self, file: &Blend<'_>, objects: &mut [ba_blend::scene::Object]) {
+        let viewport = file.evaluation() == ba_blend::scene::InstanceMode::Viewport;
+        for object in objects {
+            // A collection instance can use objects outside the active scene.
+            // Layer exclusion never disables the original prototype.
+            let id = object.old;
+            let excluded = self.excluded.contains(&id);
+            if viewport {
+                object.visibility.hide_render = excluded || object.hide_viewport;
+                object.visible = !object.visibility.hide_render;
+                continue;
+            }
+            if excluded {
+                object.visibility.hide_render = true;
+                object.visible = false;
+            }
+            if self.indirect.contains(&id) {
+                object.visibility.hide_camera = true;
+            }
+            if self.holdout.contains(&id) {
+                object.visibility.holdout = true;
+            }
+        }
+    }
+}
+
 pub(super) fn apply(file: &Blend<'_>, objects: &mut [ba_blend::scene::Object]) {
     let Some((scene, active)) = scene_and_layer(file) else { return; };
     if scene.field("view_layers").is_none() {
         legacy_layers(file, &scene, objects);
-        return;
-    }
-    let Some(members) = layer_members(scene, active) else { return; };
-    for object in objects {
-        // A collection instance can use objects outside the active scene.
-        // Layer exclusion never disables the original prototype.
-        let id = object.old;
-        let excluded = members.hidden.contains(&id) && !members.visible.contains(&id);
-        if file.evaluation() == ba_blend::scene::InstanceMode::Viewport {
-            object.visibility.hide_render = excluded || object.hide_viewport;
-            object.visible = !object.visibility.hide_render;
-            continue;
+    } else if plain_visibility(file) {
+        for object in objects {
+            apply_plain_mode(file, object);
         }
-        if excluded {
-            object.visibility.hide_render = true;
-            object.visible = false;
-        }
-        if members.indirect.contains(&id) {
-            object.visibility.hide_camera = true;
-        }
-        if members.holdout.contains(&id) {
-            object.visibility.holdout = true;
-        }
+    } else if let Some(members) = layer_members(scene, active) {
+        Visibility::from_members(members).apply(file, objects);
     }
 }
 

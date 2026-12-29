@@ -104,8 +104,8 @@ pub(super) fn lower_local_edits(
 ) -> Result<Option<(Arc<BlendSidecar>, Arc<Snapshot>)>> {
     let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
     let structural = || cache.lower_object_structure(
-        sidecar, dir, path.file_stem(), edits.base, plan_rev, &edits.owners, &edits.meshes,
-        &edits.links, &edits.child_links, &edits.bases,
+        sidecar, dir, path.file_stem(), edits.base, plan_rev, &edits.owners, &edits.meshes, &edits.modifiers,
+        &edits.links, &edits.child_links, &edits.bases, edits.kind == super::LocalEditKind::Transform,
     );
     let lowered = match edits.kind {
         super::LocalEditKind::Transform => match cache.lower_transform_edits(
@@ -362,6 +362,41 @@ pub(super) struct PaintPointCache {
 }
 
 impl NativeEngine {
+    #[doc(hidden)]
+    pub fn check_incremental_evaluation_for_test(&self) -> Result<()> {
+        let current = self.snapshot();
+        let mut cold = self.doc.clone();
+        cold.local_edits = None;
+        cold.eval_cache = Default::default();
+        cold.driver_state = Default::default();
+        let cold = cold.lower_document(true)?;
+        let expected = &cold.graph;
+        if current.root() != expected.root()
+            || !current.slabs().map(ba_scene_graph::Slab::bytes)
+                .eq(expected.slabs().map(ba_scene_graph::Slab::bytes))
+        {
+            return Err(ShimError::invalid(format!(
+                "incremental graph differs from full evaluation: {:?} vs {:?}",
+                current.root_record(), expected.root_record(),
+            )));
+        }
+        let mut diagnostics = self.warnings().iter().map(String::as_str).collect::<Vec<_>>();
+        let mut expected_diagnostics = cold.file.warnings().iter().map(String::as_str).collect::<Vec<_>>();
+        diagnostics.sort_unstable();
+        expected_diagnostics.sort_unstable();
+        if diagnostics != expected_diagnostics {
+            return Err(ShimError::invalid(format!(
+                "incremental warnings differ from full evaluation: {diagnostics:?} vs {expected_diagnostics:?}",
+            )));
+        }
+        if let Some((old, cached, full)) = self.doc.users_cache.mismatch(self.document()) {
+            return Err(ShimError::invalid(format!(
+                "cached user count for {old:#x} differs from full count: {cached} vs {full}",
+            )));
+        }
+        Ok(())
+    }
+
     /// Use the evaluated cage's identity or the authored position payload's
     /// identity. Weight and color edits alone do not invalidate authored BVHs.
     pub fn paint_point_index(
@@ -2776,6 +2811,136 @@ mod tests {
             full.eval_cache = Default::default();
             assert_eq!(after.root(), full.lower_document(true)?.graph.root(), "structure edit {edit}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn mixed_objects_update_world_and_frame_without_relowering_the_scene() -> Result<()> {
+        use crate::dom::Kind;
+        let mut engine = NativeEngine::from_bytes(
+            &ResetSpec { factory: true, ..Default::default() }.encode()?,
+        )?;
+        let cube = engine.find(Kind::Object, "Cube")?;
+        let camera = engine.find(Kind::Object, "Camera")?;
+        let camera_data = engine.ptr(camera, "data")?.unwrap();
+        let root = engine.ptr(engine.active_scene()?, "collection")?.unwrap();
+        let (child, animated, light) = engine.defer_edit_no_flush(|e| {
+            let light_data = e.create(Kind::Light, "Node light")?;
+            let light = e.create_object("Node light", Some(light_data))?;
+            e.set_json(light, "pass_index", 3.into())?;
+            e.set_json(camera_data, "dof.use_dof", true.into())?;
+            e.set_ptr(camera_data, "dof.focus_object", Some(cube))?;
+            let child = e.create_object("Matrix child", None)?;
+            let animated = e.copy_id(cube)?;
+            e.link_object(root, animated)?;
+            e.keyframe_insert(animated, "location", -1, Some(1.))?;
+            e.set_vec(animated, "location", &[0., 0., 3.])?;
+            e.keyframe_insert(animated, "location", -1, Some(12.))?;
+            e.set_ptr(child, "parent", Some(cube))?;
+            e.set_vec(child, "location", &[2., 0., 0.])?;
+            Ok((child, animated, light))
+        })?;
+        engine.flush_deferred_eval()?;
+
+        for step in 0..7 {
+            let (actual, counts) = count_eval(|| {
+                let checkpoint = engine.checkpoint();
+                engine.defer_edit_no_flush(|e| {
+                    match step {
+                        0 => {
+                            e.set_vec(camera, "location", &[3., 1., 6.])?;
+                            e.set_vec(light, "location", &[3., 1., 3.])?;
+                            e.set_vec(cube, "location", &[5., 0., 0.])?;
+                            assert_eq!(e.edit_object_world_matrix(child)?[12], 7.);
+                        }
+                        1 => {
+                            e.set_ptr(child, "parent", None)?;
+                            assert_eq!(e.edit_object_world_matrix(child)?[12], 2.);
+                        }
+                        2 => e.set_json(animated, "name", "Animated copy".into())?,
+                        3 => {
+                            e.set_vec(light, "location", &[4., 1., 3.])?;
+                            e.create_modifier(cube, "SOLIDIFY", "Shell")?;
+                        }
+                        4 => e.set_vec(cube, "location", &[4., 1., 0.])?,
+                        5 => {
+                            let layer = e.view_layer()?;
+                            let base = e.value(layer)?.list("object_bases")
+                                .find(|base| base.ptr("object") == child.old()).unwrap();
+                            let (old, flag) = (base.old(), base.int("flag") | (1 << 8));
+                            // The observer path uses this general authoring edit, not the
+                            // indexed view-state update for a session without subscribers.
+                            e.edit(|edit| edit.word_column(layer.owner(), &[(old, flag)], "flag"))?;
+                            assert!(e.object_base_hidden(child, layer, None)?);
+                        }
+                        _ => {
+                            e.frame_set(6)?;
+                            let z = e.edit_object_world_matrix(animated)?[14];
+                            assert!(z > 0. && z < 3.);
+                            assert!(e.doc.lazy.flushed.get().is_none(), "matrix query lowered the scene");
+                        }
+                    }
+                    Ok(())
+                })?;
+                engine.validate_command_edits(&checkpoint)?;
+                Ok(engine.snapshot())
+            })?;
+            assert_eq!(counts.full_lowers, 0, "mixed edit {step}");
+            if step != 3 {
+                assert_eq!(counts.mesh_lowers, 0, "mixed edit {step}");
+            }
+            let (_, reopened) = lower_in_memory(
+                engine.exact_save(), &engine.doc.path, Some(engine.doc.file.namespace()),
+                Some(engine.doc.file.document_id()), None,
+            )?;
+            assert_eq!(actual.root(), reopened.root(), "mixed edit {step}");
+            assert!(actual.slabs().map(ba_scene_graph::Slab::bytes).eq(reopened.slabs().map(ba_scene_graph::Slab::bytes)),
+                "mixed edit {step}: live slabs differ");
+        }
+
+        let before = engine.checkpoint();
+        let error = engine.transaction(|e| {
+            e.set_vec(cube, "location", &[8., 0., 0.])?;
+            e.set_ptr(child, "parent", Some(cube))?;
+            assert_eq!(e.edit_object_world_matrix(child)?[12], 10.);
+            Err::<(), _>(ShimError::value("abort mixed edit"))
+        });
+        assert!(error.is_err());
+        assert_eq!(engine.exact_save(), before.exact_save());
+        assert_eq!(engine.snapshot().root(), before.snapshot_arc().root());
+        Ok(())
+    }
+
+    #[test]
+    fn local_scale_apply_preserves_child_world_and_matches_full_evaluation() -> Result<()> {
+        use crate::dom::Kind;
+        let mut engine = NativeEngine::from_bytes(
+            &ResetSpec { factory: true, ..Default::default() }.encode()?,
+        )?;
+        let cube = engine.find(Kind::Object, "Cube")?;
+        let child = engine.defer_edit_no_flush(|e| {
+            let child = e.create_object("Scaled child", None)?;
+            e.set_ptr(child, "parent", Some(cube))?;
+            e.set_vec(child, "location", &[1., 2., 3.])?;
+            e.set_vec(cube, "scale", &[2., 3., 4.])?;
+            Ok(child)
+        })?;
+        engine.flush_deferred_eval()?;
+        let child_world = engine.object_world_matrix(child)?;
+        let (actual, counts) = count_eval(|| {
+            let checkpoint = engine.checkpoint();
+            engine.defer_edit_no_flush(|e| {
+                assert!(e.apply_mesh_object_transforms(&[cube], Some(cube), [false, false, true], true, false)?);
+                Ok(())
+            })?;
+            engine.validate_command_edits(&checkpoint)?;
+            Ok(engine.snapshot())
+        })?;
+        assert_eq!(counts.full_lowers, 0);
+        assert_eq!(engine.object_world_matrix(child)?, child_world);
+        let mut cold = engine.doc.clone();
+        cold.eval_cache = Default::default();
+        assert_eq!(actual.root(), cold.lower_document(true)?.graph.root());
         Ok(())
     }
 
