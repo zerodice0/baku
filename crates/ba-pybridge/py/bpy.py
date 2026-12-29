@@ -2301,12 +2301,16 @@ def _layout_rna(owner,name):
 class UILayout:
     """Records draw calls as `{"type": method, "props": {...}, "children": [...]}`."""
 
+    @property
+    def property_split_factor(self):
+        return 0.4000000059604645  # Blender's Layout::PROPERTY_SPLIT_FACTOR (0.4f).
+
     def __init__(self,typ='layout',props=None,context=None):
         self._node={'type':typ,'props':props or {},'children':[]}
         self._context=dict(context or {})
 
     def __setattr__(self,key,value):
-        if key.startswith('_'): object.__setattr__(self,key,value)
+        if key.startswith('_') or key=='property_split_factor': object.__setattr__(self,key,value)
         elif _LAYOUT_DEFAULTS.get(key,_missing)==value: self._node['props'].pop(key,None)
         else: self._node['props'][key]=_encode(value)
 
