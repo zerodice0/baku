@@ -3447,6 +3447,16 @@ impl<'a> Blend<'a> {
         Some(equal_payloads(old, new))
     }
 
+    /// Distinct owners touched since a recent checkpoint, without comparing
+    /// their payloads. No answer is available across a reload or journal gap.
+    pub fn touched_owners_since(&self, before: &Blend<'_>) -> Option<impl Iterator<Item = u64>> {
+        let blocks = self.edited_blocks_since(before)?;
+        let mut previous = None;
+        Some(blocks.into_iter().filter_map(move |(owner, _, _)| {
+            (previous.replace(owner) != Some(owner)).then_some(owner)
+        }))
+    }
+
     /// Owners touched since a recent checkpoint and whether their contents
     /// changed. `None` per owner means its block layout may have changed;
     /// compare its full stream if block boundaries are not significant.

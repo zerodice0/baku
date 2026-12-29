@@ -39,6 +39,9 @@ pub struct Inputs {
     unverified: BTreeSet<String>,
     has_cache: bool,
     live_cache: Option<String>,
+    /// Document generation and count of objects with simulation modifiers.
+    /// Absent if any modifier list could not be resolved within its owner.
+    simulation_objects: Option<(u64, usize)>,
     /// The .blend relative paths resolve against, when the session has one.
     blend: Option<PathBuf>,
     inspection_error: Option<String>,

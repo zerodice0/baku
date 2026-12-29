@@ -220,9 +220,18 @@ impl Resources {
     }
 
     fn add(&mut self, kind: u16, format: u16, stride: u32, bytes: Vec<u8>) -> Result<H, Error> {
+        self.add_contiguous(kind, format, stride, bytes, wire::update_bytes)
+    }
+
+    fn add_contiguous(
+        &mut self, kind: u16, format: u16, stride: u32, bytes: Vec<u8>,
+        digest: impl FnOnce(&mut blake3::Hasher, &[u8]),
+    ) -> Result<H, Error> {
         let byte_len = bytes.len() as u64;
         let count = byte_len / u64::from(stride);
-        let hash = wire::slab_hash(kind, format, stride, count, &bytes);
+        let mut hash = wire::slab_hasher(kind, format, stride, count, byte_len);
+        digest(&mut hash, &bytes);
+        let hash = hash.finalize().into();
         let entry = Entry {
             hash,
             kind,
@@ -1397,7 +1406,10 @@ impl Snapshot {
             }
             edits.insert(*id, Some(hash));
         }
-        root.geometry = slabs.add(2, 1, 48, edit_directory(initial_geometry, edits))?;
+        // Hash the changed directory on the editing thread. For one table,
+        // waking and spinning the shared pool costs more CPU than its digest.
+        root.geometry = slabs.add_contiguous(2, 1, 48, edit_directory(initial_geometry, edits),
+            |hash, bytes| { hash.update(bytes); })?;
         let hash = slabs.record(1, &root)?;
         created.extend([root.geometry, hash]);
         let mut payload_bytes = self.payload_bytes;
@@ -1823,24 +1835,29 @@ fn same_edges(a: &Entity, b: &Entity) -> bool {
         && a.name == b.name
 }
 
-/// Merge already sorted directory rows and sorted edits without decoding
-/// unchanged IDs or allocating a tree for the entire directory.
+/// Merge sorted edits with sorted wire rows. Copy each unchanged run at once.
 fn edit_directory(bytes: &[u8], edits: BTreeMap<Id, Option<H>>) -> Vec<u8> {
-    let mut rows = bytes.as_chunks::<48>().0.iter().peekable();
+    let mut rows = bytes.as_chunks::<48>().0;
     let mut output = Vec::with_capacity(bytes.len() + edits.len() * 48);
     for (id, hash) in edits {
-        while let Some(row) = rows.next_if(|row| row[..16] < id[..]) {
-            output.extend_from_slice(row);
+        // Look just past the edited ID. Nearby changes avoid searching the
+        // entire tail, while sparse changes skip over runs of unchanged IDs.
+        let mut end = rows.len().min(1);
+        while end < rows.len() && rows[end - 1][..16] < id[..] {
+            end = end.saturating_mul(2).min(rows.len());
         }
-        rows.next_if(|row| row[..16] == id[..]);
+        let start = rows[..end].partition_point(|row| row[..16] < id[..]);
+        output.extend_from_slice(rows[..start].as_flattened());
+        rows = &rows[start..];
+        if rows.first().is_some_and(|row| row[..16] == id[..]) {
+            rows = &rows[1..];
+        }
         if let Some(hash) = hash {
             output.extend(id);
             output.extend(hash);
         }
     }
-    for row in rows {
-        output.extend_from_slice(row);
-    }
+    output.extend_from_slice(rows.as_flattened());
     output
 }
 
@@ -2077,6 +2094,35 @@ mod incremental_tests {
         let full = scene.build().unwrap();
         assert_eq!(structural.root(), full.root());
         assert_eq!(structural.diff(&patched).collect::<Vec<_>>(), full.diff(&patched).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn directory_patch_preserves_wire_order_across_mixed_edits() {
+        let mut entries: Directory = (2..=128_u8).step_by(2).map(|i| ([i; 16], [i; 32])).collect();
+        let mut resources = Resources::default();
+        let start = resources.directory(&entries).unwrap();
+        let edits = BTreeMap::from([
+            ([1; 16], Some([131; 32])),
+            ([2; 16], None),
+            ([16; 16], Some([132; 32])),
+            ([37; 16], None),
+            ([63; 16], Some([133; 32])),
+            ([94; 16], None),
+            ([128; 16], Some([134; 32])),
+            ([140; 16], Some([135; 32])),
+        ]);
+        let changed = edit_directory(resources.get(start), edits.clone());
+        for (id, hash) in edits {
+            if let Some(hash) = hash {
+                entries.insert(id, hash);
+            } else {
+                entries.remove(&id);
+            }
+        }
+        let canonical = resources.directory(&entries).unwrap();
+        assert_eq!(changed, resources.get(canonical));
+        let patched = resources.add_contiguous(2, 1, 48, changed, |hash, bytes| { hash.update(bytes); }).unwrap();
+        assert_eq!(patched, canonical);
     }
 
     #[test]
