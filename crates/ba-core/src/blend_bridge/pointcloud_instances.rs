@@ -195,7 +195,7 @@ pub(crate) fn decode_bapcld02(data: &[u8]) -> Option<DecodedPointCloud<'_>> {
     let entity: Id = take(&mut rest, 16)?.try_into().ok()?;
     let material: Id = take(&mut rest, 16)?.try_into().ok()?;
     let flags = take_u32(&mut rest)?;
-    if flags & !0x3 != 0 {
+    if flags & !0x7 != 0 {
         return None;
     }
     let count = take_u32(&mut rest)?;
@@ -379,6 +379,17 @@ pub(crate) fn encode_bapcld02(
     random: Option<&[f32]>,
     attrs: &[(&str, u32, &[f32])],
 ) -> Option<Vec<u8>> {
+    encode_pointcloud(entity, material, u32::from(world_space), points.iter().copied(), random, attrs)
+}
+
+fn encode_pointcloud(
+    entity: Id,
+    material: Id,
+    mut flags: u32,
+    points: impl ExactSizeIterator<Item = [f32; 4]> + Clone,
+    random: Option<&[f32]>,
+    attrs: &[(&str, u32, &[f32])],
+) -> Option<Vec<u8>> {
     let count = points.len();
     if count == 0 || count > i32::MAX as usize {
         return None;
@@ -386,9 +397,7 @@ pub(crate) fn encode_bapcld02(
     if random.is_some_and(|random| random.len() != count) {
         return None;
     }
-    if points
-        .iter()
-        .any(|point| point.iter().any(|value| !value.is_finite()) || point[3] < 0.0)
+    if points.clone().any(|point| point.iter().any(|value| !value.is_finite()) || point[3] < 0.0)
     {
         return None;
     }
@@ -396,10 +405,6 @@ pub(crate) fn encode_bapcld02(
         return None;
     }
     let attrs_len = attrs_validate(attrs, count)?;
-    let mut flags = 0u32;
-    if world_space {
-        flags |= 1;
-    }
     if random.is_some() {
         flags |= 2;
     }
@@ -416,7 +421,7 @@ pub(crate) fn encode_bapcld02(
     out.extend_from_slice(&flags.to_le_bytes());
     out.extend_from_slice(&(count as u32).to_le_bytes());
     for point in points {
-        for &value in point {
+        for value in point {
             push_f32(&mut out, value);
         }
     }
@@ -698,6 +703,16 @@ pub(crate) fn stage(
         let Some(geometry) = scene.entities.get(&entity).map(|record| record.geometry) else {
             continue;
         };
+        if pt.field("type").is_some() && pt.int("type") == 1 {
+            if !object.modifiers.iter().any(|modifier| super::eval::modifier_visible(blend, modifier)) {
+                if let Some(data) = read_pointcloud_data(blend, object.data) {
+                    let material = object.material_slots.first().filter(|slot| slot.material != 0)
+                        .map_or([0; 16], |slot| key(namespace, b"MA", slot.material));
+                    stage_splat(scene, entity, material, &data.positions, &data.attrs);
+                }
+            }
+            continue;
+        }
         let proto_name =
             read_idprop_str(pt, NativeEngine::INSTANCE_PROTO_PROP).filter(|name| !name.is_empty());
         let Some(data) = read_pointcloud_data(blend, object.data) else {
@@ -807,6 +822,25 @@ pub(crate) fn stage(
         }
     }
     Ok(())
+}
+
+/// Stage a Gaussian point cloud with its authored material, or Cycles' default
+/// Gaussian shader when the object has no material.
+pub(super) fn stage_splat(
+    scene: &mut Scene,
+    entity: Id,
+    material: Id,
+    positions: &[[f32; 3]],
+    attributes: &[(String, PointAttrValues)],
+) {
+    if material != [0; 16] {
+        ensure_materials(scene, &[material]);
+    }
+    let points = positions.iter().map(|&[x, y, z]| [x, y, z, 0.0]);
+    let attrs = extra_attrs(attributes, &["position", "radius", "random"]);
+    if let Some(bytes) = encode_pointcloud(entity, material, 4, points, None, &attrs) {
+        stage_asset(scene, bytes);
+    }
 }
 
 #[cfg(test)]

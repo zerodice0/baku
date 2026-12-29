@@ -1,7 +1,7 @@
 use super::{radical_inverse, refraction_roughness, screen::{self, Depth, HiZ, Ray, ThicknessEstimate}, trace::{Projection, TraceOptions}};
 use glam::{Vec2, Vec3, Vec4};
 
-fn refract(incident: Vec3, n: Vec3, eta: f32) -> Vec3 {
+pub(super) fn refract(incident: Vec3, n: Vec3, eta: f32) -> Vec3 {
     let cos = n.dot(incident);
     let k = 1. - eta*eta*(1.-cos*cos);
     if k < 0. { Vec3::ZERO } else { incident*eta - n*(eta*cos + k.sqrt()) }
@@ -71,34 +71,6 @@ fn ray_direction(n: Vec3, v: Vec3, alpha: f32, ior: f32, thick: bool, rnd: Vec2)
         Vec3::new(r.x,r.y,-r.z)
     } else { refract(-v,normal,if thick { ior } else { ior.recip() }) };
     x*l.x + y*l.y + n*l.z
-}
-
-/// Isotropic GGX transmission throughput, without Fresnel (already in the closure color).
-pub(super) fn direct(n: Vec3, v: Vec3, l: Vec3, ior: f32, eta: f32, roughness: f32) -> f32 {
-    let nv = n.dot(v);
-    let nl = -n.dot(l);
-    if nv <= 0. || nl <= 0. { return 0.; }
-    let alpha_sq = roughness.powi(4).max(1e-6);
-    let h0 = if ior == 0. { v + l + 2.*nl*n } else {
-        let h = v + l/eta;
-        if eta < 1. { -h } else { h }
-    };
-    let h = h0.normalize_or_zero();
-    let nh = n.dot(h);
-    if nh <= 0. { return 0.; }
-    let vh = v.dot(h);
-    let lh = l.dot(h);
-    let g1 = |cos: f32| 2.*cos/(cos + ((1.-alpha_sq)*cos*cos+alpha_sq).sqrt());
-    let d = (nh*alpha_sq - nh)*nh + 1.;
-    let distribution = alpha_sq / (std::f32::consts::PI*d*d);
-    let visible = g1(nv)*g1(nl);
-    if ior == 0. { return distribution*visible/(4.*nv); }
-    let ratio = eta.recip();
-    let lv = l.dot(v);
-    if if ratio < 1. { lv >= -ratio } else { lv*ratio >= -1. } { return 0.; }
-    let jacobian = (eta*vh + lh).powi(2);
-    if vh <= 0. || lh >= 0. || jacobian == 0. { return 0.; }
-    distribution*visible*(vh*lh).abs() / (nv*jacobian)
 }
 
 pub(super) struct BackLayer<'a> {

@@ -3401,7 +3401,8 @@ pub(super) fn python_call(run: &mut Run<'_>, name: &str, args: Vec<HostValue>) -
         "librecord" => library::library_record,
         "assetmark" => mark_asset, "assetclear" => clear_asset,
         // Explicitly expose the supported operations, not the whole dispatcher.
-        "apidatameta" if args.first().and_then(HostValue::as_str) == Some("type") =>
+        "apidatameta" if args.first().and_then(HostValue::as_str).is_some_and(|table|
+            matches!(table, "type" | "bpy_type" | "bpy_type_base" | "type_names")) =>
             apidata::metadata,
         "apidata" if args.first().and_then(HostValue::as_str).is_some_and(|op|
             matches!(op, "graph_ensure" | "graph_update" | "asset_generate_preview" | "user_clear" | "id_type"

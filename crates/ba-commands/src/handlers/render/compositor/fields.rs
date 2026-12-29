@@ -2,7 +2,8 @@
 //! while compiling, images are evaluated pixel by pixel.
 
 use super::*;
-use ba_core::blend_bridge::{ColumnKind, FieldNode, FieldResult, evaluate_field_node};
+use ba_core::blend_bridge::{ColumnKind, FieldColumn, FieldNode, FieldResult, evaluate_field_node};
+use std::borrow::Cow;
 use ba_blend::Blend;
 use std::sync::Arc;
 
@@ -20,7 +21,7 @@ pub(super) fn handles(idname: &str) -> bool {
         || idname.starts_with("ShaderNode")
         || matches!(
             idname,
-            "GeometryNodeSwitch" | "GeometryNodeIndexSwitch" | "GeometryNodeMenuSwitch" | "GeometryNodeObjectInfo"
+            "GeometryNodeObjectInfo"
                 | "GeometryNodeCameraInfo" | "GeometryNodeBoneInfo" | "GeometryNodeWarning" | "GeometryNodeIsViewport"
                 | "GeometryNodeInputObject" | "GeometryNodeInputActiveCamera" | "GeometryNodeInputFont"
                 | "GeometryNodeImportText"
@@ -28,13 +29,25 @@ pub(super) fn handles(idname: &str) -> bool {
 }
 
 impl Op {
-    fn evaluate(&self, values: &[Data<'_>], domain: Option<Shape>) -> Result<FieldResult, String> {
+    fn evaluate(&self, values: &[Data<'_>], domain: Option<Shape>, translation: [f32; 2]) -> Result<FieldResult, String> {
         let shape = domain.unwrap_or(Shape { w: 1, h: 1 });
         let rows = shape.len();
-        let columns: Vec<Vec<Pixel>> = values
+        let columns: Vec<_> = values
             .iter()
-            .map(|data| {
-                (0..rows).map(|i| data.pixel(shape, i % shape.w, i / shape.w)).collect()
+            .zip(&self.spec.inputs)
+            .map(|(data, (_, kind))| {
+                if let Data::Constant(pixel) = data {
+                    return FieldColumn::Single(*pixel);
+                }
+                if let Some((size, pixels)) = data.plane()
+                    && size == shape && translation == [0.; 2]
+                {
+                    return FieldColumn::Pixels(Cow::Borrowed(pixels));
+                }
+                let sample = data.typed_sampler_in_domain(shape, translation, matches!(kind, ColumnKind::Color));
+                FieldColumn::Pixels(Cow::Owned(
+                    (0..rows).map(|i| sample(i % shape.w, i / shape.w)).collect(),
+                ))
             })
             .collect();
         let positions = (self.coordinates && domain.is_some()).then(|| {
@@ -50,10 +63,12 @@ impl Op {
     }
 
     pub(super) fn apply(&self, values: &[Data<'_>], frame: Shape) -> Result<Data<'static>, String> {
-        let domain = values.iter().find_map(Data::shape).or(self.coordinates.then_some(frame));
-        match self.evaluate(values, domain)? {
+        let primary = values.iter().find(|d| d.shape().is_some());
+        let domain = primary.and_then(Data::shape).or(self.coordinates.then_some(frame));
+        let translation = primary.map_or([0.; 2], Data::translation);
+        match self.evaluate(values, domain, translation)? {
             FieldResult::Pixels(pixels) => Ok(match domain {
-                Some(shape) => Data::owned(shape, pixels),
+                Some(shape) => Data::owned(shape, pixels).on_domain(shape, primary.and_then(Data::realized_domain)),
                 None => Data::Constant(pixels[0]),
             }),
             FieldResult::Value(_) => Ok(Data::Constant([0.; 4])),
@@ -103,7 +118,7 @@ impl<'a> Compiler<'a> {
             })
             .collect();
         if !coordinates && let Some(values) = constants {
-            let out = op.evaluate(&values, None).map_err(|e| node_error(node, &e))?;
+            let out = op.evaluate(&values, None, [0.; 2]).map_err(|e| node_error(node, &e))?;
             return Ok(self.push(match out {
                 FieldResult::Pixels(pixels) => Step::Constant(pixels[0]),
                 FieldResult::Value(value) => Step::Context(value),

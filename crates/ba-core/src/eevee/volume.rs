@@ -28,6 +28,7 @@ fn value<'a>(graph: &'a MaterialGraph, id: u32, input: &str) -> Result<Option<&'
     } else { Ok(graph.nodes[&id].params.get(input)) }
 }
 
+#[derive(Clone, Copy)]
 pub(crate) struct StudioEnvironment<'a> {
     pub name: &'a str,
     pub rotation: f32,
@@ -56,6 +57,13 @@ pub(super) struct Sky {
     program: Option<(Program,f32)>,
     procedural: Vec<(super::sky::Sky,f32)>,
     transform: Option<Mat4>,
+    sun_threshold: f32,
+}
+
+pub(super) struct WorldSun {
+    pub direction: Vec3,
+    pub irradiance: Vec3,
+    pub half_angle: f32,
 }
 
 impl Sky {
@@ -91,6 +99,49 @@ impl Sky {
         });
         self.procedural.iter().fold(image,|sum,(model,strength)| sum+model.radiance(direction) * *strength)
     }
+    pub(super) fn indirect_radiance(&self, direction: Vec3) -> Vec3 {
+        let rgb = self.radiance(direction);
+        if self.sun_threshold > 0. { clamp_brightness(rgb, self.sun_threshold) } else { rgb }
+    }
+
+    pub(super) fn extract_procedural_sun(&mut self, threshold: f32) -> Option<WorldSun> {
+        if threshold <= 0. { return None; }
+        // Uniform solid-angle quadrature over the analytic disc. The disc may
+        // be smaller than an environment-map texel; do not rely on hitting it
+        // in the low-frequency ambient integration or storing it as f16.
+        const RADIAL: u32 = 8;
+        const AZIMUTH: u32 = 16;
+        let (mut irradiance, mut moment, mut weight) = (Vec3::ZERO, Vec3::ZERO, 0.);
+        for (sky, strength) in &self.procedural {
+            let Some((axis, half_angle)) = sky.sun_disc() else { continue; };
+            if *strength <= 0. { continue; }
+            let (u, v) = axis.any_orthonormal_pair();
+            let radius = (half_angle * 0.5).sin();
+            let solid_angle = 4. * PI * radius * radius;
+            let da = solid_angle / (RADIAL * AZIMUTH) as f32;
+            for i in 0..RADIAL {
+                let angle = 2. * (radius * ((i as f32 + 0.5) / RADIAL as f32).sqrt()).asin();
+                let (sin, cos) = angle.sin_cos();
+                for j in 0..AZIMUTH {
+                    let (y, x) = ((2. * PI / AZIMUTH as f32) * (j as f32 + 0.5 * (i % 2) as f32)).sin_cos();
+                    let ray = axis * cos + (u * x + v * y) * sin;
+                    let radiance = sky.radiance(ray) * *strength;
+                    let contribution = (radiance - clamp_brightness(radiance, threshold)) * da;
+                    let sample_weight = contribution.element_sum().max(0.);
+                    irradiance += contribution;
+                    weight += sample_weight;
+                    moment += ray * sample_weight;
+                }
+            }
+        }
+        if weight == 0. { return None; }
+        let direction = moment.try_normalize()?;
+        // Mean resultant length of a uniformly illuminated spherical cap.
+        let half_angle = (2. * (moment.length() / weight) - 1.).clamp(-1., 1.).acos();
+        self.sun_threshold = threshold;
+        Some(WorldSun { direction, irradiance, half_angle })
+    }
+
     pub(super) fn ambient(&self) -> Vec3 {
         if !self.dynamic() { return self.constant; }
         const N: usize = 128;
@@ -98,9 +149,13 @@ impl Sky {
             let z = 2. * (i as f32 + 0.5) / N as f32 - 1.;
             let phi = 2.399_963_1 * i as f32;
             let r = (1. - z*z).sqrt();
-            sum + self.radiance(Vec3::new(r*phi.cos(),r*phi.sin(),z))
+            sum + self.indirect_radiance(Vec3::new(r*phi.cos(),r*phi.sin(),z))
         }) / N as f32
     }
+}
+
+fn clamp_brightness(rgb: Vec3, threshold: f32) -> Vec3 {
+    rgb * (threshold / rgb.max_element().max(threshold))
 }
 
 pub(super) fn world(snapshot: &Snapshot, graph: &MaterialGraph, strength: f32) -> Result<(Sky,Medium)> {
@@ -440,6 +495,22 @@ impl<'a> Froxels<'a> {
             values.chunks_mut(slices).enumerate().for_each(|column| fill(&mut intervals,column));
         }
         Some(Self { size:[nx,ny],height,tile,depth,values })
+    }
+
+    pub fn segment(&self, x: usize, y: usize, range: [f32; 2]) -> Transfer {
+        let [near, far] = range;
+        if far <= near { return Transfer::EMPTY; }
+        let end = self.resolve(x, y, far);
+        if near <= self.depth.range[0] { return end; }
+        // The grid stores camera-to-depth transfers. Remove the shared front
+        // transfer to composite successive surface and Gaussian depth events.
+        let start = self.resolve(x, y, near);
+        let inverse = Vec3::select(start.transmission.cmpgt(Vec3::ZERO),
+            start.transmission.recip(), Vec3::ZERO);
+        Transfer {
+            light: ((end.light - start.light) * inverse).max(Vec3::ZERO),
+            transmission: (end.transmission * inverse).clamp(Vec3::ZERO, Vec3::ONE),
+        }
     }
 
     pub fn resolve(&self,x: usize,y: usize,z: f32) -> Transfer {

@@ -2,6 +2,7 @@
 //! the field interpreter with one row per pixel, or once for constants.
 
 use super::*;
+use std::borrow::Cow;
 
 #[path = "field_shader_image.rs"]
 pub(crate) mod shader_image;
@@ -75,18 +76,35 @@ pub enum FieldResult {
     Value(FieldValue),
 }
 
+pub enum FieldColumn<'a> {
+    Single([f32; 4]),
+    Pixels(Cow<'a, [[f32; 4]]>),
+}
+
 /// Evaluate `spec` on `rows` rows. `positions` answers unlinked texture
 /// coordinates; without it they are zero.
 pub fn evaluate_field_node(
-    file: &Blend<'_>, spec: &FieldNode, columns: &[Vec<[f32; 4]>], positions: Option<Vec<[f32; 3]>>, rows: usize,
+    file: &Blend<'_>, spec: &FieldNode, columns: &[FieldColumn<'_>], positions: Option<Vec<[f32; 3]>>, rows: usize,
 ) -> Result<FieldResult> {
     ensure!(columns.len() == spec.inputs.len(), "missing node input columns");
     let mut geo = Geo { positions: positions.unwrap_or_else(|| vec![[0.0; 3]; rows]), complete: true, cloud: true, ..Geo::default() };
     ensure!(geo.positions.len() == rows, "coordinate count differs from the image");
     let mut overrides = HashMap::new();
     for (&(socket, kind), column) in spec.inputs.iter().zip(columns) {
-        ensure!(column.len() == rows, "input column size differs from the image");
-        overrides.insert(socket, field_column(&mut geo, socket, kind, column));
+        let value = match column {
+            FieldColumn::Single(p) => match kind {
+                ColumnKind::Float => literal(Scalar::Float(p[0])),
+                ColumnKind::Int => literal(Scalar::Int(p[0] as i32)),
+                ColumnKind::Bool => literal(Scalar::Bool(p[0] > 0.0)),
+                ColumnKind::Vector => literal(Scalar::Vector([p[0], p[1], p[2]])),
+                ColumnKind::Color => Value::Color(*p),
+            },
+            FieldColumn::Pixels(pixels) => {
+                ensure!(pixels.len() == rows, "input column size differs from the image");
+                field_column(&mut geo, socket, kind, pixels)
+            }
+        };
+        overrides.insert(socket, value);
     }
     for (socket, constant) in &spec.constants {
         let value = match constant {

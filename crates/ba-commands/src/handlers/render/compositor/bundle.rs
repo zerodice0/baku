@@ -2,6 +2,22 @@ use std::sync::Arc;
 
 use super::{CommandError, Compiler, Record, SOCKET_UNAVAILABLE, Step, ValueType, context::Value, label, pixels};
 
+fn item_key(socket: Record<'_>) -> Option<i32> {
+    socket.string("identifier").strip_prefix("Item_")?.parse().ok()
+}
+
+fn switch_input<'a>(node: Record<'a>, selector: i32) -> Option<Record<'a>> {
+    match node.string("idname") {
+        "GeometryNodeSwitch" => socket(node, if selector == 0 { "False" } else { "True" }),
+        "GeometryNodeIndexSwitch" => usize::try_from(selector).ok().and_then(|i| {
+            node.list("inputs").filter(|s| s.int("flag") & SOCKET_UNAVAILABLE == 0
+                && item_key(*s).is_some()).nth(i)
+        }),
+        _ => node.list("inputs").find(|input| input.int("flag") & SOCKET_UNAVAILABLE == 0
+            && item_key(*input) == Some(selector)),
+    }
+}
+
 #[derive(Clone, Default)]
 pub(super) struct Bundle(Option<Arc<Vec<(String, Member)>>>);
 
@@ -96,38 +112,81 @@ impl<'a> Compiler<'a> {
         Ok(bundle)
     }
 
-    pub(super) fn selected_bundle_input(
-        &mut self, scope: usize, node: Record<'a>,
-    ) -> Result<Option<Record<'a>>, CommandError> {
-        let kind = node.string("idname");
-        let label = match kind {
+    fn switch_selector(&mut self, scope: usize, node: Record<'a>) -> Result<usize, CommandError> {
+        let label = match node.string("idname") {
             "GeometryNodeSwitch" => "Switch",
             "GeometryNodeIndexSwitch" => "Index",
             _ => "Menu",
         };
-        let selector = if let Some(input) = socket(node, label) {
-            let index = self.input(scope, input, ValueType::from_socket(input))?;
-            self.constant_input(index, &mut Default::default()).map_or(0, |p| p[0] as i32)
-        } else { 0 };
-        Ok(match kind {
-            "GeometryNodeSwitch" => socket(node, if selector == 0 { "False" } else { "True" }),
-            "GeometryNodeIndexSwitch" => usize::try_from(selector).ok().and_then(|i| {
-                node.list("inputs").filter(|s| s.int("flag") & SOCKET_UNAVAILABLE == 0
-                    && s.string("identifier").starts_with("Item_")).nth(i)
-            }),
-            _ => socket(node, &format!("Item_{selector}")),
-        })
-    }
-
-    pub(super) fn selected_bundle(
-        &mut self, scope: usize, node: Record<'a>, output: Record<'a>,
-    ) -> Result<usize, CommandError> {
-        if let Some(input) = self.selected_bundle_input(scope, node)? {
-            return self.input(scope, input, ValueType::Bundle);
+        match socket(node, label) {
+            Some(input) => self.input(scope, input, ValueType::from_socket(input)),
+            None => Ok(self.push(Step::Constant([0.; 4]))),
         }
-        Ok(self.default_input(output, ValueType::Bundle, ValueType::Bundle))
     }
 
+    pub(super) fn selected_switch_input(
+        &mut self, scope: usize, node: Record<'a>,
+    ) -> Result<Option<Record<'a>>, CommandError> {
+        let selector = self.switch_selector(scope, node)?;
+        let selector = self.constant_input(selector, &mut Default::default()).map_or(0, |p| p[0] as i32);
+        Ok(switch_input(node, selector))
+    }
+
+    pub(super) fn switch_output(
+        &mut self, scope: usize, node: Record<'a>, output: Record<'a>, ty: ValueType,
+    ) -> Result<usize, CommandError> {
+        let selector = self.switch_selector(scope, node)?;
+        let kind = node.string("idname");
+        let flag_output = kind == "GeometryNodeMenuSwitch" && output.string("identifier") != "Output";
+        if let Some(value) = self.constant_input(selector, &mut Default::default()) {
+            let selected = switch_input(node, value[0] as i32);
+            if flag_output {
+                let active = selected.is_some_and(|input| input.string("identifier") == output.string("identifier"));
+                return Ok(self.push(Step::Constant(pixels::scalar(f32::from(u8::from(active))))));
+            }
+            return match selected {
+                Some(input) => self.input(scope, input, ty),
+                None => Ok(self.default_input(output, ty, ty)),
+            };
+        }
+
+        // Domain-dependent scalar inputs are only known after their image has been produced.
+        // Preserve both branches in the plan, but evaluate only the selected one.
+        if flag_output {
+            if let Some(key) = item_key(output) {
+                let no = self.push(Step::Constant([0.; 4]));
+                let yes = self.push(Step::Constant(pixels::scalar(1.)));
+                return Ok(self.push(Step::Select { args: vec![selector, no, yes], keys: vec![key] }));
+            }
+            return Ok(self.push(Step::Constant([0.; 4])));
+        }
+        let fallback = self.default_input(output, ty, ty);
+        let mut args = vec![selector, fallback];
+        let mut keys = Vec::new();
+        let mut add = |input| {
+            args.push(match self.input(scope, input, ty) {
+                Ok(branch) => branch,
+                Err(error) => self.push(Step::Error(error.message.into())),
+            });
+        };
+        if kind == "GeometryNodeSwitch" {
+            for name in ["False", "True"] {
+                if let Some(input) = socket(node, name) {
+                    add(input);
+                }
+            }
+        } else {
+            for input in node.list("inputs").filter(|s| s.int("flag") & SOCKET_UNAVAILABLE == 0) {
+                if let Some(key) = item_key(input) {
+                    add(input);
+                    if kind == "GeometryNodeMenuSwitch" {
+                        keys.push(key);
+                    }
+                }
+            }
+        }
+        Ok(self.push(Step::Select { args, keys }))
+    }
     pub(super) fn bundle_item(
         &mut self, scope: usize, node: Record<'a>, output: Record<'a>, wanted: ValueType,
     ) -> Result<usize, CommandError> {

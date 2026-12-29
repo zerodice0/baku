@@ -9,6 +9,7 @@ import os
 import sys
 import time
 import weakref
+from functools import cached_property
 from types import ModuleType, SimpleNamespace
 from mathutils import Euler, Matrix, Quaternion, Vector, Color
 
@@ -1540,7 +1541,7 @@ class _BpyType(type):
         super().__setattr__(key,value)
     def __instancecheck__(cls, obj):
         if isinstance(obj,_Proxy):
-            typ=getattr(types,obj._type)
+            typ=getattr(types,obj._type,bpy_struct)
             return issubclass(typ,cls)
         return super().__instancecheck__(obj)
 
@@ -2069,35 +2070,35 @@ for _cls in (bpy_struct,bpy_prop_collection,Operator,Panel,Menu,UIList,UI_UL_lis
     setattr(types,_cls.__name__,_cls)
 types.bpy_prop_array=array.array
 types.bpy_prop=_MessageProperty
-_ID_TYPES=frozenset('Action Armature Brush Camera Collection Curve Curves Font Image Key Lattice Light Material Mesh MovieClip Object Scene Text Texture VectorFont Volume World WorkSpace'.split())
 
 
 def _lookup_type(name):
     if name.startswith('__'): raise AttributeError(name)
     if name in _classes: return _classes[name]
-    if '_OT_' in name: raise AttributeError(name)
-    if name.startswith(('ShaderNode','GeometryNode','CompositorNode','FunctionNode')): base=NodeTree if name.endswith('Tree') else Node
-    elif name.startswith('NodeSocket'): base=NodeSocket
-    elif name=='FModifier': base=bpy_struct
-    elif name.startswith('FModifier'): base=types.FModifier
-    elif name.endswith('Modifier') and name!='Modifier': base=types.Modifier
-    elif name.endswith('Constraint') and name!='Constraint': base=types.Constraint
-    elif name in _ID_TYPES: base=ID
-    elif '_MT_' in name: base=Menu
-    elif '_PT_' in name: base=Panel
-    elif '_UL_' in name: base=UIList
-    elif '_HT_' in name: base=_DrawType
-    else: base=bpy_struct
+    parent=_rna('apidatameta','bpy_type_base',name)
+    if parent is False: raise AttributeError(name)
+    base=getattr(types,parent,bpy_struct) if parent else bpy_struct
     cls=_BpyType(name,(base,),{'__module__':'bpy.types'})
     setattr(types,name,cls)
     return cls
 
 
+_stock_type_names=None
+
+
+def _type_names():
+    global _stock_type_names
+    if _stock_type_names is None:
+        _stock_type_names=frozenset(_rna('apidatameta','type_names'))
+    return _stock_type_names.union(vars(types),_classes)
+
+
 types.__getattr__=_lookup_type
+types.__dir__=_type_names
 
 
 def _rna_property(typ,key):
-    cls=getattr(types,typ)
+    cls=getattr(types,typ,bpy_struct)
     for base in cls.__mro__:
         p=vars(base).get(key)
         if isinstance(p,_Property): return p
@@ -2117,7 +2118,12 @@ class _RnaProperty(SimpleNamespace):
     @property
     def fixed_type(self):
         name=self.__dict__.get('fixed_type')
-        return _rna_type(name) if name else None
+        return _stock_rna_type(name) if name else None
+
+    @property
+    def srna(self):
+        name=self.__dict__.get('srna')
+        return _stock_rna_type(name) if name else None
 
 
 _rna_metadata={}
@@ -2131,23 +2137,57 @@ def _id_type_names():
     return _id_types
 
 
-def _stock_rna_type(name):
-    if name in _rna_metadata: return _rna_metadata[name]
-    raw=_rna('apidatameta','type',name) or {}
-    base=_stock_rna_type(raw['base']) if raw.get('base') else None
-    props=_RnaRows(base.properties) if base else _RnaRows()
-    for identifier,row in (raw.get('properties') or {}).items():
-        enum=_RnaRows((k,SimpleNamespace(**v)) for k,v in (row.get('enum_items') or {}).items())
-        props[identifier]=_RnaProperty(**{**row,'enum_items':enum,'enum_items_static':enum,'is_runtime':False})
-    row=SimpleNamespace(identifier=name,name=raw.get('name',name),properties=props,base=base,
-                        translation_context=raw.get('translation_context','*'))
-    _rna_metadata[name]=row
+def _stock_rna_property(row):
+    value=_RnaProperty(**row)
+    if 'enum_items' in row:
+        enum=_RnaRows((k,SimpleNamespace(**v)) for k,v in row['enum_items'].items())
+        value.enum_items=value.enum_items_static=value.enum_items_static_ui=enum
+        if row.get('is_enum_flag'):
+            value.default_flag=set(row['default'])
+    return value
+
+
+class _RnaStruct(SimpleNamespace):
+    @cached_property
+    def base(self):
+        name=self._raw.get('base')
+        return _stock_rna_type(name) if name else None
+
+    @cached_property
+    def properties(self):
+        rows=_RnaRows(self.base.properties) if self.base else _RnaRows()
+        for identifier,row in self._raw.get('properties',{}).items():
+            rows[identifier]=_stock_rna_property(row)
+        return rows
+
+    @cached_property
+    def functions(self):
+        rows=_RnaRows(self.base.functions) if self.base else _RnaRows()
+        for identifier,func in self._raw.get('functions',{}).items():
+            params=_RnaRows((k,_stock_rna_property(p)) for k,p in func['parameters'].items())
+            rows[identifier]=SimpleNamespace(**{**func,'parameters':params})
+        return rows
+
+    @property
+    def name_property(self):
+        key=self._raw.get('name_property')
+        return self.properties.get(key) if key else None
+
+
+def _stock_rna_type(name, *, for_class=False):
+    table='bpy_type' if for_class and '_OT_' in name else 'type'
+    key=(table,name)
+    if key in _rna_metadata: return _rna_metadata[key]
+    raw=_rna('apidatameta',table,name) or {}
+    row=_RnaStruct(_raw=raw,identifier=raw.get('identifier',name),name=raw.get('name',name),
+                   description=raw.get('description',''),translation_context=raw.get('translation_context','*'))
+    _rna_metadata[key]=row
     return row
 
 
 def _rna_type(name):
-    cls=getattr(types,name)
-    native=_stock_rna_type(name)
+    cls=getattr(types,name,bpy_struct)
+    native=_stock_rna_type(name,for_class=True)
     props=None
     for c in reversed(cls.__mro__):
         for identifier, prop in vars(c).items():
@@ -2157,7 +2197,7 @@ def _rna_type(name):
                 if kind=='Bool': kind='Boolean'
                 default=None if prop.kind in ('Collection','Pointer') else prop._default()
                 props[identifier]=SimpleNamespace(identifier=identifier,is_runtime=True,is_readonly='set' not in prop.kw and 'get' in prop.kw,type=kind.upper(),default=default)
-    return native if props is None else SimpleNamespace(**{**vars(native),'properties':props})
+    return native if props is None else _RnaStruct(**{**vars(native),'properties':props})
 
 
 _storm_engine=None
@@ -2298,19 +2338,24 @@ def _layout_rna(owner,name):
     return rna
 
 
-class UILayout:
+class UILayout(bpy_struct):
     """Records draw calls as `{"type": method, "props": {...}, "children": [...]}`."""
+
+    @property
+    def property_split_factor(self):
+        return 0.4000000059604645  # Blender's Layout::PROPERTY_SPLIT_FACTOR (0.4f).
 
     def __init__(self,typ='layout',props=None,context=None):
         self._node={'type':typ,'props':props or {},'children':[]}
         self._context=dict(context or {})
 
     def __setattr__(self,key,value):
-        if key.startswith('_'): object.__setattr__(self,key,value)
+        if key.startswith('_') or key=='property_split_factor': object.__setattr__(self,key,value)
         elif _LAYOUT_DEFAULTS.get(key,_missing)==value: self._node['props'].pop(key,None)
         else: self._node['props'][key]=_encode(value)
 
     def __getattr__(self,key):
+        if key in ('bl_rna','rna_type'): return type(self).bl_rna
         if key.startswith('_'): raise AttributeError(key)
         if key in self._node['props']: return self._node['props'][key]
         if key in _LAYOUT_DEFAULTS: return _LAYOUT_DEFAULTS[key]

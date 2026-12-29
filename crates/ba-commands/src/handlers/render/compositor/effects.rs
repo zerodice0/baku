@@ -71,15 +71,17 @@ pub(super) fn operation(
     ))
 }
 
-pub(super) fn glare<'a>(a: &[Data<'a>], out: Output) -> Result<Data<'a>, String> {
-    let source = a[0].realized();
-    let Some((shape, input)) = source.plane() else {
+pub(super) fn glare<'a>(a: &[Data<'a>], out: Output, gpu_compositor: bool) -> Result<Data<'a>, String> {
+    let Some(shape) = a[0].shape() else {
         return Ok(if out == Output::Image {
             a[0].clone()
         } else {
             Data::Constant([0.; 4])
         });
     };
+    let domain = a[0].realized_domain();
+    let source = a[0].realize_in_domain(shape, a[0].translation());
+    let (_, input) = source.plane().expect("realized Glare input");
     let f = |i: usize, name| a[i].scalar(name);
     let mode = f(1, "Type")? as i32;
     let quality = f(2, "Quality")? as i32;
@@ -126,7 +128,7 @@ pub(super) fn glare<'a>(a: &[Data<'a>], out: Output) -> Result<Data<'a>, String>
                     resized(&highlights, small, shape, x as f32, y as f32)
                 })
             },
-        ));
+        ).on_domain(shape, domain));
     }
     let iterations =
         || -> Result<usize, String> { Ok((f(13, "Iterations")? as usize).clamp(2, 5)) };
@@ -154,7 +156,7 @@ pub(super) fn glare<'a>(a: &[Data<'a>], out: Output) -> Result<Data<'a>, String>
             ghosts(small, &highlights, factor, iterations()?, color_mod()?),
             1.,
         ),
-        4 => bloom(small, highlights, get_size()?),
+        4 => bloom(small, highlights, get_size()?, gpu_compositor),
         5 => (
             sun_beams(small, highlights, get_size()?, a[17].constant("Sun Position").unwrap_or([0.; 4]),
                 f(18, "Jitter")?.clamp(0., 1.)),
@@ -176,7 +178,7 @@ pub(super) fn glare<'a>(a: &[Data<'a>], out: Output) -> Result<Data<'a>, String>
         }
         _ => return Err(format!("unknown Glare Type {mode}")),
     };
-    mix_result(shape, input, small, &blurred, a, out, norm)
+    Ok(mix_result(shape, input, small, &blurred, a, out, norm)?.on_domain(shape, domain))
 }
 
 fn mix_result<'a>(
@@ -301,7 +303,7 @@ fn resized(p: &[Pixel], from: Shape, to: Shape, x: f32, y: f32) -> Pixel {
     )
 }
 
-fn bloom(shape: Shape, image: Vec<Pixel>, size: f32) -> (Vec<Pixel>, f32) {
+fn bloom(shape: Shape, image: Vec<Pixel>, size: f32, gpu_compositor: bool) -> (Vec<Pixel>, f32) {
     let levels = ((shape.w.min(shape.h) as f32 * size).max(1.).log2() as usize).max(1);
     let mut chain = vec![(shape, image)];
     for level in 1..levels {
@@ -320,11 +322,11 @@ fn bloom(shape: Shape, image: Vec<Pixel>, size: f32) -> (Vec<Pixel>, f32) {
             let center = s(0., 0.);
             let mut out = [0.; 4];
             if level == 1 {
-                accum(&mut out, karis(near), 0.5);
+                accum(&mut out, karis(near, gpu_compositor), 0.5);
                 for i in 0..4 {
                     accum(
                         &mut out,
-                        karis([center, axes[i], corners[i], axes[(i + 1) % 4]]),
+                        karis([center, axes[i], corners[i], axes[(i + 1) % 4]], gpu_compositor),
                         0.125,
                     );
                 }
@@ -356,8 +358,13 @@ fn bloom(shape: Shape, image: Vec<Pixel>, size: f32) -> (Vec<Pixel>, f32) {
     (chain.pop().unwrap().1, levels as f32)
 }
 
-fn karis(p: [Pixel; 4]) -> Pixel {
-    let w = p.map(|c| 1. / (1. + c[0].max(c[1]).max(c[2])));
+fn karis(p: [Pixel; 4], gpu_compositor: bool) -> Pixel {
+    // Blender's GPU Bloom shader reduces the full RGBA vector; its CPU code reduces RGB.
+    let w = p.map(|c| {
+        let rgb = c[0].max(c[1]).max(c[2]);
+        let brightness = if gpu_compositor { rgb.max(c[3]) } else { rgb };
+        1. / (1. + brightness)
+    });
     let sum = w.iter().sum::<f32>();
     let mut r = [0.; 4];
     for i in 0..4 {
@@ -564,6 +571,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn parity_render_glare_outputs_keep_bicubic_for_output_crop() {
+        let shape = Shape { w: 5, h: 1 };
+        let image = [[0., 0., 0., 1.], [0., 0., 0., 1.], [1.; 4], [0., 0., 0., 1.], [0., 0., 0., 1.]];
+        let sampling = super::super::pixels::Sampling {
+            inverse: [[1., 0., 0.], [0., 1., 0.]], forward: [[1., 0., 0.], [0., 1., 0.]],
+            interpolation: 2, extension: [1; 2], gpu_filter: None,
+        };
+        let mut args = vec![Data::Borrowed(shape, &image).transformed(shape, sampling)];
+        args.extend([4., 0., 0., 0., 0., 10., 0., 1., 0., 0.5, 4., 0., 3., 0.9, 0.25]
+            .map(|value| Data::Constant([value, 0., 0., 0.])));
+        args[9] = Data::Constant([1.; 4]);
+        for output in [Output::Image, Output::Highlights] {
+            let output = glare(&args, output, false).unwrap().into_frame(Shape { w: 3, h: 1 });
+            for (pixel, expected) in output.iter().zip([1. / 6., 2. / 3., 1. / 6.]) {
+                assert!((pixel[0] - expected).abs() < 1e-6);
+            }
+        }
+    }
+
+    #[test]
     fn parity_render_glare_modes_match_stock_float_impulse() {
         // Blender 5.3.1 CPU compositor, High quality, default controls.
         // The oracle is RGB from a packed EXR round-trip; test alpha separately.
@@ -601,7 +628,7 @@ mod tests {
         ];
         for (mode, expected_center, expected_left) in cases {
             args[1] = Data::Constant([mode, 0., 0., 0.]);
-            let pixels = glare(&args, Output::Image).unwrap().into_frame(shape);
+            let pixels = glare(&args, Output::Image, false).unwrap().into_frame(shape);
             for (index, expected) in [(center, expected_center), (center - 1, expected_left)] {
                 assert_eq!(pixels[index][3], image[index][3]);
                 for (actual, target) in pixels[index].into_iter().zip(expected) {
@@ -610,6 +637,20 @@ mod tests {
                         "mode {mode}, pixel {index}: {actual} != {target}"
                     );
                 }
+            }
+        }
+
+        // The stock GPU shader gives a weight of 1/2 even to black highlights,
+        // because their alpha is 1. The CPU path above weights them by RGB.
+        args[1] = Data::Constant([4., 0., 0., 0.]);
+        let gpu = glare(&args, Output::Image, true).unwrap().into_frame(shape);
+        for (index, expected) in [
+            (center, [5.058403, 2.529167, 1.264609]),
+            (center - 1, [0.053206, 0.026602, 0.013302]),
+        ] {
+            assert_eq!(gpu[index][3], image[index][3]);
+            for (actual, target) in gpu[index].into_iter().zip(expected) {
+                assert!((actual - target).abs() < 3e-4, "GPU Bloom, pixel {index}: {actual} != {target}");
             }
         }
     }

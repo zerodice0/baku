@@ -54,15 +54,17 @@ struct Execution {
     uses: Vec<usize>,
     schedule: fusion::Schedule,
     stage: Option<stage_cache::Candidate>,
+    conditional: bool,
 }
 
 impl Execution {
     fn compile(steps: &[Step], roots: impl IntoIterator<Item = usize>, file: u64) -> Self {
         let roots = roots.into_iter().collect::<Vec<_>>();
         let uses = dependencies(steps, roots.iter().copied());
-        let stage = stage_cache::Candidate::compile(steps, &uses, &roots, file);
+        let conditional = steps.iter().zip(&uses).any(|(step, &uses)| uses != 0 && matches!(step, Step::Select { .. }));
+        let stage = if conditional { None } else { stage_cache::Candidate::compile(steps, &uses, &roots, file) };
         let schedule = fusion::Schedule::compile(steps, &uses, stage.map(|stage| stage.index));
-        Self { roots, uses, schedule, stage }
+        Self { roots, uses, schedule, stage, conditional }
     }
 }
 
@@ -82,6 +84,12 @@ enum Step {
     },
     Image(Data<'static>),
     PackedImage(stage_cache::PackedRaster),
+    Error(std::sync::Arc<str>),
+    Select {
+        args: Vec<usize>,
+        /// Empty for positional switches; enum identifiers for menu switches.
+        keys: Vec<i32>,
+    },
     Node {
         label: String,
         offset: Option<usize>,
@@ -94,7 +102,7 @@ enum Step {
 enum Kernel {
     Point(point::Op),
     Spatial(spatial::Op),
-    Glare(effects::Output),
+    Glare { output: effects::Output, gpu_compositor: bool },
     Cryptomatte(cryptomatte::Output, Box<[u32]>),
     Denoise(i64),
     ImageDomain(pixels::ImageDomainOutput),
@@ -111,7 +119,7 @@ impl Step {
     fn dependencies(&self) -> &[usize] {
         match self {
             Step::Cast(i, ..) => std::slice::from_ref(i),
-            Step::Node { args, .. } => args,
+            Step::Node { args, .. } | Step::Select { args, .. } => args,
             _ => &[],
         }
     }
@@ -205,6 +213,9 @@ impl Plan {
         mut profile: Option<&mut NodeProfile>,
     ) -> Vec<Option<Evaluated<'a>>> {
         let fused = profile.is_none().then_some(&exec.schedule);
+        if exec.conditional {
+            return self.evaluate_conditional(inputs, frame, exec, fused, profile);
+        }
         let mut cached = if fused.is_some() { stage_cache::Candidate::acquire(exec.stage) } else { None };
         let mut uses = if let Some((i, _)) = cached.as_ref() {
             dependencies_until(&self.steps, exec.roots.iter().copied(), Some(*i))
@@ -212,7 +223,7 @@ impl Plan {
             exec.uses.clone()
         };
         let mut cache = Vec::with_capacity(self.steps.len());
-        for (index, step) in self.steps.iter().enumerate() {
+        for index in 0..self.steps.len() {
             if uses[index] == 0 || fused.is_some_and(|schedule| schedule.absorbed[index]) {
                 cache.push(None);
                 continue;
@@ -225,81 +236,119 @@ impl Plan {
                 uses[i] -= 1;
                 drop_or_share(&mut cache, i, uses[i] == 0)
             };
-            if let Some(group) = fused.and_then(|schedule| schedule.groups[index].as_ref()) {
-                let mut values = Vec::with_capacity(group.inputs.len());
-                let mut error = None;
-                for &i in &group.inputs {
-                    match take(i) {
-                        Ok(data) => values.push(data),
-                        Err(err) => { error.get_or_insert(err); }
-                    }
-                }
-                let data = match error {
-                    Some(err) => Err(err),
-                    None => {
-                        let label = match step { Step::Node { label, .. } => label, _ => "compositor cast group" };
-                        super::timed_render_phase(label, || group.apply(&self.steps, values))
-                    }
-                };
-                if let Some(stage) = exec.stage && stage.index == index && let Ok(data) = &data {
-                    stage.store(data);
-                }
-                cache.push(Some(data));
-                continue;
-            }
-            let data = match step {
-                Step::Constant(v) => Ok(Data::Constant(*v)),
-                Step::Context(_) | Step::Bundle(_) => Ok(Data::Constant([0.; 4])),
-                Step::Cast(i, from, to) => take(*i).map(|image| image.map_domain(|p| from.convert(*to, p))),
-                Step::Image(img) => Ok(img.clone()),
-                Step::PackedImage(img) => img.load(),
-                Step::Pass { layer, pass } => match inputs.pass(layer, pass) {
-                    Some(plane) if plane.len() == frame.len() => Ok(Data::Borrowed(frame, plane)),
-                    Some(_) => Err(format!("render pass {layer:?}/{pass:?} has the wrong size").into()),
-                    None => Err(format!("render pass {layer:?}/{pass:?} is unavailable").into()),
-                },
-                Step::Node { label, offset, kind, args } => {
-                    let mut values = Vec::with_capacity(args.len());
-                    let mut error = None;
-                    for &i in args {
-                        match take(i) {
-                            Ok(data) => values.push(data),
-                            Err(err) => { error.get_or_insert(err); }
-                        }
-                    }
-                    if let Some(error) = error {
-                        Err(error)
-                    } else {
-                        let sample = profile.as_deref_mut().zip(*offset);
-                        let started = sample.is_some().then(std::time::Instant::now);
-                        let result = super::timed_render_phase(label, || match kind {
-                            Kernel::Point(op) => op.apply_owned(values),
-                            Kernel::Spatial(op) => op.apply(&values, frame),
-                            Kernel::Glare(output) => effects::glare(&values, *output),
-                            Kernel::Cryptomatte(output, selected) => cryptomatte::apply(&values, selected, *output),
-                            Kernel::Denoise(quality) => denoise::apply(&values, *quality),
-                            Kernel::ImageDomain(output) => Ok(values[0].image_domain(*output)),
-                            Kernel::MovieDistortion(camera, calibration) => movie::remap(&values, *camera, *calibration),
-                            Kernel::Tracking(op) => op.apply(&values, frame),
-                            Kernel::Fields(op) => op.apply(&values, frame),
-                        });
-                        if let Some(((profile, offset), started)) = sample.zip(started) {
-                            let entry = profile.entry((0, offset as i64)).or_default();
-                            entry.elapsed += started.elapsed();
-                            if let Err(err) = &result {
-                                entry.warnings.push(err.to_string());
-                            }
-                        }
-                        result.map_err(|err| format!("{label}: {err}").into())
-                    }
-                }
-            };
+            let data = self.evaluate_step(index, inputs, frame, fused, profile.as_deref_mut(), &mut take);
             if fused.is_some() && let Some(stage) = exec.stage
                 && stage.index == index && let Ok(data) = &data
             { stage.store(data); }
             cache.push(Some(data));
         }
         cache
+    }
+
+    fn evaluate_conditional<'a>(
+        &self, inputs: &'a dyn PassSource, frame: Shape, exec: &Execution,
+        fused: Option<&fusion::Schedule>, mut profile: Option<&mut NodeProfile>,
+    ) -> Vec<Option<Evaluated<'a>>> {
+        enum Work { Resolve(usize), Evaluate(usize), Select(usize), Share(usize, usize) }
+        let mut cache = vec![None; self.steps.len()];
+        let mut uses = exec.uses.clone();
+        let mut work = exec.roots.iter().rev().copied().map(Work::Resolve).collect::<Vec<_>>();
+        while let Some(item) = work.pop() {
+            if let Work::Resolve(i) = item {
+                if cache[i].is_none() {
+                    let step = &self.steps[i];
+                    if let Step::Select { args, .. } = step {
+                        work.extend([Work::Select(i), Work::Resolve(args[0])]);
+                    } else {
+                        work.push(Work::Evaluate(i));
+                        let deps = fused.and_then(|s| s.groups[i].as_ref())
+                            .map_or_else(|| step.dependencies(), |g| g.inputs.as_slice());
+                        work.extend(deps.iter().rev().copied().map(Work::Resolve));
+                    }
+                }
+                continue;
+            }
+            let mut take = |i: usize| {
+                uses[i] -= 1;
+                drop_or_share(&mut cache, i, uses[i] == 0)
+            };
+            match item {
+                Work::Resolve(_) => unreachable!(),
+                Work::Evaluate(i) => {
+                    let data = self.evaluate_step(i, inputs, frame, fused, profile.as_deref_mut(), &mut take);
+                    cache[i] = Some(data);
+                }
+                Work::Select(i) => {
+                    let Step::Select { args, keys } = &self.steps[i] else { unreachable!() };
+                    match take(args[0]) {
+                        Ok(selector) => {
+                            let selector = selector.scalar("Switch selector").unwrap_or(0.) as i32;
+                            let branch = if keys.is_empty() { usize::try_from(selector).ok() }
+                                else { keys.iter().position(|&key| key == selector) };
+                            let branch = branch.and_then(|j| args[2..].get(j)).copied().unwrap_or(args[1]);
+                            work.extend([Work::Share(i, branch), Work::Resolve(branch)]);
+                        }
+                        Err(err) => cache[i] = Some(Err(err)),
+                    }
+                }
+                Work::Share(i, branch) => {
+                    let data = take(branch);
+                    cache[i] = Some(data);
+                }
+            }
+        }
+        cache
+    }
+
+    fn evaluate_step<'a>(
+        &self, index: usize, inputs: &'a dyn PassSource, frame: Shape,
+        fused: Option<&fusion::Schedule>, profile: Option<&mut NodeProfile>,
+        take: &mut impl FnMut(usize) -> Evaluated<'a>,
+    ) -> Evaluated<'a> {
+        let step = &self.steps[index];
+        if let Some(group) = fused.and_then(|schedule| schedule.groups[index].as_ref()) {
+            let values = group.inputs.iter().copied().map(take).collect::<Result<Vec<_>, _>>()?;
+            let label = match step { Step::Node { label, .. } => label, _ => "compositor cast group" };
+            return super::timed_render_phase(label, || group.apply(&self.steps, values));
+        }
+        match step {
+            Step::Constant(v) => Ok(Data::Constant(*v)),
+            Step::Context(_) | Step::Bundle(_) => Ok(Data::Constant([0.; 4])),
+            Step::Cast(i, from, to) => take(*i).map(|image| image.map_domain(|p| from.convert(*to, p))),
+            Step::Image(img) => Ok(img.clone()),
+            Step::PackedImage(img) => img.load(),
+            Step::Error(err) => Err(err.clone()),
+            Step::Select { .. } => unreachable!("conditional scheduler handles selectors"),
+            Step::Pass { layer, pass } => match inputs.pass(layer, pass) {
+                Some(plane) if plane.len() == frame.len() => Ok(Data::Borrowed(frame, plane)),
+                Some(_) => Err(format!("render pass {layer:?}/{pass:?} has the wrong size").into()),
+                None => Err(format!("render pass {layer:?}/{pass:?} is unavailable").into()),
+            },
+            Step::Node { label, offset, kind, args } => {
+                let values = args.iter().copied().map(take).collect::<Result<Vec<_>, _>>()?;
+                let sample = profile.zip(*offset);
+                let started = sample.is_some().then(std::time::Instant::now);
+                let result = super::timed_render_phase(label, || match kind {
+                    Kernel::Point(op) => op.apply_owned(values),
+                    Kernel::Spatial(op) => op.apply(&values, frame),
+                    Kernel::Glare { output, gpu_compositor } => effects::glare(&values, *output, *gpu_compositor),
+                    Kernel::Cryptomatte(output, selected) => cryptomatte::apply(&values, selected, *output),
+                    Kernel::Denoise(quality) => denoise::apply(&values, *quality),
+                    Kernel::ImageDomain(output) => Ok(values[0].image_domain(*output)),
+                    Kernel::MovieDistortion(camera, calibration) => movie::remap(&values, *camera, *calibration),
+                    Kernel::Tracking(op) => op.apply(&values, frame),
+                    Kernel::Fields(op) => op.apply(&values, frame),
+                });
+                if let Some(((profile, offset), started)) = sample.zip(started) {
+                    let entry = profile.entry((0, offset as i64)).or_default();
+                    entry.elapsed += started.elapsed();
+                    if let Err(err) = &result {
+                        entry.warnings.push(err.to_string());
+                    }
+                }
+                result.map_err(|err| format!("{label}: {err}").into())
+            }
+        }
     }
 }
 
@@ -874,8 +923,8 @@ impl<'a> Compiler<'a> {
                 return self.separate_bundle(scope,node,socket,ty),
             "NodeSeparateBundle" | "NodeStoreBundleItem" | "NodeGetBundleItem" =>
                 return self.bundle_item(scope, node, socket, ty),
-            "GeometryNodeSwitch" | "GeometryNodeIndexSwitch" | "GeometryNodeMenuSwitch" if ty == ValueType::Bundle =>
-                return self.selected_bundle(scope, node, socket),
+            "GeometryNodeSwitch" | "GeometryNodeIndexSwitch" | "GeometryNodeMenuSwitch" =>
+                return self.switch_output(scope, node, socket, ty),
             "NodeGroupInput" => {
                 let Some((parent, group)) = self.scopes[scope].parent else {
                     if let Some((count, factor, _)) = self.strip {
@@ -1057,7 +1106,7 @@ impl<'a> Compiler<'a> {
             ])
         } else if idname == "CompositorNodeGlare" {
             let (op, a) = effects::operation(node, oid, self.scene)?;
-            (Kernel::Glare(op), a)
+            (Kernel::Glare { output: op, gpu_compositor: self.scene.int("r.compositor_device") == 1 }, a)
         } else if fields::handles(idname) {
             return self.field_node(scope, node, socket);
         } else {
@@ -1382,6 +1431,24 @@ mod tests {
     }
 
     #[test]
+    fn parity_render_point_output_keeps_sampling_until_domain_changes() {
+        let shape = Shape { w: 5, h: 1 };
+        let impulse = std::array::from_fn::<_, 5, _>(|i| [f32::from(u8::from(i == 2)), 0., 0., 1.]);
+        let image = Data::Borrowed(shape, &impulse).transformed(shape, pixels::Sampling {
+            forward: [[1., 0., 0.], [0., 1., 0.]],
+            inverse: [[1., 0., 0.], [0., 1., 0.]],
+            interpolation: 2,
+            extension: [1; 2],
+            gpu_filter: None,
+        });
+        let output = point::Op::Exposure.apply(&[image, Data::Constant([0.; 4])]).unwrap();
+        assert_eq!(output.clone().into_frame(shape), impulse);
+        for (pixel, expected) in output.into_frame(Shape { w: 3, h: 1 }).iter().zip([1. / 6., 2. / 3., 1. / 6.]) {
+            assert!((pixel[0] - expected).abs() < 1e-6);
+        }
+    }
+
+    #[test]
     fn mix_modes_preserve_background_alpha_and_legacy_clamp() {
         let shape = Shape { w: 1, h: 1 };
         let a = Data::Constant([0.25, 0.6, 0.8, 0.9]);
@@ -1389,7 +1456,7 @@ mod tests {
         let f = Data::Constant([1.; 4]);
         for mode in 0..=18 {
             let op = point::Op::Mix {
-                mode, use_alpha: false, clamp_factor: true, clamp_result: false,
+                mode, use_alpha: false, mix_alpha: false, clamp_factor: true, clamp_result: false,
             };
             let p = op.apply(&[a.clone(), b.clone(), f.clone()]).unwrap().pixel(shape, 0, 0);
             assert!(p.iter().all(|v| v.is_finite()), "mix mode {mode}: {p:?}");
@@ -1400,9 +1467,24 @@ mod tests {
         }
         let high = Data::Constant([0.8, 0.8, 0.8, 0.5]);
         for (clamp_result, expected) in [(true, 1.), (false, 1.2)] {
-            let op = point::Op::Mix { mode: 1, use_alpha: true, clamp_factor: true, clamp_result };
+            let op = point::Op::Mix { mode: 1, use_alpha: true, mix_alpha: false, clamp_factor: true, clamp_result };
             let p = op.apply(&[high.clone(), high.clone(), f.clone()]).unwrap().pixel(shape, 0, 0);
             assert!((p[0] - expected).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn parity_render_color_mix_interpolates_alpha_only_in_mix_mode() {
+        let shape = Shape { w: 1, h: 1 };
+        let args = [
+            Data::Constant([0.25, 0.5, 0.75, 1.]),
+            Data::Constant([1., 0.5, 0., 0.]),
+            Data::Constant(pixels::scalar(0.25)),
+        ];
+        for (mode, expected_alpha) in [(0, 0.75), (1, 1.)] {
+            let op = point::Op::Mix { mode, use_alpha: false, mix_alpha: true, clamp_factor: true, clamp_result: false };
+            let [_, _, _, alpha] = op.apply(&args).unwrap().pixel(shape, 0, 0);
+            assert_eq!(alpha, expected_alpha);
         }
     }
 
@@ -1485,9 +1567,9 @@ mod tests {
         for (mode, diagonal) in [(0., 0.), (0., 1.), (1., 0.), (2., 0.), (3., 0.), (4., 0.)] {
             let args = [src.clone(), d(mode), d(0.), d(1.), d(0.1), d(0.), d(10.), d(1.),
                 d(1.), d(1.), d(0.5), d(4.), d(0.), d(3.), d(0.9), d(0.25), d(diagonal)];
-            let highlights = effects::glare(&args, effects::Output::Highlights).unwrap();
-            let glare = effects::glare(&args, effects::Output::Glare).unwrap();
-            let blended = effects::glare(&args, effects::Output::Image).unwrap();
+            let highlights = effects::glare(&args, effects::Output::Highlights, false).unwrap();
+            let glare = effects::glare(&args, effects::Output::Glare, false).unwrap();
+            let blended = effects::glare(&args, effects::Output::Image, false).unwrap();
             let h = highlights.pixel(shape, x, y);
             let p = blended.pixel(shape, x, y);
             assert_eq!(glare.shape(), Some(shape));
@@ -1758,6 +1840,75 @@ mod tests {
         );
         e.set_bool(scene, "render.use_compositing", false).unwrap();
         assert!(plan(&e).unwrap().is_none());
+    }
+
+    #[test]
+    fn parity_render_effect_menu_switch_selects_linked_image_or_constant() {
+        let mut e = NativeEngine::new().unwrap();
+        let scene = e.active_scene().unwrap();
+        let tree = e.create_node_group("Menu effect", "CompositorNodeTree").unwrap();
+        let (image_in, ..) = e.tree_interface_new_socket(tree, "Image", "INPUT", "NodeSocketColor", "").unwrap();
+        let (menu_in, ..) = e.tree_interface_new_socket(tree, "Choice", "INPUT", "NodeSocketMenu", "").unwrap();
+        let (image_out, ..) = e.tree_interface_new_socket(tree, "Image", "OUTPUT", "NodeSocketColor", "").unwrap();
+        let input = e.create_node(tree, "NodeGroupInput", "Effect inputs").unwrap();
+        let image = e.create_output_socket(input, "NodeSocketColor", &image_in, "Image").unwrap();
+        let choice = e.create_output_socket(input, "NodeSocketMenu", &menu_in, "Choice").unwrap();
+        let output = e.create_node(tree, "NodeGroupOutput", "Effect output").unwrap();
+        let result = e.create_input_socket(output, "NodeSocketColor", &image_out, "Image").unwrap();
+        let switch = e.create_node(tree, "GeometryNodeMenuSwitch", "Switch").unwrap();
+        e.geometry_node_new_item(switch, "enum_items", "", "Unused").unwrap();
+        let menu = e.find_socket(switch, "Menu").unwrap();
+        let constant = e.find_socket(switch, "A").unwrap();
+        let linked = e.find_socket(switch, "B").unwrap();
+        let selected = e.find_socket(switch, "Output").unwrap();
+        let color = [0.125, 0.25, 0.5, 0.75];
+        e.set_socket_color(constant, color).unwrap();
+        e.create_link(tree, input, choice, switch, menu).unwrap();
+        e.create_link(tree, input, image, switch, linked).unwrap();
+        e.create_link(tree, switch, selected, output, result).unwrap();
+        e.set_bool(scene, "render.use_compositing", true).unwrap();
+        let effect = e.add_scene_compositor_effect(scene, "Switch inputs", None).unwrap();
+        e.assign_scene_compositor_effect_tree(effect, Some(tree), false).unwrap();
+
+        let source = Source([[4., 2., 1., 0.25], [0.; 4]]);
+        for (menu, expected) in [("A", [color; 2]), ("B", source.0)] {
+            e.studio_set_scene_effect_input(effect, &menu_in, &serde_json::json!(menu)).unwrap();
+            let plan = plan(&e).unwrap().unwrap();
+            assert_eq!(plan.apply(&source, 2, 1).unwrap().pixels, expected);
+        }
+    }
+
+    #[test]
+    fn parity_render_switch_selects_from_image_width_without_reading_the_other_branch() {
+        struct Pass(usize);
+        impl PassSource for Pass {
+            fn pass(&self, _: &str, pass: &str) -> Option<&[[f32; 4]]> {
+                if pass == "reference" {
+                    return Some(&[[0.; 4]; 2][..self.0]);
+                }
+                assert_eq!((pass, self.0), ("selected", 2));
+                Some(&[[0., 0., 1., 1.]; 2])
+            }
+        }
+        let steps = vec![
+            Step::Constant(pixels::scalar(0.5)),
+            Step::Pass { layer: String::new(), pass: "reference".into() },
+            Step::Node {
+                label: "Relative To Pixel".into(), offset: None,
+                kind: Kernel::Spatial(spatial::Op::RelativeToPixel { dimension: 1, vector_in: false, vector_out: false }),
+                args: vec![0, 1],
+            },
+            Step::Constant([1., 0., 0., 1.]),
+            Step::Pass { layer: String::new(), pass: "selected".into() },
+            Step::Select { args: vec![2, 1, 3, 4], keys: vec![] },
+        ];
+        let all = Execution::compile(&steps, [5], 0);
+        let plan = Plan {
+            steps, output: Some(5), sinks: vec![], warnings: vec![], passes: Default::default(),
+            all, only_composite: None,
+        };
+        assert_eq!(plan.apply(&Pass(1), 1, 1).unwrap().pixels, vec![[1., 0., 0., 1.]]);
+        assert_eq!(plan.apply(&Pass(2), 2, 1).unwrap().pixels, vec![[0., 0., 1., 1.]; 2]);
     }
 
     #[test]

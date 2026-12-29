@@ -1,5 +1,6 @@
 use super::{Light, LightLinks, rgb, shadows::Shadows};
-use glam::{Mat4, Vec2, Vec3};
+use glam::{Mat4, Vec2, Vec3, Vec4};
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::f32::consts::{FRAC_PI_2, PI};
 
 #[derive(Clone, Copy)]
@@ -71,7 +72,9 @@ impl Lighting<'_> {
 
 pub(super) struct NodeLight {
     pub position: Vec3,
+    pub transform: Mat4,
     pub color: Vec3,
+    attributes: FxHashMap<Box<str>, Vec4>,
     pub point_power: f32,
     pub factors: [f32; 3],
     half_x: Vec3,
@@ -133,10 +136,50 @@ impl NodeLight {
         let shadow_radius = if light.kind == 2 { sun_angle } else { light.radius.max(0.) };
         let sphere = matches!(light.kind,1|3) && light.flags & 1 == 0;
         let factors = std::array::from_fn(|i| if visibility & (1 << (4+i)) != 0 { 0. } else { factors[i] });
-        Self { position, color, point_power: light.energy * point_scale / PI, factors,
+        let transform = Mat4::from_cols(
+            Vec3::new(t[0],t[4],t[8]).extend(0.),
+            Vec3::new(t[1],t[5],t[9]).extend(0.),
+            Vec3::new(t[2],t[6],t[10]).extend(0.), position.extend(1.),
+        );
+        Self { position, transform, color, attributes: FxHashMap::default(),
+            point_power: light.energy * point_scale / PI, factors,
             half_x, half_y, spot_axes, intensity_ratio: shape_scale * PI / point_scale,
             shape_power: light.energy * shape_scale,
             cutoff, radius, shadow_radius: if light.kind == 4 { 1. } else { shadow_radius }, rectangle, sphere }
+    }
+
+    pub(super) fn world_sun(sun: &super::volume::WorldSun, shadow_half_angle: f32) -> Self {
+        let (x, y) = basis(sun.direction);
+        let transform = Mat4::from_cols(x.extend(0.), y.extend(0.), sun.direction.extend(0.), Vec4::W);
+        let radius = sun.half_angle.tan().clamp(0.001, 20.);
+        let shape_power = (1. + radius.recip().powi(2)) / PI;
+        Self { position: Vec3::ZERO, transform, color: sun.irradiance, point_power: 1. / PI,
+            factors: [1.; 3], attributes: FxHashMap::default(), half_x: Vec3::ZERO,
+            half_y: Vec3::ZERO, spot_axes: [Vec3::ZERO; 2], intensity_ratio: shape_power * PI,
+            shape_power, cutoff: 0., radius, shadow_radius: shadow_half_angle, rectangle: false, sphere: false }
+    }
+
+    pub(super) fn bind_attributes(&mut self, file: &ba_blend::Blend<'_>, object: ba_blend::Value<'_>,
+        data: ba_blend::Value<'_>, names: &FxHashSet<&str>,
+    ) {
+        use crate::blend_bridge::coordinates::find_rgba_property;
+        for &name in names {
+            if let Some(rgba) = find_rgba_property(file, object, name).or_else(|| find_rgba_property(file, data, name)) {
+                self.attributes.insert(name.into(), Vec4::from_array(rgba));
+            }
+        }
+    }
+
+    pub(super) fn attribute(&self, light: &Light, name: &str) -> Vec4 {
+        let kind = light.position[3] as u32;
+        match name {
+            "is_point" => Vec4::splat(u8::from(kind == 1) as f32),
+            "is_sun" => Vec4::splat(u8::from(kind == 2) as f32),
+            "is_spot" => Vec4::splat(u8::from(kind == 3) as f32),
+            "is_area" => Vec4::splat(u8::from(kind == 4) as f32),
+            "cutoff_distance" => Vec4::splat(if kind == 2 { 1e20 } else { self.cutoff.sqrt().recip() }),
+            _ => self.attributes.get(name).copied().unwrap_or(Vec4::ZERO),
+        }
     }
 
     pub fn vector(&self, light: &Light, position: Vec3) -> (Vec3, f32, f32) {
@@ -190,6 +233,15 @@ impl NodeLight {
             if color == Vec3::ZERO { Vec3::ZERO } else { power*color*shape.evaluate(n,v,roughness) }
         };
         (integrate(d,None),integrate(g,Some(roughness)))
+    }
+
+    pub(super) fn refracted(&self, light: &Light, position: Vec3, ltc: &super::ltc_light::Ltc) -> Vec3 {
+        let (direction,distance,attenuation) = self.vector(light,position);
+        if attenuation < 1e-6 || direction == Vec3::ZERO { return Vec3::ZERO; }
+        let power = self.color*(self.shape_power*attenuation*self.factors[2]);
+        if self.sphere && distance < self.radius { return power; }
+        let Shape { center, u, v, rectangle } = self.shape(light,direction,distance);
+        power * super::ltc_light::evaluate_in_frame(center,u,v,ltc,rectangle)
     }
 
     pub(super) fn gpu_parameters(&self) -> [[f32;4]; 6] {

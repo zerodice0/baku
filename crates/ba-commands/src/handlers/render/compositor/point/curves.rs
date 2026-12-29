@@ -195,6 +195,7 @@ impl Curves {
                 m.float("clipr.xmin"),
                 m.float("clipr.xmax"),
                 extrapolate,
+                false,
             ));
         }
         let mut channels: [Curve; 4] = channels
@@ -246,18 +247,39 @@ impl Curves {
     }
 }
 
+/// Forward differences reproduce Blender's sampled Bezier polyline, including its endpoints.
+fn bezier_samples(a: [f32; 2], b: [f32; 2], c: [f32; 2], d: [f32; 2]) -> [[f32; 2]; 32] {
+    const STEPS: f32 = 31.;
+    let t1: [f32; 2] = std::array::from_fn(|i| 3. * (b[i] - a[i]) / STEPS);
+    let t2: [f32; 2] = std::array::from_fn(|i| 3. * (a[i] - 2. * b[i] + c[i]) / (STEPS * STEPS));
+    let t3: [f32; 2] = std::array::from_fn(|i| (d[i] - a[i] + 3. * (b[i] - c[i])) / (STEPS * STEPS * STEPS));
+    let mut position = a;
+    let mut speed = std::array::from_fn::<_, 2, _>(|i| t1[i] + t2[i] + t3[i]);
+    let mut accel = std::array::from_fn::<_, 2, _>(|i| 2. * t2[i] + 6. * t3[i]);
+    std::array::from_fn(|_| {
+        let point = position;
+        for i in 0..2 {
+            position[i] += speed[i];
+            speed[i] += accel[i];
+            accel[i] += 6. * t3[i];
+        }
+        point
+    })
+}
+
 #[derive(Clone)]
 pub(in crate::handlers::render) struct Curve {
     table: Vec<f32>,
     min: f32,
     max: f32,
+    scale: f32,
     slopes: [f32; 2],
 }
 
 impl Curve {
     pub(in crate::handlers::render) fn mapping(mapping: Record<'_>, index: usize) -> Option<Self> {
         let map = mapping.field("cm")?.at(index)?;
-        let mut points = map
+        let points = map
             .array("curve")
             .take(map.int("totpoint").clamp(0, 2048) as usize)
             .map(|p| ([p.float("x"), p.float("y")], p.int("flag") as i16))
@@ -271,42 +293,36 @@ impl Curve {
             return None;
         }
         let [min, max] = [mapping.float("clipr.xmin"), mapping.float("clipr.xmax")];
-        if mapping.int("flag") & (1 << 5) != 0 {
-            let span = max.max(points.last()?.0[0]) - min.min(points.first()?.0[0]);
-            let first = points[0];
-            let last = *points.last()?;
-            if last.0[0] - span < first.0[0] {
-                points.insert(0, ([last.0[0] - span, last.0[1]], last.1));
-                points.push(([first.0[0] + span, first.0[1]], first.1));
-            }
-        }
         Some(Self::new(
             &points,
             min,
             max,
             mapping.int("flag") & (1 << 4) != 0,
+            mapping.int("flag") & (1 << 5) != 0,
         ))
     }
-    fn new(points: &[([f32; 2], i16)], min: f32, max: f32, extend: bool) -> Self {
+    fn new(points: &[([f32; 2], i16)], min: f32, max: f32, extend: bool, wrap: bool) -> Self {
         let end = points.len() - 1;
+        let min = min.min(points[0].0[0]);
+        let max = max.max(points[end].0[0]);
+        let span = max - min;
+        let shift = |[x, y]: [f32; 2], offset| [x + offset, y];
         let mut handles = Vec::with_capacity(points.len());
         let diff = |a: [f32; 2], b: [f32; 2]| [a[0] - b[0], a[1] - b[1]];
         let add = |a: [f32; 2], b: [f32; 2], s| [a[0] + s * b[0], a[1] + s * b[1]];
-        let len = |v: [f32; 2]| v[0].hypot(v[1]);
+        let len = |[x, y]: [f32; 2]| (x * x + y * y).sqrt();
         for i in 0..=end {
             let (p, flags) = points[i];
-            let d0 = if i == 0 {
-                diff(points[1].0, p)
-            } else {
-                diff(p, points[i - 1].0)
-            };
-            let d1 = if i == end {
-                diff(p, points[end - 1].0)
-            } else {
-                diff(points[i + 1].0, p)
-            };
-            let (l0, l1) = (len(d0), len(d1));
-            let t = add(add([0.; 2], d0, l0.recip()), d1, l1.recip());
+            let prev = i.checked_sub(1).map(|j| points[j].0)
+                .or_else(|| wrap.then(|| shift(points[end].0, -span)));
+            let next = points.get(i + 1).map(|p| p.0)
+                .or_else(|| wrap.then(|| shift(points[0].0, span)));
+            let reflected = |q: [f32; 2]| [2. * p[0] - q[0], 2. * p[1] - q[1]];
+            let d0 = diff(p, prev.unwrap_or_else(|| reflected(points[1].0)));
+            let d1 = diff(next.unwrap_or_else(|| reflected(points[end - 1].0)), p);
+            let nonzero_len = |v| { let l = len(v); if l == 0. { 1. } else { l } };
+            let (l0, l1) = (nonzero_len(d0), nonzero_len(d1));
+            let t = std::array::from_fn(|j| d1[j] / l1 + d0[j] / l0);
             let l = len(t) * 2.5614;
             let mut h = if flags & 2 != 0 {
                 [add(p, d0, -1. / 3.), add(p, d1, 1. / 3.)]
@@ -315,21 +331,21 @@ impl Curve {
             } else {
                 [p; 2]
             };
-            if flags & 4 != 0 && i > 0 && i < end {
+            if flags & 4 != 0 && let (Some(prev), Some(next)) = (prev, next) {
                 if d0[1] * d1[1] <= 0. {
                     h[0][1] = p[1];
                     h[1][1] = p[1];
                 } else if d0[1] > 0. {
-                    h[0][1] = h[0][1].max(points[i - 1].0[1]);
-                    h[1][1] = h[1][1].min(points[i + 1].0[1]);
+                    h[0][1] = h[0][1].max(prev[1]);
+                    h[1][1] = h[1][1].min(next[1]);
                 } else {
-                    h[0][1] = h[0][1].min(points[i - 1].0[1]);
-                    h[1][1] = h[1][1].max(points[i + 1].0[1]);
+                    h[0][1] = h[0][1].min(prev[1]);
+                    h[1][1] = h[1][1].max(next[1]);
                 }
             }
             handles.push(h);
         }
-        if end > 1 {
+        if end > 1 && !wrap {
             for (i, neighbor, hi, side) in [(0, 1, 1, 1.), (end, end - 1, 0, -1.)] {
                 if points[i].1 & 6 != 0 {
                     continue;
@@ -352,57 +368,43 @@ impl Curve {
         } else {
             [0.; 2]
         };
-        let min = min.min(points[0].0[0]);
-        let max = max.max(points[end].0[0]);
-        let curve = |x: f32| {
-            let i = points.partition_point(|p| p.0[0] < x);
-            if i == 0 || i > end {
-                let j = if i == 0 { 0 } else { end };
-                return points[j].0[1] + (x - points[j].0[0]) * slopes[usize::from(j != 0)];
-            }
-            let (a, b) = (points[i - 1].0, points[i].0);
-            let (mut ah, mut bh) = (handles[i - 1][1], handles[i][0]);
+        let segments = usize::from(wrap);
+        let mut samples = (0..end + 2 * segments).flat_map(|i| {
+            let (a, b, mut ah, mut bh) = if wrap && i == 0 {
+                (shift(points[end].0, -span), points[0].0, shift(handles[end][1], -span), handles[0][0])
+            } else if wrap && i == end + 1 {
+                (points[end].0, shift(points[0].0, span), handles[end][1], shift(handles[0][0], span))
+            } else {
+                let i = i - segments;
+                (points[i].0, points[i + 1].0, handles[i][1], handles[i + 1][0])
+            };
             let w = (ah[0] - a[0]).abs() + (b[0] - bh[0]).abs();
             if w > b[0] - a[0] {
                 let f = (b[0] - a[0]) / w;
                 ah = add(a, diff(ah, a), f);
                 bh = add(b, diff(bh, b), f);
             }
-            let cubic = |t: f32, j: usize| {
-                let u = 1. - t;
-                u * u * u * a[j]
-                    + 3. * u * u * t * ah[j]
-                    + 3. * u * t * t * bh[j]
-                    + t * t * t * b[j]
-            };
-            // Blender linearizes each Bezier segment into 32 samples before tabulation.
-            let mut low = 0u32;
-            let mut high = 31u32;
-            while high - low > 1 {
-                let mid = (low + high) / 2;
-                if cubic(mid as f32 / 31., 0) < x {
-                    low = mid;
-                } else {
-                    high = mid;
-                }
+            bezier_samples(a, ah, bh, b)
+        });
+        let first = samples.next().expect("curve has a segment");
+        let (mut left, mut right) = (first, samples.next().expect("segment is sampled"));
+        let step = span / TABLE_SIZE as f32;
+        let table = (0..=TABLE_SIZE).map(|i| {
+            let x = min + step * i as f32;
+            while x >= right[0] {
+                let Some(next) = samples.next() else { break };
+                (left, right) = (right, next);
             }
-            let (l, h) = (low as f32 / 31., high as f32 / 31.);
-            let (lx, hx) = (cubic(l, 0), cubic(h, 0));
-            lerp(
-                cubic(l, 1),
-                cubic(h, 1),
-                if hx > lx { (x - lx) / (hx - lx) } else { 0. },
-            )
-        };
-        let table = (0..=TABLE_SIZE)
-            .map(|i| curve(lerp(min, max, i as f32 / TABLE_SIZE as f32)))
-            .collect();
-        Self {
-            table,
-            min,
-            max,
-            slopes,
-        }
+            if !wrap && (x <= first[0] || x >= right[0]) {
+                let (edge, slope) = if x <= first[0] { (first, slopes[0]) } else { (right, slopes[1]) };
+                if (x - edge[0]).abs() <= 1e-6 { edge[1] } else { edge[1] + (x - edge[0]) * slope }
+            } else {
+                let span = right[0] - left[0];
+                let f = if span > f32::EPSILON { (right[0] - x) / span } else { 0. };
+                f * left[1] + (1. - f) * right[1]
+            }
+        }).collect();
+        Self { table, min, max: min + step * TABLE_SIZE as f32, scale: step.recip(), slopes }
     }
 
     pub(in crate::handlers::render) fn eval(&self, x: f32) -> f32 {
@@ -412,8 +414,23 @@ impl Curve {
         if x >= self.max {
             return self.table[TABLE_SIZE] + (x - self.max) * self.slopes[1];
         }
-        let x = (x - self.min) / (self.max - self.min) * TABLE_SIZE as f32;
+        let x = (x - self.min) * self.scale;
         let i = (x as usize).min(TABLE_SIZE - 1);
         lerp(self.table[i], self.table[i + 1], x - i as f32)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parity_render_gauge_curve_keeps_stock_sampled_endpoint() {
+        let points = [
+            ([0., 25.], 0), ([0.1, 11.5], 2), ([0.8, 4.], 2), ([1.6, 1.9000001], 0),
+            ([3.5, 0.7368421], 2), ([7., 0.4642857], 2),
+        ];
+        // Blender 5.3.1: CurveMapping.evaluate for the 70 mm Film Grain gauge.
+        assert_eq!(Curve::new(&points, 0., 1., true, false).eval(7.), 0.46428505);
     }
 }

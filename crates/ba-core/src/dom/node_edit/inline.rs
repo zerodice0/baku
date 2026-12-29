@@ -2,7 +2,7 @@
 //! inputs are all constant are folded into the value they output, and every other node feeding
 //! a shader output is copied once per group instance.
 use super::*;
-use crate::blend_bridge::{ColumnKind, FieldNode, FieldResult, evaluate_field_node};
+use crate::blend_bridge::{ColumnKind, FieldColumn, FieldNode, FieldResult, evaluate_field_node};
 
 /// The group node path leading to a tree instance.
 type Context = Vec<Handle>;
@@ -151,7 +151,7 @@ impl NativeEngine {
                 Origin::Node(..) => return Ok(None),
             };
             inputs.push((socket.old(), kind));
-            columns.push(vec![value]);
+            columns.push(FieldColumn::Single(value));
         }
         let tree = match context.last() {
             Some(&group) => self.ptr(group, "node_tree")?.ok_or_else(|| ShimError::missing("node group tree"))?,
@@ -191,6 +191,34 @@ impl NativeEngine {
             }
         }
         Ok(())
+    }
+
+    /// The Python InlineShaderNodes helper owns a runtime tree outside the scene's Main.
+    pub fn apidata_inline_shader(&self, owner: Handle) -> Result<(Self, Handle)> {
+        use crate::dom::Kind;
+        let kind = self.kind(owner)?;
+        if !matches!(kind, Kind::Material | Kind::World | Kind::Light) {
+            return Err(ShimError::rna_type("expected a material, world, or light"));
+        }
+        let mut copy = Self::from_document(self.doc.clone());
+        copy.doc.cache = std::sync::Arc::new(Default::default());
+        let tree = copy.transaction(|e| {
+            if e.node_tree(owner)?.is_none() {
+                match kind {
+                    Kind::Material => e.enable_nodes(owner)?,
+                    Kind::World => e.enable_world_nodes(owner)?,
+                    Kind::Light => e.initialize_light_nodes(owner)?,
+                    _ => unreachable!(),
+                }
+            }
+            let source = e.node_tree(owner)?.ok_or_else(|| ShimError::missing("shader node tree"))?;
+            let name = format!("NT{} Inlined", e.value(source)?.id_name());
+            let tree = e.create_node_group(&name, "ShaderNodeTree")?;
+            e.editor_inline_shader_tree(source, tree)?;
+            e.apidata_id_tag(tree, "is_runtime_data", true)?;
+            Ok(tree)
+        })?;
+        Ok((copy, tree))
     }
 
     /// Fill `target` with the flattened nodes that feed the shader outputs of `source`.

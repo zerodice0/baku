@@ -1093,6 +1093,7 @@ fn film_transparent(eng: &NativeEngine) -> bool {
 
 thread_local! {
     static WIREFRAME_MODE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static WORKBENCH_PREVIEW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static BINARY_PREVIEW_EXR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static RASTER_GPU: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     static LAST_PREVIEW_BACKEND: std::cell::Cell<Option<preview_raster::Backend>> = const { std::cell::Cell::new(None) };
@@ -1110,6 +1111,18 @@ impl WireframeGuard {
 impl Drop for WireframeGuard {
     fn drop(&mut self) {
         WIREFRAME_MODE.set(self.0);
+    }
+}
+
+struct WorkbenchPreviewGuard(bool);
+impl WorkbenchPreviewGuard {
+    fn apply(enabled: bool) -> Self {
+        Self(WORKBENCH_PREVIEW.replace(enabled))
+    }
+}
+impl Drop for WorkbenchPreviewGuard {
+    fn drop(&mut self) {
+        WORKBENCH_PREVIEW.set(self.0);
     }
 }
 
@@ -2107,10 +2120,10 @@ fn native_render_products(
                 .map_err(render_err);
         }
         let wireframe = WIREFRAME_MODE.get();
-        // The Blender-style realtime path preserves Workbench looks and passes.
-        // Native bulk instances and point clouds only exist in the prepared raster scene.
-        let native_assets = effective == "BLENDER_WORKBENCH" && eng.has_native_preview_assets();
-        if !wireframe && !native_assets {
+        // Only explicit preview presets use the prepared raster; scene renders
+        // keep Workbench shading and render passes, including for native assets.
+        let workbench_preview = effective == "BLENDER_WORKBENCH" && WORKBENCH_PREVIEW.get();
+        if !wireframe && !workbench_preview {
             let token = eng.cancel_token();
             super::jobs::install_render_cancel(move || token.cancel());
             let samples = samples.max(0) as u32;
@@ -4506,6 +4519,7 @@ fn handle_frame_inner(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
     let _layers = passes::SelectionGuard::apply(params, format == "OPEN_EXR_MULTILAYER")?;
     let film = FilmOverride::apply(ctx.engine, params)?;
     let _wireframe = WireframeGuard::apply(preset == "wireframe" || WIREFRAME_MODE.get());
+    let _workbench_preview = WorkbenchPreviewGuard::apply(preset == "workbench" || WORKBENCH_PREVIEW.get());
     let channels = match rna_str(ctx.engine, "scene.render.image_settings.color_mode").as_deref() {
         Some("BW") => ba_imaging::PngChannels::Grey,
         Some("RGBA") => ba_imaging::PngChannels::Rgba,
@@ -5217,6 +5231,7 @@ fn handle_contact_sheet_scene(
     let _layers = passes::SelectionGuard::apply(params, false)?;
     let view_camera = views.map(|_| ViewCamera::new(ctx.engine)).transpose()?;
     let _wireframe = WireframeGuard::apply(mode == "wireframe");
+    let _workbench_preview = WorkbenchPreviewGuard::apply(mode == "workbench");
     // With shots, cached tiles are reused and only the others rendered.
     let tile_options = TileOptions {
         engine: engine.as_deref(),

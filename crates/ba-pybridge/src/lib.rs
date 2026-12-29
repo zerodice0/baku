@@ -5,18 +5,23 @@ mod bulk;
 mod sandbox;
 
 pub use wire::Value;
-use std::io;
+use std::collections::VecDeque;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+const PIPE_POLL: Duration = Duration::from_millis(25);
+const STDERR_TAIL_BYTES: usize = 16 * 1024;
 
 pub struct Python {
     child: Child,
     outgoing: Option<SyncSender<Value>>,
     incoming: Option<Receiver<io::Result<Value>>>,
     threads: Vec<JoinHandle<()>>,
+    stderr: Option<JoinHandle<VecDeque<u8>>>,
     scratch: tempfile::TempDir,
     frame_limit: std::sync::Arc<std::sync::atomic::AtomicU64>,
     pub interpreter: String,
@@ -53,7 +58,7 @@ impl Python {
         command.args(["-I", "-S", "-B", "-u", "-c", include_str!("../py/bootstrap.py")])
             .arg(std::process::id().to_string())
             .env_clear().env("TMPDIR",scratch.path()).current_dir(scratch.path())
-            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
         #[allow(unused_variables)]
         let bulk:Option<bulk::Bulk>;
         #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
@@ -69,12 +74,16 @@ impl Python {
         let mut child = command.spawn()?;
         let mut input = child.stdin.take().expect("piped Python stdin");
         let mut output = child.stdout.take().expect("piped Python stdout");
+        let stderr = child.stderr.take().expect("piped Python stderr");
         let (send, write) = mpsc::sync_channel(2);
         let (read, recv) = mpsc::sync_channel(1);
         let write_error = read.clone();
         let frame_limit = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(frame_limit));
         let read_limit = frame_limit.clone();
-        let mut host = Self { child, outgoing: Some(send), incoming: Some(recv), threads: Vec::new(), interpreter: name.into(), imports, scratch, frame_limit };
+        let mut host = Self { child, outgoing: Some(send), incoming: Some(recv), threads: Vec::new(), stderr: None, interpreter: name.into(), imports, scratch, frame_limit };
+        host.stderr = Some(thread::Builder::new().name("python-pipe-stderr".into()).spawn(move || {
+            capture_stderr(stderr)
+        })?);
         let write_bulk=bulk.clone();
         host.threads.push(thread::Builder::new().name("python-pipe-write".into()).spawn(move || {
             while let Ok(message) = write.recv() {
@@ -91,7 +100,8 @@ impl Python {
                 if read.send(result).is_err() || eof { break; }
             }
         })?);
-        host.send(Value::map(MODULES.iter().map(|&(k, v)| (k, Value::from(v)))))?;
+        host.send(Value::map(MODULES.iter().map(|&(k, v)| (k, Value::from(v)))))
+            .map_err(|e| host.pipe_error(e, PIPE_POLL))?;
         Ok(host)
     }
 
@@ -100,6 +110,31 @@ impl Python {
             TrySendError::Disconnected(_) => io::Error::new(io::ErrorKind::BrokenPipe, "Python worker exited"),
             TrySendError::Full(_) => io::Error::other("Python worker did not consume its replies"),
         })
+    }
+
+    fn pipe_error(&mut self, error: io::Error, remaining: Duration) -> io::Error {
+        // Closing the pipe may wake the reader just before the kernel posts the
+        // child's exit status. Give it one poll interval, not an unbounded wait:
+        // an interpreter can also close a protocol descriptor while still alive.
+        let until = Instant::now() + remaining.min(PIPE_POLL);
+        loop {
+            match self.child.try_wait() {
+                Ok(Some(status)) => {
+                    let tail = self.stderr.take().and_then(|thread| thread.join().ok());
+                    let mut message = format!("Python worker exited ({status}): {error}");
+                    if let Some(mut tail) = tail {
+                        let stderr = String::from_utf8_lossy(tail.make_contiguous());
+                        if !stderr.trim_end().is_empty() {
+                            message.push_str("\nPython worker stderr (tail):\n");
+                            message.push_str(stderr.trim_end());
+                        }
+                    }
+                    return io::Error::new(error.kind(), message);
+                }
+                Ok(None) if Instant::now() < until => thread::sleep(Duration::from_millis(1)),
+                _ => return error,
+            }
+        }
     }
 
     pub fn scratch(&self) -> &Path { self.scratch.path() }
@@ -112,21 +147,22 @@ impl Python {
         mut callback: impl FnMut(Value) -> Value,
     ) -> io::Result<Value> {
         self.frame_limit.store(frame_limit,std::sync::atomic::Ordering::Relaxed);
-        self.send(request)?;
+        self.send(request).map_err(|e| self.pipe_error(e, remaining().unwrap_or_default()))?;
         loop {
             let Some(left) = remaining() else {
                 return Err(io::Error::new(io::ErrorKind::TimedOut, "Python call exceeded the script deadline or was cancelled"));
             };
-            let message = match self.incoming.as_ref().expect("open Python pipe").recv_timeout(left.min(Duration::from_millis(25))) {
-                Ok(message) => message?,
+            let message = match self.incoming.as_ref().expect("open Python pipe").recv_timeout(left.min(PIPE_POLL)) {
+                Ok(message) => message,
                 Err(RecvTimeoutError::Timeout) => continue,
-                Err(RecvTimeoutError::Disconnected) => return Err(io::Error::new(io::ErrorKind::BrokenPipe, "Python worker exited")),
-            };
+                Err(RecvTimeoutError::Disconnected) => Err(io::Error::new(io::ErrorKind::BrokenPipe, "Python bridge pipe disconnected")),
+            }.map_err(|e| self.pipe_error(e, remaining().unwrap_or_default()))?;
             let Value::List(mut values) = message else { return Err(io::Error::other("unexpected Python bridge message")); };
             if values.len() != 2 { return Err(io::Error::other("unexpected Python bridge message")); }
             let data = values.pop().unwrap();
             match values[0].text() {
-                Some("callback") => self.send(callback(data))?,
+                Some("callback") => self.send(callback(data))
+                    .map_err(|e| self.pipe_error(e, remaining().unwrap_or_default()))?,
                 Some("done") => return Ok(data),
                 Some("error") => return Err(io::Error::other(data.text().unwrap_or("Python exception"))),
                 _ => return Err(io::Error::other("unexpected Python bridge message tag")),
@@ -142,5 +178,51 @@ impl Drop for Python {
         let _ = self.child.kill();
         let _ = self.child.wait();
         for thread in self.threads.drain(..) { let _ = thread.join(); }
+        if let Some(thread) = self.stderr.take() { let _ = thread.join(); }
     }
+}
+
+fn capture_stderr(mut stderr: impl Read) -> VecDeque<u8> {
+    let mut tail = VecDeque::new();
+    let mut buf = [0; 4096];
+    loop {
+        let count = match stderr.read(&mut buf) {
+            Ok(0) => break,
+            Ok(count) => count,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        };
+        let excess = (tail.len() + count).saturating_sub(STDERR_TAIL_BYTES);
+        tail.drain(..excess);
+        tail.extend(&buf[..count]);
+    }
+    tail
+}
+
+#[cfg(all(test, target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[test]
+#[ignore = "requires a local Python interpreter, Linux Landlock, and seccomp"]
+fn worker_exit_preserves_stderr() -> io::Result<()> {
+    let scratch = tempfile::tempdir()?;
+    let limit = 128 * 1024 * 1024;
+    let mut worker = Python::start("python3", Vec::new(), scratch.path(), limit)?;
+    let request = Value::List(vec![
+        Value::map([
+            ("action", "exec".into()),
+            ("filename", "<test>".into()),
+            ("source", "import os\nos.write(2, b'worker diagnostic\\n')\nos._exit(23)".into()),
+        ]),
+        Value::Map(Default::default()),
+        Value::Map(Default::default()),
+        worker.scratch().to_string_lossy().as_ref().into(),
+        Value::List(Vec::new()),
+    ]);
+    let until = Instant::now() + Duration::from_secs(15);
+    let error = worker.run(request, limit, || until.checked_duration_since(Instant::now()), |_| {
+        // The script does not use the Blender context; only binding initializes it.
+        Value::List(vec!["ok".into(), Value::Null])
+    }).unwrap_err().to_string();
+    assert!(error.contains("exit status: 23"), "{error}");
+    assert!(error.contains("worker diagnostic"), "{error}");
+    Ok(())
 }

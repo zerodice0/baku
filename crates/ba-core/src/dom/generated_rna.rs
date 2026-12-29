@@ -749,6 +749,7 @@ impl NativeEngine {
     /// Add stock socket defaults when no native declaration supplies the node's sockets.
     pub fn populate_stock_node_sockets(&mut self, tree: Handle, node: Handle) -> Result<()> {
         let tree_type = self.value(tree)?.string("idname");
+        let shader = tree_type == "ShaderNodeTree";
         let node_type = self.value(node)?.string("idname").to_owned();
         let Some(sockets) = stock_node_sockets(tree_type, &node_type) else {
             return Ok(());
@@ -767,8 +768,20 @@ impl NativeEngine {
             }
             for (i, sockets) in sockets.iter().enumerate() {
                 if switch && i == 0 { continue; }
-                for socket in sockets {
-                    geometry::add_socket(e, node.key, i == 0, socket)?;
+                // The serialized declaration places the internal LightIndex first,
+                // but newly created Blender shader nodes expose it after the public inputs.
+                let light_index = (i == 0 && shader)
+                    .then(|| sockets.split_first())
+                    .flatten()
+                    .filter(|(first, _)| first.identifier == "LightIndex");
+                if let Some((first, rest)) = light_index {
+                    for socket in rest.iter().chain(std::iter::once(first)) {
+                        geometry::add_socket(e, node.key, true, socket)?;
+                    }
+                } else {
+                    for socket in sockets {
+                        geometry::add_socket(e, node.key, i == 0, socket)?;
+                    }
                 }
             }
             Ok(())

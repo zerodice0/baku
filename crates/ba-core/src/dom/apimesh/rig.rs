@@ -32,7 +32,10 @@ fn mean_scale(m: Mat3) -> f32 {
     (m * Vec3::splat(1. / 3.0f32.sqrt())).length()
 }
 fn bone_matrix(head: Vec3, tail: Vec3, roll: f32) -> Mat4 {
-    let mut m = Mat4::from_mat3(vec_roll_to_mat3(tail - head, roll));
+    // EditBone.matrix exposes Blender's raw basis, including roundoff from normalizing
+    // the direction. Normalizing the columns again changes subsequent axis alignment.
+    let basis = super::super::nested::vec_roll_to_mat3((tail - head).to_array(), roll);
+    let mut m = Mat4::from_mat3(Mat3::from_cols_array(&basis));
     m.w_axis = head.extend(1.);
     m
 }

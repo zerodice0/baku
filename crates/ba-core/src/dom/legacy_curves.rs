@@ -78,6 +78,8 @@ pub(super) fn init_curve(e: &mut Edit<'_>, key: Key, kind: i64) -> Result<()> {
         e.floats(key, field, &[n])?;
     }
     if kind == FONT {
+        e.int(key, "fill_solver", 1)?;
+        e.int(key, "fill_rule", 1)?;
         let (font, users) = if let Some(font) = e.file.ids("VF").find(|v| {
             matches!(v.string("filepath"), "<builtin>" | ".Bfont")
                 || matches!(v.string("name"), "<builtin>" | ".Bfont")
@@ -98,6 +100,21 @@ pub(super) fn init_curve(e: &mut Edit<'_>, key: Key, kind: i64) -> Result<()> {
         e.int(key, "actbox", 1)?;
         write_body(e, key, "Text")?;
     }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn extruded_font_has_blender_cap_topology() -> Result<()> {
+    let mut engine = NativeEngine::new()?;
+    let text = engine.legacy_curve_new("Gap", "FONT")?;
+    set(&mut engine, text, "body", &json!("Gap"))?;
+    set(&mut engine, text, "extrude", &json!(0.12))?;
+    let mesh = ba_blend::font::tessellate(engine.document(), text.old(), None, None)
+        .expect("mesh for extruded font");
+    assert_eq!((mesh.positions.len(), mesh.edges.len(), mesh.face_offsets.len() - 1),
+        (1416, 2472, 1058));
+    assert_eq!(&mesh.corner_verts[..12], &[39, 38, 0, 41, 40, 38, 40, 77, 38, 0, 38, 77]);
     Ok(())
 }
 
@@ -292,6 +309,8 @@ fn property(record: Record<'_>, name: &str) -> Option<Field> {
             Float(saved_field(record, "ext2", "bevel_radius"), 0., f32::MAX)
         }
         ("Curve", "extrude") => Float(saved_field(record, "ext1", "extrude"), 0., f32::MAX),
+        ("Curve", "fill_solver") => Enum("fill_solver", &["SWEEP_LINE", "CDT"]),
+        ("Curve", "fill_rule") => Enum("fill_rule", &["EVEN_ODD", "NONZERO"]),
         ("Curve", "twist_mode") => Enum("twist_mode", &["Z_UP", "", "", "MINIMUM", "TANGENT"]),
         ("Curve", "bevel_factor_start") => Float("bevfac1", 0., 1.),
         ("Curve", "bevel_factor_end") => Float("bevfac2", 0., 1.),

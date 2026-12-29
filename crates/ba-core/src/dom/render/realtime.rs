@@ -1,4 +1,4 @@
-use super::{NativeEngine, RenderOutput, Result, ShimError, preview_mesh_inner, snapshot_camera};
+use super::{NativeEngine, RenderOutput, Result, ShimError, render_mesh, snapshot_camera, workbench_geometry};
 use crate::{dom::{Handle,Key,Kind,MeshAttributeColumn}, eevee::{self, material::Material}, preview_raster::Camera};
 use glam::{Vec3,Vec4};
 use std::{cell::RefCell,path::Path,sync::{Arc,OnceLock,Weak}};
@@ -9,6 +9,9 @@ struct CachedMesh {
     color: bool,
     eevee: bool,
     texture_space: Option<Vec<(ba_scene_graph::Id,(Vec3,Vec3))>>,
+    point_view: Option<workbench_geometry::PointView>,
+    native_assets: bool,
+    native_groups: workbench_geometry::Groups,
     position_ranges: Vec<std::ops::Range<usize>>,
     mesh: crate::bmesh::Mesh,
     materials: Vec<ba_scene_graph::Id>,
@@ -122,7 +125,7 @@ fn same_render_geometry(a: &ba_scene_graph::Snapshot, b: &ba_scene_graph::Snapsh
 }
 
 fn refresh_translations(entry: &mut CachedMesh, snapshot: &Arc<ba_scene_graph::Snapshot>) -> Result<bool> {
-    if !entry.grouped || entry.texture_space.is_some() { return Ok(false); }
+    if !entry.grouped || entry.texture_space.is_some() || entry.native_assets { return Ok(false); }
     let [old,new] = [entry.snapshot.root_record(),snapshot.root_record()];
     if old.scene_id != new.scene_id || old.geometry != new.geometry
         || old.materials != new.materials || old.assets != new.assets
@@ -196,12 +199,16 @@ fn refresh_translations(entry: &mut CachedMesh, snapshot: &Arc<ba_scene_graph::S
 }
 
 fn realtime_mesh(snapshot: &Arc<ba_scene_graph::Snapshot>, sidecar: &crate::blend_bridge::BlendSidecar,
-    grouped: bool, color: bool, eevee: bool) -> Result<Arc<CachedMesh>> {
+    grouped: bool, color: bool, eevee: bool, workbench_camera: Option<Camera>) -> Result<Arc<CachedMesh>> {
     REALTIME_MESH.with(|cache| {
         let mut cache = cache.borrow_mut();
         if let Some(entry) = cache.as_ref()
             && entry.grouped == grouped && entry.color == color && entry.eevee == eevee
-            && (Arc::ptr_eq(snapshot,&entry.snapshot) || (same_render_geometry(snapshot,&entry.snapshot)
+            && entry.point_view.is_none_or(|view| workbench_camera.is_some_and(|c| workbench_geometry::PointView::new(c) == view))
+            && (Arc::ptr_eq(snapshot,&entry.snapshot) || ((workbench_camera.is_none()
+                || (snapshot.root_record().assets == entry.snapshot.root_record().assets
+                    && (!entry.native_assets || snapshot.root_record().pages == entry.snapshot.root_record().pages)))
+                && same_render_geometry(snapshot,&entry.snapshot)
                 && same_material_geometry(&entry.snapshot,snapshot,eevee)))
             && entry.texture_space.as_ref().is_none_or(|saved| eevee::manual_texture_space(sidecar).eq(saved.iter().copied()))
         { return Ok(Arc::clone(entry)); }
@@ -221,11 +228,17 @@ fn realtime_mesh(snapshot: &Arc<ba_scene_graph::Snapshot>, sidecar: &crate::blen
         let mut normals = Vec::new();
         let mut face_sources = Vec::new();
         let track_attributes = eevee && eevee::attributes::has_varyings(snapshot);
-        let mut mesh = preview_mesh_inner(snapshot,Some(sidecar),Some(&mut materials),
-            grouped.then_some(&mut groups),color.then_some(&mut colors),Some(&mut normals),track_attributes.then_some(&mut face_sources))?;
+        let assets = workbench_camera.map(|camera| workbench_geometry::Assets::new(snapshot, camera, grouped))
+            .filter(|assets| !assets.is_empty());
+        let mut native_groups = assets.as_ref().map_or_else(Default::default, workbench_geometry::Assets::groups);
+        let mut mesh = render_mesh(snapshot,Some(sidecar),Some(&mut materials),
+            grouped.then_some(&mut groups),color.then_some(&mut colors),Some(&mut normals),
+            track_attributes.then_some(&mut face_sources), assets.as_ref().map(|assets| (assets, &mut native_groups)))?;
         let texture_space = (eevee && eevee::displace_realtime_mesh(&mut mesh,&mut normals,&materials,&groups,snapshot,sidecar)?)
             .then(|| eevee::manual_texture_space(sidecar).collect());
-        let entry = Arc::new(CachedMesh { snapshot:Arc::clone(snapshot),grouped,color,eevee,texture_space,position_ranges:Vec::new(),mesh,materials,groups,colors,normals,face_sources,
+        let entry = Arc::new(CachedMesh { snapshot:Arc::clone(snapshot),grouped,color,eevee,texture_space,
+            point_view:assets.as_ref().and_then(|assets| assets.view),native_assets:assets.is_some(),native_groups,
+            position_ranges:Vec::new(),mesh,materials,groups,colors,normals,face_sources,
             media:RefCell::new(None),capture:OnceLock::new() });
         *cache = Some(Arc::clone(&entry));
         Ok(entry)
@@ -319,7 +332,7 @@ impl NativeEngine {
             ..Default::default()
         };
         let started = std::time::Instant::now();
-        let geometry = realtime_mesh(&snapshot,&sidecar,false,false,false)?;
+        let geometry = realtime_mesh(&snapshot,&sidecar,false,false,false,Some(camera))?;
         let mut frame = crate::preview_raster::render_clipped(&geometry.mesh,camera,settings,clipping)?;
         let layer = self.view_layer().ok().and_then(|h| self.value(h).ok());
         super::grease_pencil::preview(self, &sidecar, &snapshot, camera, &mut frame, layer.map_or("", |v| v.string("name")))?;
@@ -384,7 +397,7 @@ impl NativeEngine {
                 .or_else(|| scene.field("display.shading"))
                 .ok_or_else(|| ShimError::missing("SceneDisplay.shading"))?)
         } else { None };
-        let look = shading.map(|shading| eevee::workbench::Look::read(shading, scene)).transpose()?;
+        let mut look = shading.map(|shading| eevee::workbench::Look::read(shading, scene)).transpose()?;
         let color_type = shading.map_or(0, |shade| shade.int("color_type"));
         let object_color = matches!(color_type, 1 | 4);
         let paint_group = if workbench && paint_capture {
@@ -398,19 +411,23 @@ impl NativeEngine {
                 })
         } else { None };
         let grouped = !workbench || object_color || color_type == 3 || paint_group.is_some() || look.as_ref().is_some_and(|look| look.needs_groups());
-        let geometry = realtime_mesh(&snapshot,&sidecar,grouped,color_type == 5,!workbench)?;
+        let geometry = realtime_mesh(&snapshot,&sidecar,grouped,color_type == 5,!workbench,workbench.then_some(camera))?;
         let (ids,groups) = (geometry.materials.as_slice(),geometry.groups.as_slice());
         let mut materials = Vec::new();
-        let mut background = Vec3::ZERO;
-        if let Some(shading) = shading {
+        let xray = look.as_ref().and_then(|look| look.xray).unwrap_or(1.);
+        let background = shading.and_then(|shading| {
             if shading.int("background_type") == 2 {
-                background = Vec3::from_array(shading.floats("background_color"));
-            } else if let Some(world) = scene.follow("world") {
-                background = Vec3::new(world.float("horr"), world.float("horg"), world.float("horb"));
+                Some(Vec3::from_array(shading.floats("background_color")))
+            } else {
+                scene.follow("world").map(|world| {
+                    Vec3::new(world.float("horr"), world.float("horg"), world.float("horb"))
+                })
             }
+        });
+        if let Some(shading) = shading {
             let single = color_type == 2;
             let neutral = if single { shading.floats("single_color") } else { [0.8; 3] };
-            materials.resize(ids.len(), Material::workbench(neutral, 1., 0., 0.4));
+            materials.resize(ids.len(), Material::workbench(neutral, 1., 0., 0.4, xray));
             if object_color {
                 let by_id: rustc_hash::FxHashMap<_, _> = sidecar.blend().ids("OB").map(|object| (sidecar.object_key(object.old()), object)).collect();
                 let by_group: Vec<_> = std::iter::once(None).chain(crate::scene::entities(&snapshot).map(|entity| {
@@ -419,26 +436,23 @@ impl NativeEngine {
                     let color = if color_type == 1 {
                         eevee::workbench::random_color(object.string("id.name"), object.follow("id.lib").map(|lib| lib.string("filepath")))
                     } else { [r,g,b] };
-                    Some(Material::workbench(color, opacity, 0., 0.4))
+                    Some(Material::workbench(color, opacity, 0., 0.4, xray))
                 })).collect();
                 for (&group,material) in groups.iter().zip(&mut materials) {
-                    if let Some(value) = by_group.get(group as usize).copied().flatten() { *material = value; }
+                    if let Some(value) = by_group.get(geometry.native_groups.source(group)).copied().flatten() { *material = value; }
                 }
             } else if !single && ids.len() > 1 {
                 let by_id: rustc_hash::FxHashMap<_, _> = sidecar.material_ids().into_iter().filter_map(|(name, id)| {
                     let material = self.find(Kind::Material, &name).and_then(|handle| self.value(handle)).ok()?;
                     Some((id, Material::workbench(
                         [material.float("r"), material.float("g"), material.float("b")],
-                        material.float("a"), material.float("metallic"), material.float("roughness"),
+                        material.float("a"), material.float("metallic"), material.float("roughness"), xray,
                     )))
                 }).collect();
                 for (&id, material) in ids.iter().zip(&mut materials) {
                     if let Some(&surface) = by_id.get(&id) { *material = surface; }
                 }
             }
-        }
-        if let Some(alpha) = look.as_ref().and_then(|look| look.xray) {
-            for material in &mut materials { material.diffuse[3] *= alpha; }
         }
         let mut textures = eevee::workbench::TextureBindings::default();
         if color_type == 3 || paint_group.is_some() {
@@ -455,10 +469,11 @@ impl NativeEngine {
             let view = super::active_render_view(Some(scene));
             let mut selected = rustc_hash::FxHashMap::default();
             let paint = paint_group.and_then(|_| scene.follow("toolsettings")).filter(|settings| settings.int("imapaint.mode") == 1);
-            let missing_texture=Material::workbench([1.,0.,1.], 1., 0., 0.4);
+            let missing_texture=Material::workbench([1.,0.,1.], 1., 0., 0.4, xray);
             for (slot,(&group,&id)) in groups.iter().zip(ids).enumerate() {
                 let active_paint = paint_group == Some(group as usize);
-                if !active_paint && (color_type != 3 || !has_uv.get(group as usize).copied().unwrap_or(false)) { continue; }
+                let uv = geometry.native_groups.has_uv(group).unwrap_or_else(|| has_uv.get(group as usize).copied().unwrap_or(false));
+                if !active_paint && (color_type != 3 || !uv) { continue; }
                 let (image, ext, nearest) = if let Some(settings) = paint.filter(|_| active_paint) {
                     let Some(image) = settings.follow("imapaint.canvas") else {
                         materials[slot] = missing_texture;
@@ -510,13 +525,15 @@ impl NativeEngine {
         let samples = if samples != 0 { samples }
             else if workbench { aa.max(1) as u32 }
             else { scene.int("eevee.taa_render_samples").max(1) as u32 };
-        let aperture = if viewport.is_none() && (!workbench
-            || (scene.int("display.shading.flag") & (1<<11) != 0 && look.as_ref().is_some_and(|look| look.xray.is_none())))
+        let scene_camera = || snapshot.camera(snapshot.render_settings().camera)
+            .or_else(|| crate::scene::ids(&snapshot, snapshot.root_record().cameras).next().and_then(|id| snapshot.camera(id)));
+        if viewport.is_none() && let Some(look) = &mut look
+            && look.xray.is_none() && shading.is_some_and(|shade| shade.int("flag") & (1 << 11) != 0)
         {
-            snapshot.camera(snapshot.render_settings().camera)
-                .or_else(|| crate::scene::ids(&snapshot, snapshot.root_record().cameras).next().and_then(|id| snapshot.camera(id)))
-                .filter(|c| c.fstop > 0.)
-                .map(|c| (c.lens_mm * 0.0005 / c.fstop, c.focus_m))
+            look.dof = scene_camera().and_then(|camera| eevee::workbench::dof::Dof::new(camera, width));
+        }
+        let aperture = if viewport.is_none() && !workbench {
+            scene_camera().filter(|c| c.fstop > 0.).map(|c| (c.lens_mm * 0.0005 / c.fstop, c.focus_m))
         } else { None };
         let preview_shading = viewport_shading.filter(|shade| !workbench && matches!(shade.int("type"),4|6));
         let scene_flag = |shade: ba_blend::Value<'_>, material: i64, rendered: i64| {
@@ -530,12 +547,37 @@ impl NativeEngine {
         });
         let clipping = space.and_then(|space| viewport_clipping(self,space));
         let media = geometry.media(&snapshot)?;
+        let panorama = if !workbench && viewport.is_none() {
+            let object = scene.follow("camera");
+            let object = if object.is_none()
+                || (scene.int("r.views_format") == 1 && super::active_render_view(Some(scene)).is_some())
+            {
+                let camera_id = snapshot.render_settings().camera;
+                let camera_id = if snapshot.camera(camera_id).is_some() { Some(camera_id) }
+                    else { crate::scene::ids(&snapshot, snapshot.root_record().cameras).next() };
+                camera_id.and_then(|id| sidecar.blend().ids("OB")
+                    .find(|ob| ob.int("type") == 11 && sidecar.object_key(ob.old()) == id))
+                    .or(object)
+            } else { object };
+            object.and_then(|ob| ob.follow("data"))
+                .filter(|data| data.ty() == "Camera" && data.int("type") == 2)
+                .map(|data| {
+                    let data = sidecar.blend().get(data.old()).unwrap_or(data);
+                    let aspect = scene.int("r.xsch") as f32 / scene.int("r.ysch") as f32;
+                    let aspect = if aspect.is_finite() && aspect > 0.0 { aspect } else { width as f32 / height as f32 };
+                    let overscan = if scene.int("eevee.flag") & (1 << 21) != 0 { scene.float("eevee.overscan") / 100.0 } else { 0.0 };
+                    let pixel_aspect = scene.float("r.xasp") / scene.float("r.yasp");
+                    let pixel_aspect = if pixel_aspect.is_finite() && pixel_aspect > 0.0 { pixel_aspect } else { camera.pixel_aspect };
+                    eevee::panorama::Panorama::read(data, aspect * pixel_aspect, overscan)
+                })
+        } else { None };
         eevee::timings::report("lower",lower_started);
-        let film = eevee::render(&geometry.mesh,&snapshot,ids,&materials,camera,eevee::Options {
+        let options = eevee::Options {
             size:[width as usize,height as usize],samples,gpu,workbench:look.as_ref(),groups,
-            transparent: transparent || paint_capture || scene.int("r.alphamode") == 1,
+            transparent: transparent || paint_capture || scene.int("r.alphamode") == 1
+                || (workbench && background.is_none()),
             hash_stroke_alpha:false,
-            background, aperture, studio_environment, vertex_colors:&geometry.colors, normals:&geometry.normals,face_sources:&geometry.face_sources,
+            background: background.unwrap_or(Vec3::ZERO), aperture, studio_environment, vertex_colors:&geometry.colors, normals:&geometry.normals,face_sources:&geometry.face_sources,
             object_media:&media,capture:&geometry.capture,textures:&textures,
             trace:(!workbench).then(|| eevee::TraceOptions::read(scene)).flatten(),
             passes,
@@ -561,7 +603,15 @@ impl NativeEngine {
             filter_radius: scene.float("r.gauss"),
             // The film uses squared exposure for its luma weight, not display exposure gain.
             exposure: scene.float("view_settings.exposure").powi(2),
-        }, &sidecar, cancelled)?;
+        };
+        let mut cancelled = cancelled;
+        let film = if let Some(panorama) = panorama {
+            panorama.render(camera, options, |camera, options, samples| {
+                eevee::render_sampled(&geometry.mesh, &snapshot, ids, &materials, camera, options, &sidecar, &mut cancelled, samples)
+            })?
+        } else {
+            eevee::render(&geometry.mesh, &snapshot, ids, &materials, camera, options, &sidecar, &mut cancelled)?
+        };
         let mut out = RenderOutput {
             width, height, rgba: Vec::new(), depth: film.depth, linear: film.pixels,
             frame: snapshot.root_record().frame, revision: snapshot.revision(), samples: film.samples,

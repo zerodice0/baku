@@ -40,6 +40,13 @@ impl Sky {
         Ok(Some(Self { model, sun, color }))
     }
 
+    pub(super) fn sun_disc(&self) -> Option<(Vec3, f32)> {
+        let Model::Nishita(sky) = &self.model else { return None; };
+        (sky.diameter > 0. && sky.intensity > 0.
+            && sky.elevation + sky.diameter * 0.5 > sky.atmosphere.horizon)
+            .then_some((sky.sun, sky.diameter * 0.5))
+    }
+
     pub fn radiance(&self, direction: Vec3) -> Vec3 {
         if let Model::Nishita(sky) = &self.model {
             return Vec3::from_array(self.color.apply(sky.radiance(direction).to_array()));

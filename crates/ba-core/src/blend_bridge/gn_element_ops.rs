@@ -274,7 +274,7 @@ impl Interp<'_, '_> {
             }
         })?;
         if from.is_empty() && !(domain == Domain::Face && src.curves.is_none()) { return Ok(None); }
-        let mut out = Geo { materials: src.materials.clone(), active_uv: src.active_uv.clone(), cloud: src.cloud, groups: src.groups.clone(), complete: src.complete, ..Geo::default() };
+        let mut out = Geo { materials: src.materials.clone(), active_uv: src.active_uv.clone(), cloud: src.cloud, gaussian: src.gaussian, groups: src.groups.clone(), complete: src.complete, ..Geo::default() };
         let (mut points, mut edges, mut faces, mut corners) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         match (domain, &src.curves) {
             (Domain::Point, None) => points = from,

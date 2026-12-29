@@ -54,6 +54,7 @@ enum Op {
     /// Color, roughness, IOR; with reflection, multiscatter.
     Glass(Box<[Input; 3]>, bool, bool), Translucent(Input), EeveeSpecular(Box<[Input; 7]>),
     LightIndex, LightInfo(&'static str, Input), LightEval(&'static str, bool, [Input; 4]),
+    LightAttribute(Box<str>, &'static str),
     LightShadow(Input, Input, Input), LightAccumulation(Box<[Input; 8]>),
     Closure(Option<usize>, Option<usize>, Option<Input>), Empty,
 }
@@ -398,7 +399,11 @@ impl<'a> Compiler<'a> {
                 let name = token(node,"attribute","");
                 let missing = match node.params.get("missing") { Some(Value::F3(v)) => Vec3::from_array(*v), _ => Vec3::ZERO };
                 let alpha = match node.params.get("missing_alpha") { Some(Value::F32(v)) => *v, _ => 0. };
-                Op::Attribute(name.into(),missing.extend(alpha),out)
+                if let Some(name) = name.strip_prefix(super::LIGHT_ATTRIBUTE_PREFIX) {
+                    Op::LightAttribute(name.into(), out)
+                } else {
+                    Op::Attribute(name.into(),missing.extend(alpha),out)
+                }
             }
             "environment_texture" => {
                 if node.params.contains_key("filename") {
@@ -493,7 +498,7 @@ impl<'a> Compiler<'a> {
                 Op::Node(Kind::Normal { direction, dot:out == "dot" },Box::new([input("normal",Input::Normal)?]))
             }
             "vector_transform" => {
-                let space = |key,default| choice(node,key,&["world","object","camera"],default);
+                let space = |key,default| choice(node,key,&["world","object","camera","light"],default);
                 let kind = token(node,"transform_type","vector");
                 Op::Node(Kind::VectorTransform { point:kind == "point", normal:kind == "normal",
                     from:space("convert_from","world")?, to:space("convert_to","object")? },
@@ -634,6 +639,7 @@ pub(super) struct ObjectInfo { pub color: Vec4, pub index: f32, pub random: f32 
 pub(super) struct Frame<'a> {
     pub world: Mat4, pub orthographic: bool, pub material_index: f32, pub vertex: bool,
     pub attributes: Option<&'a super::attributes::Attributes<'a>>,
+    pub point_attributes: Option<&'a (dyn Fn(&str) -> Option<Vec4> + Sync)>,
     pub lighting: Option<super::Lighting<'a>>,
 }
 
@@ -698,6 +704,12 @@ fn principled(fields: &[Input;19], multiscatter: bool, read: impl Fn(Input) -> V
 
 impl Program {
     pub fn uses_attributes(&self) -> bool { self.code.iter().any(|op| matches!(op,Op::Attribute(..))) }
+    pub(super) fn light_attributes(&self) -> impl Iterator<Item = &str> {
+        self.code.iter().filter_map(|op| match op {
+            Op::LightAttribute(name, _) => Some(name.as_ref()),
+            _ => None,
+        })
+    }
     pub(super) fn iterates_lights(&self) -> bool { !self.light_slots.is_empty() }
 
     pub(super) fn uniform_opaque(&self) -> Option<&principled::Opaque> {
@@ -775,7 +787,7 @@ impl Program {
         let coords = Coordinates { inverse:Mat4::IDENTITY, forward:Mat4::IDENTITY, origin:Vec3::ZERO,
             scale:Vec3::ONE, object:ObjectInfo::default(), group:0, world_ray:true };
         let frame = Frame { world:Mat4::IDENTITY, orthographic:false, material_index:0., vertex:true,
-            attributes:None, lighting:None };
+            attributes:None, point_attributes:None, lighting:None };
         let uv = [Vec4::ZERO];
         self.evaluate(scratch,&[surface],&uv,&[],frame,coords);
         super::rgb(scratch.closures[self.root][0].emission)
@@ -936,7 +948,7 @@ impl Program {
                     if !lighting.receives(index,coords.group) { continue; }
                     scratch.current_light = Some(index);
                     let points = self.run_tile(scratch,surfaces,uv,pixels,frame,coords,[Vec3::ZERO;2]);
-                    self.accumulate_light(scratch,&points,lighting,index,surfaces.len());
+                    self.accumulate_light(scratch,&points,lighting,index,surfaces);
                 }
                 scratch.current_light = None;
             }
@@ -945,12 +957,19 @@ impl Program {
     }
 
     fn accumulate_light(&self, scratch: &mut Scratch, points: &Points, lighting: super::Lighting<'_>,
-        current: usize, lanes: usize,
+        current: usize, surfaces: &[Surface],
     ) {
         let direct = matches!(self.code[self.root],Op::LightAccumulation(_));
         let weights = &mut scratch.closure_weights;
         if !direct { weights.resize(self.code.len(),0.); }
-        for lane in 0..lanes {
+        let light = &lighting.lights[current];
+        let properties = &lighting.properties[current];
+        if properties.color * properties.point_power == Vec3::ZERO { return; }
+        for (lane, surface) in surfaces.iter().enumerate() {
+            // Blender's light iterator discards local lights outside the cone or
+            // influence radius before running Material Lighting shaders. It does
+            // not multiply the evaluation's Factor output by the Mask.
+            if properties.vector(light, Vec3::from_array(surface.view)).2 < 1e-6 { continue; }
             let read = |input: Input| input.get(&scratch.values,points,lane);
             if !direct {
                 weights.fill(0.);
@@ -974,10 +993,11 @@ impl Program {
                 let [d,g,t] = lighting.properties[index].factors;
                 let closure_weight = if direct { 1. } else { weights[slot] };
                 let weight = scalar(read(weight))*closure_weight;
-                let color = |input| read(input).truncate();
+                let color = |input| read(input).truncate().clamp(Vec3::ZERO, Vec3::ONE);
+                let radiance = |input| read(input).truncate().max(Vec3::ZERO);
                 let [dc,gc,tc] = [dc,gc,tc].map(|input| color(input)*weight);
-                sum.diffuse += color(dl)*dc*d;
-                sum.specular += color(gl)*gc*g + color(tl)*tc*t;
+                sum.diffuse += radiance(dl)*dc*d;
+                sum.specular += radiance(gl)*gc*g + radiance(tl)*tc*t;
                 sum.diffuse_color += dc;
                 sum.specular_color += gc+tc;
                 sum.count += 1;
@@ -996,7 +1016,8 @@ impl Program {
                 [(e*t.y-f*s.y)/determinant,(f*s.x-e*t.x)/determinant]
             } else { [Vec3::ZERO;2] }
         } else { [Vec3::ZERO;2] };
-        let frame = Frame { world:Mat4::IDENTITY, orthographic:false, material_index:0., vertex:true,attributes:None,lighting:None };
+        let frame = Frame { world:Mat4::IDENTITY, orthographic:false, material_index:0., vertex:true,
+            attributes:None,point_attributes:None,lighting:None };
         self.run_tile(scratch,surfaces,uv,&[],frame,coords,tangent);
         std::array::from_fn(|i| scratch.values[self.root][i].truncate())
     }
@@ -1045,6 +1066,14 @@ impl Program {
                     let v = match op {
                         Op::Copy(input) => read(*input),
                         Op::LightIndex => number(scratch.current_light.map_or(-1.,|index| index as f32)),
+                        Op::LightAttribute(name, out) => {
+                            let v = emitter.map_or(Vec4::ZERO, |(i, l)| l.properties[i].attribute(&l.lights[i], name));
+                            match *out {
+                                "alpha" => number(v.w),
+                                "fac" => number(v.truncate().element_sum() / 3.),
+                                _ => v.truncate().extend(1.),
+                            }
+                        }
                         Op::LightInfo(out,index) => select_light(*index).map_or(Vec4::ZERO, |(index,lighting)| {
                             let props = &lighting.properties[index];
                             match *out {
@@ -1072,7 +1101,7 @@ impl Program {
                         Op::LightShadow(position,softness,index) => select_light(*index).map_or(Vec4::ONE,|(index,lighting)| {
                             let position = view.transform_point3(read(*position).truncate());
                             let normal = view.transform_vector3(points.normal[lane]);
-                            number(lighting.visibility(index,position,normal,n(*softness),points.pixel[lane].shadow_texel))
+                            Vec3::splat(lighting.visibility(index,position,normal,n(*softness),points.pixel[lane].shadow_texel)).extend(1.)
                         }),
                         Op::LightAccumulation(_) => {
                             scratch.closures[slot][lane] = Material {
@@ -1081,11 +1110,12 @@ impl Program {
                             continue;
                         }
                         Op::Attribute(name,missing,out) => {
-                            let value = frame.attributes.and_then(|attributes| {
-                                if name.starts_with(".cycles.obj.") || name.starts_with(".cycles.inst.") {
-                                    attributes.uniform(name,coords.group)
-                                } else { attributes.varying(name,points.pixel[lane].source) }
-                            }).unwrap_or(*missing);
+                            let value = frame.point_attributes.and_then(|attributes| attributes(name))
+                                .or_else(|| frame.attributes.and_then(|attributes| {
+                                    if name.starts_with(".cycles.obj.") || name.starts_with(".cycles.inst.") {
+                                        attributes.uniform(name,coords.group)
+                                    } else { attributes.varying(name,points.pixel[lane].source) }
+                                })).unwrap_or(*missing);
                             match *out {
                                 "alpha" => number(value.w),
                                 "fac" => number(value.truncate().element_sum()/3.),
@@ -1103,8 +1133,17 @@ impl Program {
                                 Kind::Context(context) => shade_context(*context,&points,lane,&values,frame,coords),
                                 &Kind::VectorTransform { point, normal, from, to } => {
                                     let flip = Mat4::from_scale(Vec3::new(1.,1.,-1.));
-                                    let into_world = [Mat4::IDENTITY,coords.forward,world*flip][from];
-                                    let from_world = [Mat4::IDENTITY,coords.inverse,flip*world.inverse()][to];
+                                    let light = emitter.map(|(index, lighting)| &lighting.properties[index]);
+                                    let into_world = match from {
+                                        1 => coords.forward, 2 => world * flip,
+                                        3 => light.map_or(Mat4::IDENTITY, |light| light.transform),
+                                        _ => Mat4::IDENTITY,
+                                    };
+                                    let from_world = match to {
+                                        1 => coords.inverse, 2 => flip * world.inverse(),
+                                        3 => light.map_or(Mat4::IDENTITY, |light| light.transform.inverse()),
+                                        _ => Mat4::IDENTITY,
+                                    };
                                     let matrix = from_world*into_world;
                                     let value = values[0].truncate();
                                     if point { matrix.transform_point3(value) }

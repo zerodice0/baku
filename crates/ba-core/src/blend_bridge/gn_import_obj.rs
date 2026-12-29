@@ -53,7 +53,7 @@ fn srgb(v: f32) -> f32 {
     if v < 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
 }
 
-fn edges(geo: &mut Geo, explicit: &[[usize; 2]], local: &HashMap<usize, i32>) {
+pub(super) fn edges(geo: &mut Geo, explicit: impl ExactSizeIterator<Item = [i32; 2]>) {
     let mut edge_ids = HashMap::with_capacity(explicit.len() + geo.corner_verts.len() / 2);
     let mut add = |a, b| {
         let key = if a < b { [a, b] } else { [b, a] };
@@ -63,7 +63,7 @@ fn edges(geo: &mut Geo, explicit: &[[usize; 2]], local: &HashMap<usize, i32>) {
             id
         })
     };
-    for &[a, b] in explicit { if a != b { add(local[&a], local[&b]); } }
+    for [a, b] in explicit { if a != b { add(a, b); } }
     for bounds in geo.face_offsets.windows(2) {
         let face = &geo.corner_verts[bounds[0] as usize..bounds[1] as usize];
         geo.corner_edges.extend(face.iter().zip(face.iter().cycle().skip(1)).map(|(&a,&b)| add(a,b)));
@@ -92,7 +92,7 @@ fn mesh(element: Element, v: &Vertices, point_only: bool, remaining: &mut usize)
         complete: true,
         ..Geo::default()
     };
-    edges(&mut geo, &element.lines, &local);
+    edges(&mut geo, element.lines.iter().map(|&[a, b]| [local[&a], local[&b]]));
     if !points.is_empty() && points.iter().all(|i| v.rgb.contains_key(i)) {
         geo.set_attr(".ba_col_rgb.Color", Domain::Point, Data::Vector(points.iter().map(|i| v.rgb[i]).collect()), Storage::Array);
     }
@@ -347,22 +347,32 @@ impl FaceCorners for Vec<Corner> {
 }
 
 impl Interp<'_, '_> {
+    pub(super) fn geometry_path(&self, input: &str) -> Result<PathBuf> {
+        ensure!(simzone::external_reads_allowed(), "external geometry access is disabled in file scripts");
+        let relative = input.strip_prefix("//");
+        let path = Path::new(relative.unwrap_or(input));
+        ensure!(relative.is_none() || !path.is_absolute(), "invalid Blender-relative geometry path");
+        Ok(if path.is_absolute() { path.into() } else {
+            self.context.and_then(|c| c.simzone_dir)
+                .context("relative geometry path requires a saved scene directory")?.join(path)
+        })
+    }
+
+    pub(super) fn open_geometry(&self, path: &Path) -> Result<File> {
+        crate::blend_bridge::note_external_lookup();
+        let canonical = path.canonicalize().with_context(|| format!("cannot open geometry '{}'", path.display()))?;
+        ensure!(self.file.root_bound().is_none_or(|root| canonical.starts_with(root)), "geometry input is outside the authorized file root");
+        let file = File::open(&canonical).with_context(|| format!("cannot open geometry '{}'", path.display()))?;
+        ensure!(file.metadata()?.is_file(), "geometry input is not a regular file");
+        Ok(file)
+    }
+
     pub(super) fn import_obj(&mut self, frame: &Rc<Frame>, index: usize) -> Result<Value> {
         let input = self.text(frame, index, "Path")?;
         if input.is_empty() { return Ok(Value::Geo(None)); }
-        ensure!(simzone::external_reads_allowed(), "external OBJ access is disabled in file scripts");
-        let relative = input.strip_prefix("//");
-        let path = Path::new(relative.unwrap_or(&input));
-        ensure!(relative.is_none() || !path.is_absolute(), "invalid Blender-relative OBJ path");
-        let path: PathBuf = if path.is_absolute() { path.into() } else {
-            self.context.and_then(|c| c.simzone_dir).context("relative OBJ path requires a saved scene directory")?.join(path)
-        };
+        let path = self.geometry_path(&input)?;
         if let Some(geo) = self.obj_imports.get(&path) { return Ok(Value::Geo(Some(geo.clone()))); }
-        crate::blend_bridge::note_external_lookup();
-        let canonical = path.canonicalize().with_context(|| format!("cannot open OBJ '{}'", path.display()))?;
-        ensure!(self.file.root_bound().is_none_or(|root| canonical.starts_with(root)), "OBJ is outside the authorized file root");
-        let file = File::open(&canonical).with_context(|| format!("cannot open OBJ '{}'", path.display()))?;
-        ensure!(file.metadata()?.is_file(), "OBJ input is not a regular file");
+        let file = self.open_geometry(&path)?;
         let limit = self.remaining.saturating_mul(48).min(512 * 1024 * 1024);
         let mut bytes = Vec::new();
         file.take(limit as u64 + 1).read_to_end(&mut bytes)?;

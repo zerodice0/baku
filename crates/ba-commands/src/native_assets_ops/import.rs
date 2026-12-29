@@ -70,13 +70,18 @@ fn usd_import(
     })
 }
 
+enum Imported {
+    Model(Model),
+    Splat(String, ba_core::ply::Splat),
+}
+
 /// Reads the model formats shared by `asset.import` and the script host.
 fn read(
     ctx: &mut NativeContext<'_>,
     path: &Path,
     extension: &str,
     params: &Value,
-) -> Result<Model, CommandError> {
+) -> Result<Imported, CommandError> {
     let io = ba_core::dom::file_phase("model.read");
     let bytes = ctx.files.read_input(path)?;
     drop(io);
@@ -92,7 +97,7 @@ fn read(
         let file = files.source(&file).map_err(|e| e.message)?;
         files.read(&file).map_err(|e| e.message)
     };
-    match extension {
+    let decoded = match extension {
         "glb" | "gltf" => {
             let scene = ctx.engine.active_scene()?;
             let number = |key: &str, fallback: f64| {
@@ -109,7 +114,13 @@ fn read(
             close_spline_loops: flag(params, "close_spline_loops", true)?,
         }),
         "stl" => stl::read_with_facets(&bytes,&stem,flag(params,"use_facet_normal",false)?),
-        "ply" => ply::read(&bytes,&stem,ply::ColorMode::parse(params.get("import_colors"))?),
+        "ply" => match ba_core::ply::read(&bytes, ply::color_mode(params.get("import_colors"))?) {
+            Ok(data) => match data.into_splat() {
+                Ok(splat) => return Ok(Imported::Splat(stem, splat)),
+                Err(data) => ply::mesh_model(data, &stem),
+            },
+            Err(error) => Err(error),
+        },
         _ => {
             let offset = match params.get("anim_offset") {
                 None => 0.,
@@ -120,8 +131,8 @@ fn read(
             let use_anim = flag(params, "use_anim", true)?;
             fbx::read_for_scene(&bytes, offset, use_anim, &|relative| load(relative).ok())
         }
-    }
-    .map_err(|e| {
+    };
+    decoded.map(Imported::Model).map_err(|e| {
         failed(format!("Cannot import '{}': {e}", path.display()))
             .with_hint("Nothing was added to the scene.")
     })
@@ -158,7 +169,16 @@ pub fn objects(
             joints: Vec::new(),
         }));
     }
-    let mut model = read(&mut ctx, path, &extension, &Value::Null)?;
+    let mut model = match read(&mut ctx, path, &extension, &Value::Null)? {
+        Imported::Model(model) => model,
+        Imported::Splat(name, splat) => {
+            let collection = ctx.engine.active_collection()?;
+            let (object, _) = splat.create(ctx.engine, &name, collection, true)?;
+            return Ok(Some(ba_ffi::HostImport {
+                parts: Vec::new(), others: vec![object], joints: Vec::new(),
+            }));
+        }
+    };
     model.cameras.clear();
     model.lights.clear();
     let options = BuildOptions {
@@ -441,7 +461,27 @@ pub fn asset_import(ctx: &mut NativeContext<'_>, params: &Value) -> Result<Value
     };
     let pointcloud = flag(params, "import_point_as_pointcloud", false)?;
     let pack = flag(params, "import_pack_images", true)?;
-    let mut model = read(ctx, &path, &extension, params)?;
+    let mut model = match read(ctx, &path, &extension, params)? {
+        Imported::Model(model) => model,
+        Imported::Splat(name, splat) => {
+            let matrix = super::model::exchange_transform(ctx.engine, params, false, false)?;
+            let (_, rotation, scale) = scene::decompose(matrix)
+                .ok_or_else(|| invalid("invalid PLY object transform", "Check PLY import axes and scale."))?;
+            let attrs = flag(params, "import_attributes", true)?;
+            let collection = ctx.engine.active_collection()?;
+            let (object_name, cloud_name) = ctx.engine.transaction(|e| {
+                let (object, cloud) = splat.create(e, &name, collection, attrs)?;
+                e.set_vec(object, "rotation_euler", &rotation)?;
+                e.set_vec(object, "scale", &scale)?;
+                Ok((e.value(object)?.id_name().to_owned(), e.value(cloud)?.id_name().to_owned()))
+            })?;
+            let datablocks = BTreeMap::from([
+                ("objects".into(), vec![object_name]),
+                ("pointclouds".into(), vec![cloud_name]),
+            ]);
+            return Ok(result(ctx, &path, &datablocks, 1, Vec::new(), started));
+        }
+    };
     if matches!(extension.as_str(),"obj"|"stl"|"ply") {
         let transform=super::model::exchange_transform(ctx.engine,params,extension=="obj",false)?;
         if transform!=Mat4::IDENTITY {
