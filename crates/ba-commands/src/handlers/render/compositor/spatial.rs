@@ -402,7 +402,7 @@ impl Op {
             Self::DirectionalBlur => directional_blur(a),
             Self::ToneMap => tone_map(a),
             Self::RelativeToPixel { dimension, vector_in, vector_out } => {
-                let s = a[1].shape().unwrap_or(frame);
+                let s = a[1].shape().unwrap_or(Shape { w: 1, h: 1 });
                 let (w, h) = (s.w as f32, s.h as f32);
                 let d = match dimension {
                     0 => [w, h],
@@ -413,7 +413,7 @@ impl Op {
                     5 => [w.hypot(h); 2],
                     _ => return Err("unknown Relative to Pixel reference dimension".into()),
                 };
-                Ok(a[0].clone().map(|p| {
+                Ok(a[0].clone().map_domain(|p| {
                     if vector_out { [p[0] * d[0], p[usize::from(vector_in)] * d[1], 0., 0.] }
                     else { scalar(p[0] * d[0]) }
                 }))
@@ -702,6 +702,7 @@ fn filter<'a>(a: &[Data<'a>]) -> Result<Data<'a>, String> {
     let Some(shape) = a[0].shape() else { return Ok(a[0].clone()); };
     let translation = a[0].translation();
     let input = a[0].realize_in_domain(shape, translation);
+    let factor_at = a[1].typed_sampler_in_domain(shape, translation, false);
     let (_, p) = input.plane().expect("realized filter input");
     let (k, edge) = match a[2].scalar("Type")? as i32 {
         0 => ([[1., 2., 1.], [2., 4., 2.], [1., 2., 1.]].map(|r| r.map(|x| x / 16.)), false),
@@ -715,7 +716,7 @@ fn filter<'a>(a: &[Data<'a>]) -> Result<Data<'a>, String> {
         _ => return Err("unknown Filter Type".into()),
     };
     Ok(Data::owned(shape, frame_pixels(shape, |x, y| {
-        let f = a[1].pixel_in_domain(shape, translation, x, y)[0];
+        let f = factor_at(x, y)[0];
         let original = p[y * shape.w + x];
         let mut horizontal = [0.; 4];
         let mut vertical = [0.; 4];
@@ -796,9 +797,10 @@ fn displace<'a>(a: &[Data<'a>]) -> Result<Data<'a>, String> {
     let Some(s) = a[0].shape() else { return Ok(a[0].clone()); };
     let translation = a[0].translation();
     let domain = a[0].realized_domain();
+    let [vector_at, x_scale_at, y_scale_at] = std::array::from_fn(|i| a[i + 1].typed_sampler_in_domain(s, translation, false));
     let offset = |x, y| {
-        let v = a[1].pixel_in_domain(s, translation, x, y);
-        [v[0] * a[2].pixel_in_domain(s, translation, x, y)[0], v[1] * a[3].pixel_in_domain(s, translation, x, y)[0]]
+        let v = vector_at(x, y);
+        [v[0] * x_scale_at(x, y)[0], v[1] * y_scale_at(x, y)[0]]
     };
     if a[1..4].iter().all(|d| d.shape().is_none()) {
         let [x, y] = offset(0, 0);
@@ -1419,10 +1421,10 @@ fn keying<'a>(a: &[Data<'a>], output: KeyOutput, gpu: bool) -> Result<Data<'a>, 
 }
 
 fn blur<'a>(a: &[Data<'a>]) -> Result<Data<'a>, String> {
-    let input = a[0].realized();
-    let Some((shape, p)) = input.plane() else {
-        return Ok(input);
-    };
+    let Some(shape) = a[0].shape() else { return Ok(a[0].clone()); };
+    let translation = a[0].translation();
+    let domain = a[0].realized_domain();
+    let radius_at = a[1].typed_sampler_in_domain(shape, translation, false);
     let filter = a[2].scalar("Type")? as i32;
     if !(0..=7).contains(&filter) {
         return Err(format!("unsupported Blur Type {filter}"));
@@ -1435,7 +1437,7 @@ fn blur<'a>(a: &[Data<'a>]) -> Result<Data<'a>, String> {
     } else {
         (0..shape.h).fold([0f32; 2], |r, y| {
             (0..shape.w).fold(r, |r, x| {
-                let [a, b, ..] = a[1].pixel(shape, x, y);
+                let [a, b, ..] = radius_at(x, y);
                 [r[0].max(a), r[1].max(b)]
             })
         })
@@ -1446,8 +1448,12 @@ fn blur<'a>(a: &[Data<'a>]) -> Result<Data<'a>, String> {
     if r.iter().any(|&r| !r.is_finite() || r > 2048.) {
         return Err("blur radius exceeds 2048 pixels".into());
     }
+    let input = a[0].realize_in_domain(shape, translation);
+    let (_, p) = input.plane().expect("realized Blur input");
     if filter == 7 && size.is_some() && r.into_iter().any(|v| v >= 9.) {
-        return fast_gaussian(shape, p, r, extend);
+        let result = fast_gaussian(shape, p, r, extend)?;
+        let shape = result.shape().expect("Fast Gaussian output");
+        return Ok(result.on_domain(shape, domain));
     }
     let filter = if filter == 7 { 5 } else { filter };
     let radius = [r[0].ceil() as i64, r[1].ceil() as i64];
@@ -1457,6 +1463,7 @@ fn blur<'a>(a: &[Data<'a>]) -> Result<Data<'a>, String> {
         (shape.h as i64 + 2 * pad[1]) as u32,
     )
     .map_err(|e| e.to_string())?;
+    let finish = |pixels| Ok(Data::owned(out, pixels).on_domain(out, domain));
     let read = |x: i64, y: i64| {
         let (x, y) = (
             x.clamp(0, out.w as i64 - 1) - pad[0],
@@ -1483,11 +1490,11 @@ fn blur<'a>(a: &[Data<'a>]) -> Result<Data<'a>, String> {
         let wy = weights(r[1]);
         let xpass = |x: usize, y: usize| blur_axis(&wx, |i| read(x as i64 + i, y as i64 + pad[1]));
         if r[1] == 0. {
-            return Ok(Data::owned(out, frame_pixels(out, xpass)));
+            return finish(frame_pixels(out, xpass));
         }
         let rows = (wy.len() * 2).max(48);
         if out.h >= rows * 2 && out.len() >= 65_536 {
-            return Ok(Data::owned(out, blur_tiles(shape, out, pad[1] as usize, rows, &wy, |scratch, y, span| {
+            return finish(blur_tiles(shape, out, pad[1] as usize, rows, &wy, |scratch, y, span| {
                 if extend {
                     scratch.extend(span.map(|x| xpass(x, y)));
                 } else {
@@ -1496,7 +1503,7 @@ fn blur<'a>(a: &[Data<'a>]) -> Result<Data<'a>, String> {
                     scratch.extend(input[span.clone()].iter().map(|p| p.map(|v| 0. + v * wx[0])));
                     blur_scanline(input, &mut scratch[first..], span.start, &wx[1..]);
                 }
-            })));
+            }));
         }
         let mid = frame_pixels(
             Shape {
@@ -1505,19 +1512,16 @@ fn blur<'a>(a: &[Data<'a>]) -> Result<Data<'a>, String> {
             },
             xpass,
         );
-        return Ok(Data::owned(
-            out,
-            frame_pixels(out, |x, y| {
-                blur_axis(&wy, |i| {
-                    let yy = (y as i64 + i).clamp(0, out.h as i64 - 1) - pad[1];
-                    if yy < 0 || yy >= shape.h as i64 {
-                        [0.; 4]
-                    } else {
-                        mid[yy as usize * out.w + x]
-                    }
-                })
-            }),
-        ));
+        return finish(frame_pixels(out, |x, y| {
+            blur_axis(&wy, |i| {
+                let yy = (y as i64 + i).clamp(0, out.h as i64 - 1) - pad[1];
+                if yy < 0 || yy >= shape.h as i64 {
+                    [0.; 4]
+                } else {
+                    mid[yy as usize * out.w + x]
+                }
+            })
+        }));
     }
     let (rw, rh) = (radius[0] as usize + 1, radius[1] as usize + 1);
     let weight_grid: Vec<_> = (0..rh)
@@ -1545,40 +1549,36 @@ fn blur<'a>(a: &[Data<'a>]) -> Result<Data<'a>, String> {
             y - iy as f32,
         )
     };
-    Ok(Data::owned(
-        out,
-        frame_pixels(out, |x, y| {
-            let [sx, sy] = if size.is_some() {
-                r
-            } else {
-                let [u, v, ..] = a[1].pixel(
-                    shape,
-                    (x as i64 - pad[0]).clamp(0, shape.w as i64 - 1) as usize,
-                    (y as i64 - pad[1]).clamp(0, shape.h as i64 - 1) as usize,
-                );
-                [u.max(0.), v.max(0.)]
-            };
-            let (ax, ay) = (sx.ceil() as i64, sy.ceil() as i64);
-            let mut p = [0.; 4];
-            let mut sum = 0.;
-            for j in -ay..=ay {
-                for i in -ax..=ax {
-                    let (u, v) = (i.unsigned_abs() as f32, j.unsigned_abs() as f32);
-                    let w = if size.is_some() || (u == 0. && v == 0.) {
-                        weight(u, v)
-                    } else {
-                        weight(
-                            (u + 0.5) / (sx + 1.) * rw as f32 - 0.5,
-                            (v + 0.5) / (sy + 1.) * rh as f32 - 0.5,
-                        )
-                    };
-                    accum(&mut p, read(x as i64 + i, y as i64 + j), w);
-                    sum += w;
-                }
+    finish(frame_pixels(out, |x, y| {
+        let [sx, sy] = if size.is_some() {
+            r
+        } else {
+            let [u, v, ..] = radius_at(
+                (x as i64 - pad[0]).clamp(0, shape.w as i64 - 1) as usize,
+                (y as i64 - pad[1]).clamp(0, shape.h as i64 - 1) as usize,
+            );
+            [u.max(0.), v.max(0.)]
+        };
+        let (ax, ay) = (sx.ceil() as i64, sy.ceil() as i64);
+        let mut p = [0.; 4];
+        let mut sum = 0.;
+        for j in -ay..=ay {
+            for i in -ax..=ax {
+                let (u, v) = (i.unsigned_abs() as f32, j.unsigned_abs() as f32);
+                let w = if size.is_some() || (u == 0. && v == 0.) {
+                    weight(u, v)
+                } else {
+                    weight(
+                        (u + 0.5) / (sx + 1.) * rw as f32 - 0.5,
+                        (v + 0.5) / (sy + 1.) * rh as f32 - 0.5,
+                    )
+                };
+                accum(&mut p, read(x as i64 + i, y as i64 + j), w);
+                sum += w;
             }
-            if sum == 0. { p } else { p.map(|v| v / sum) }
-        }),
-    ))
+        }
+        if sum == 0. { p } else { p.map(|v| v / sum) }
+    }))
 }
 
 fn fast_gaussian<'a>(shape: Shape, pixels: &[Pixel], radius: [f32; 2], extend: bool) -> Result<Data<'a>, String> {
@@ -1941,10 +1941,42 @@ mod tests {
             extension: [1; 2],
             gpu_filter: None,
         });
-        let softened = filter(&[image, Data::Constant(scalar(1.)), Data::Constant(scalar(0.))]).unwrap();
+        let softened = filter(&[image.clone(), Data::Constant(scalar(1.)), Data::Constant(scalar(0.))]).unwrap();
         let crop = softened.into_frame(Shape { w: 3, h: 1 });
         for (pixel, expected) in crop.iter().zip([1. / 4., 5. / 12., 1. / 4.]) {
             assert!((pixel[0] - expected).abs() < 1e-6);
+        }
+
+        let args = [image, Data::Constant([1., 0., 0., 0.]), Data::Constant(scalar(0.)),
+            Data::Constant(scalar(0.)), Data::Constant(scalar(1.))];
+        let crop = blur(&args).unwrap().into_frame(Shape { w: 3, h: 1 });
+        for (pixel, expected) in crop.iter().zip([5. / 18., 1. / 3., 5. / 18.]) {
+            assert!((pixel[0] - expected).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn parity_render_scaled_white_noise_coordinates_are_bit_exact() {
+        let shape = Shape { w: 64, h: 32 };
+        let source = [scalar(0.); 64 * 32];
+        let input = Data::Borrowed(shape, &source).image_domain(super::super::pixels::ImageDomainOutput::Uniform);
+        let input = input.transformed_to_bounds(Sampling {
+            inverse: [[1. / 1.1, 0., 0.], [0., 1. / 1.1, 0.]],
+            forward: [[1.1, 0., 0.], [0., 1.1, 0.]],
+            interpolation: 1, extension: [2; 2], gpu_filter: None,
+        }).unwrap();
+        let sample = input.sampler_in_domain(shape, [0.; 2]);
+        let vector = input.typed_sampler_in_domain(shape, [0.; 2], false);
+        // Blender 5.3.1 CPU, FULL. White Noise depends on these exact float bits.
+        let [vx, vy, ..] = vector(0, 31);
+        assert_eq!([vx.to_bits(), vy.to_bits()], [0xbf651746, 0xbee1745c]);
+        for (x, y, expected) in [
+            (0, 31, [0xbf651745, 0xbee1745c]),
+            (26, 14, [0xbe200000, 0x3d2e8ba0]),
+            (48, 19, [0x3eeffffd, 0xbdcba2e8]),
+        ] {
+            let [x, y, ..] = sample(x, y);
+            assert_eq!([x.to_bits(), y.to_bits()], expected);
         }
     }
 

@@ -1,5 +1,25 @@
 use super::*;
 
+/// Blender's Vector Rotate node applies a float axis-angle matrix, not a quaternion.
+fn rotate_axis_angle(point: [f32; 3], center: [f32; 3], [x, y, z]: [f32; 3], angle: f32) -> [f32; 3] {
+    let len_squared = x * x + y * y + z * z;
+    if len_squared <= 1e-35 || len_squared.is_nan() {
+        return point;
+    }
+    let inv_len = len_squared.sqrt().recip();
+    let [x, y, z] = [x * inv_len, y * inv_len, z * inv_len];
+    let (sin, cos) = (angle.sin(), angle.cos());
+    let t = 1. - cos;
+    let [xs, ys, zs] = [x * sin, y * sin, z * sin];
+    let [xx, yy, zz, xy, xz, yz] = [(x * x) * t, (y * y) * t, (z * z) * t, (x * y) * t, (x * z) * t, (y * z) * t];
+    let matrix = [[xx + cos, xy - zs, xz + ys], [xy + zs, yy + cos, yz - xs], [xz - ys, yz + xs, zz + cos]];
+    let [x, y, z] = std::array::from_fn(|i| point[i] - center[i]);
+    std::array::from_fn(|i| {
+        let [a, b, c] = matrix[i];
+        a * x + b * y + c * z + center[i]
+    })
+}
+
 #[derive(Clone, Copy)]
 pub(in crate::blend_bridge::eval) enum Builtin {
     ShadeSmooth,
@@ -463,6 +483,10 @@ impl FieldEval<'_> {
             let q = if invert { q.conjugate() } else { q };
             (center + q * (Vec3::from_array(v[i]) - center)).to_array()
         };
+        let apply_axis = |i: usize, axis: [f32; 3], angle: f32| {
+            let angle = if invert { -angle } else { angle };
+            rotate_axis_angle(v[i], c[i], axis, angle)
+        };
         let out = match rotation {
             VectorRotation::Euler(angles) => {
                 let angles = self.eval(angles)?;
@@ -470,13 +494,13 @@ impl FieldEval<'_> {
             }
             VectorRotation::Principal(axis, angles) => {
                 let angles = self.eval(angles)?;
-                floats(&angles)?.iter().enumerate().map(|(i, &angle)| apply(i, Quat::from_axis_angle(*axis, angle))).collect()
+                floats(&angles)?.iter().enumerate().map(|(i, &angle)| apply_axis(i, axis.to_array(), angle)).collect()
             }
             VectorRotation::Axis(axes, angles) => {
                 let axes = self.eval(axes)?;
                 let angles = self.eval(angles)?;
                 vectors(&axes)?.iter().zip(floats(&angles)?).enumerate().map(|(i, (&axis, &angle))| {
-                    apply(i, Vec3::from_array(axis).try_normalize().map_or(Quat::IDENTITY, |axis| Quat::from_axis_angle(axis, angle)))
+                    apply_axis(i, axis, angle)
                 }).collect()
             }
         };
