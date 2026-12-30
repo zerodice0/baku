@@ -172,6 +172,55 @@ fn script_json(ctx: &mut CommandContext<'_>, code: &str) -> Value {
         .clone()
 }
 
+#[test]
+fn animated_child_keeps_its_static_ancestor_transform() {
+    shared_engine(|engine| {
+        engine.file_reset(64, 64, 24, 24).unwrap();
+        let specs = SpecRegistry::load_all();
+        let names = HandlerRegistry::new().names();
+        let mut state = SessionState::new("test-gltf-animated-child");
+        let mut cfg = BaConfig::default();
+        let dir = tempfile::tempdir().unwrap();
+        let mut bin = Vec::new();
+        let position = push_f32(&mut bin, &[0., 0., 0., 1., 0., 0., 0., 1., 0.]);
+        let times = push_f32(&mut bin, &[0., 1.]);
+        let motion = push_f32(&mut bin, &[2., 0., 0., 6., 0., 0.]);
+        let views: Vec<_> = [position, times, motion].into_iter().map(|(offset, len)| {
+            json!({"buffer":0, "byteOffset":offset, "byteLength":len})
+        }).collect();
+        let file = write_document(dir.path(), "animated-child", json!({
+            "asset":{"version":"2.0"}, "scene":0, "scenes":[{"nodes":[0,3]}],
+            "nodes":[
+                {"translation":[10,0,0],"children":[1]},
+                {"translation":[2,0,0],"children":[2]},
+                {"name":"Moving","translation":[3,0,0],"mesh":0},
+                {"name":"Still","translation":[42,0,0],"mesh":0}
+            ],
+            "meshes":[{"primitives":[{"attributes":{"POSITION":0}}]}],
+            "bufferViews":views,
+            "accessors":[
+                {"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[1,1,0]},
+                {"bufferView":1,"componentType":5126,"count":2,"type":"SCALAR","min":[0],"max":[1]},
+                {"bufferView":2,"componentType":5126,"count":2,"type":"VEC3"}
+            ],
+            "animations":[{
+                "channels":[{"sampler":0,"target":{"node":1,"path":"translation"}}],
+                "samplers":[{"input":1,"output":2}]
+            }]
+        }), bin);
+        let mut ctx = make_ctx(engine, &mut state, &mut cfg, &specs, &names);
+        import(&mut ctx, &file).unwrap();
+        let frames = script_json(&mut ctx, r#"
+const moving = D.objects.get("Moving"), still = D.objects.get("Still");
+return [0, 24].map(frame => {
+    C.scene.frame_set(frame);
+    return [moving.matrix_world[0][3], still.matrix_world[0][3]];
+});
+"#);
+        assert_eq!(frames, json!([[15, 42], [19, 42]]));
+    });
+}
+
 /// Run the old scene-corpus comparison against the separate stock exporter.
 #[test]
 fn gltf_scenes() {

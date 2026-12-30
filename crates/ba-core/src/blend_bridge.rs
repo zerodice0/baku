@@ -5051,18 +5051,39 @@ pub(crate) fn path_dependent(blend: &Blend<'_>) -> bool {
 /// Polygon queries only need the sampled cage. These local modifiers do not
 /// make its frame depend on disk when all their input IDs are local.
 pub(crate) fn polygon_path_dependent(blend: &Blend<'_>) -> bool {
-    blend.ids("LI").next().is_some() || path_dependent_impl(blend, true)
+    blend.ids("LI").next().is_some() || path_dependent_impl(blend, PathUse::Polygon)
 }
 
 pub(crate) fn path_dependent_assets(blend: &Blend<'_>) -> bool {
-    path_dependent_impl(blend, false)
+    path_dependent_impl(blend, PathUse::Evaluation)
 }
 
-fn path_dependent_impl(blend: &Blend<'_>, polygon: bool) -> bool {
+/// A save-as need not evaluate local rigs and packed still textures again.
+/// Keep the ordinary conservative dependency check for other evaluation paths.
+pub(crate) fn relocation_path_dependent(blend: &Blend<'_>) -> bool {
+    blend.ids("LI").next().is_some() || path_dependent_impl(blend, PathUse::Relocation)
+}
+
+#[derive(Clone, Copy)]
+enum PathUse {
+    Evaluation,
+    Polygon,
+    Relocation,
+}
+
+fn path_dependent_impl(blend: &Blend<'_>, purpose: PathUse) -> bool {
     if ["VO", "VF", "SO", "CF", "MC", "NT"].into_iter().any(|code| blend.ids(code).next().is_some())
-        // Render Result and Viewer Node are memory-only images. These
-        // datablocks do not invalidate the evaluated polygon snapshot.
-        || blend.ids("IM").any(|image| !polygon || image.int("source") != 5 || !image.string("filepath").is_empty())
+        || match purpose {
+            PathUse::Evaluation => blend.ids("IM").next().is_some(),
+            // Render Result and Viewer Node are memory-only images. These
+            // datablocks do not invalidate the evaluated polygon snapshot.
+            PathUse::Polygon => blend.ids("IM").any(|image| {
+                image.int("source") != 5 || !image.string("filepath").is_empty()
+            }),
+            PathUse::Relocation => blend.images().any(|image| {
+                image.source != 1 || image.flag & (1 << 14) != 0 || image.packed_bytes(blend).is_none()
+            }),
+        }
         || rigid::has_world(source_scene(blend))
         || blend.ids("OB").any(|object| {
             object.ptr("constraints.first") != 0 || object.list("modifiers").any(|modifier| {
@@ -5070,8 +5091,9 @@ fn path_dependent_impl(blend: &Blend<'_>, polygon: bool) -> bool {
                     "SubsurfModifierData" | "BevelModifierData" | "DecimateModifierData" | "EdgeSplitModifierData"
                     | "MirrorModifierData" | "SmoothModifierData" | "SolidifyModifierData" | "TriangulateModifierData"
                     | "WeightedNormalModifierData" => false,
-                    "ArmatureModifierData" | "ArrayModifierData" | "DisplaceModifierData" | "WeldModifierData"
-                        if polygon => false,
+                    "ArmatureModifierData" if !matches!(purpose, PathUse::Evaluation) => false,
+                    "ArrayModifierData" | "DisplaceModifierData" | "WeldModifierData"
+                        if matches!(purpose, PathUse::Polygon) => false,
                     _ => true,
                 }
             })

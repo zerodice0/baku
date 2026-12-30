@@ -132,11 +132,6 @@ pub(super) fn scene_record(engine: &NativeEngine) -> Result<Record<'_>, CommandE
     engine.value(scene).map_err(shim)
 }
 
-/// The scene's facts with one basic row per object.
-pub(super) fn scene_facts(engine: &NativeEngine) -> Result<Value, CommandError> {
-    engine.scene_inspect_value().map_err(shim)
-}
-
 /// Cycles' sample count: the add-on keeps its settings in a property group on the scene, and
 /// a scene that never set one renders with the add-on's default. The count is read as the
 /// number it is, whichever numeric type stores it.

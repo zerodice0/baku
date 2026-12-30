@@ -1159,8 +1159,7 @@ impl NativeEngine {
         let path = value.string(path_field).to_owned();
         self.writable(image)?;
         let key = image.key;
-        let bytes = bytes.to_vec();
-        self.edit(move |e| set_image_packed_bytes_in(e, key, &bytes, &path, None))
+        self.edit(move |e| set_image_packed_bytes_in(e, key, bytes, &path, None))
     }
 
     pub fn set_image_packed_bytes_for_export(&mut self, image: Handle, bytes: &[u8]) -> Result<()> {
@@ -1177,8 +1176,7 @@ impl NativeEngine {
             .0;
         let path = value.string(path_field).to_owned();
         let key = image.key;
-        let bytes = bytes.to_vec();
-        self.edit(move |e| set_image_packed_bytes_in(e, key, &bytes, &path, None))
+        self.edit(move |e| set_image_packed_bytes_in(e, key, bytes, &path, None))
     }
 
     pub(crate) fn image_tile_pixels_for_view_with(

@@ -1194,6 +1194,9 @@ impl DataIndex {
     }
 
     fn get(&self, old: u64) -> Option<usize> {
+        if old == 0 {
+            return None;
+        }
         self.0.binary_search_by_key(&old, |pair| pair.0).ok().map(|at| self.0[at].1)
     }
 

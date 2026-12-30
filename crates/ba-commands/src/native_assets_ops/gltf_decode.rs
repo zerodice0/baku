@@ -11,7 +11,7 @@ use draco_gltf::{
 };
 use meshoptimizer as meshopt;
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::{borrow::Cow, collections::HashSet};
 
 const KHR_DRACO: &str = "KHR_draco_mesh_compression";
 const EXT_MESHOPT: &str = "EXT_meshopt_compression";
@@ -198,15 +198,14 @@ fn append_aligned(buf: &mut Vec<u8>, bytes: &[u8]) -> usize {
 /// expand `EXT_meshopt_compression`/`KHR_meshopt_compression`, `KHR_draco_mesh_compression`,
 /// and `KHR_mesh_quantization` into standard uncompressed glTF buffers/views/accessors,
 /// and extract any `KHR_animation_pointer` channels so `gltf::Document::from_json` succeeds.
-pub fn expand(
+pub(super) fn expand<'a>(
     json: &mut Value,
-    mut bin: Option<Vec<u8>>,
+    mut bin: Option<Cow<'a, [u8]>>,
     load: &dyn Fn(&str) -> Result<Vec<u8>, String>,
-) -> Result<(Vec<Vec<u8>>, Vec<PointerChannel>), String> {
+) -> Result<(Vec<Cow<'a, [u8]>>, Vec<PointerChannel>), String> {
     // 1. Load raw buffers; meshopt fallback buffers have no uri/bin and hold no raw data.
-    let mut buffers: Vec<Vec<u8>> = Vec::new();
-    let buffer_defs = json["buffers"].as_array().cloned().unwrap_or_default();
-    for (index, bdef) in buffer_defs.iter().enumerate() {
+    let mut buffers = Vec::new();
+    for (index, bdef) in json["buffers"].as_array().into_iter().flatten().enumerate() {
         let declared = bdef["byteLength"].as_u64().unwrap_or(0) as usize;
         let is_fallback = bdef["extensions"][EXT_MESHOPT]["fallback"]
             .as_bool()
@@ -214,13 +213,13 @@ pub fn expand(
             || bdef["extensions"][KHR_MESHOPT]["fallback"]
                 .as_bool()
                 .unwrap_or(false);
-        let data = match bdef["uri"].as_str() {
-            Some(uri) => load_uri(uri, load).map_err(|e| format!("buffer {index}: {e}"))?,
+        let data: Cow<'a, [u8]> = match bdef["uri"].as_str() {
+            Some(uri) => Cow::Owned(load_uri(uri, load).map_err(|e| format!("buffer {index}: {e}"))?),
             None => {
                 if index == 0 && bin.is_some() {
                     bin.take().unwrap()
                 } else if is_fallback {
-                    Vec::new()
+                    Cow::Borrowed(&[])
                 } else {
                     return Err(format!("buffer {index} has no data"));
                 }
@@ -343,7 +342,7 @@ pub fn expand(
 
     // Helper to look up a bufferView slice across both original buffers and decoded_buf.
     let get_view_slice = |json: &Value,
-                          buffers: &[Vec<u8>],
+                          buffers: &[Cow<'_, [u8]>],
                           decoded_buf: &[u8],
                           view_idx: usize|
      -> Result<Vec<u8>, String> {
@@ -358,7 +357,7 @@ pub fn expand(
         } else {
             buffers
                 .get(b_idx)
-                .map(Vec::as_slice)
+                .map(Cow::as_ref)
                 .ok_or_else(|| format!("bufferView {view_idx} names missing buffer {b_idx}"))?
         };
         let end = offset
@@ -671,7 +670,7 @@ pub fn expand(
     if used_decoded_buf {
         decoded_buf.resize(decoded_buf.len().next_multiple_of(4), 0);
         let len = decoded_buf.len();
-        buffers.push(decoded_buf);
+        buffers.push(Cow::Owned(decoded_buf));
         push_array(json, "buffers", json!({"byteLength": len}));
     }
     // Strip meshopt fallback flags & ensure any empty fallback buffer still validates if unreferenced.
@@ -695,9 +694,9 @@ pub fn expand(
             if buffers[i].is_empty() {
                 let declared = bdef["byteLength"].as_u64().unwrap_or(0) as usize;
                 if referenced_bufs.contains(&i) {
-                    buffers[i].resize(declared, 0);
+                    buffers[i].to_mut().resize(declared, 0);
                 } else {
-                    buffers[i].resize(4, 0);
+                    buffers[i].to_mut().resize(4, 0);
                     bdef["byteLength"] = json!(4);
                 }
             }
@@ -775,7 +774,7 @@ fn compute_vec3_minmax(bytes: &[u8], acc: &mut Value) {
 
 fn dequantize_accessor(
     json: &mut Value,
-    buffers: &[Vec<u8>],
+    buffers: &[Cow<'_, [u8]>],
     decoded_buf: &mut Vec<u8>,
     decoded_buf_idx: usize,
     acc_idx: usize,
@@ -819,7 +818,7 @@ fn dequantize_accessor(
         } else {
             buffers
                 .get(b_idx)
-                .map(Vec::as_slice)
+                .map(Cow::as_ref)
                 .ok_or_else(|| format!("accessor {acc_idx} missing buffer {b_idx}"))?
         };
         let view_slice = buf
@@ -860,7 +859,7 @@ fn dequantize_accessor(
                 } else {
                     buffers
                         .get(bi)
-                        .map(Vec::as_slice)
+                        .map(Cow::as_ref)
                         .ok_or_else(|| format!("sparse buffer {bi} missing"))?
                 };
                 b.get(vo..vo + vl)

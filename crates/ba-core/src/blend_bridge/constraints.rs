@@ -88,6 +88,14 @@ pub(super) fn solve_with_previous(
         })
         .map(|v| v.old())
         .collect();
+    // An already finite, independent set of transforms needs no dependency graph.
+    // Keep the normal invalid-transform and instance fallback for all other scenes.
+    if instancers.is_empty()
+        && scene.entities.values().all(|entity| matrix(entity.transform).is_finite())
+        && !blend.ids("OB").any(|object| object.ptr("parent") != 0 || object.ptr("constraints.first") != 0)
+    {
+        return HashSet::new();
+    }
     for object in blend.ids("OB") {
         let old = object.old();
         let parent = object.ptr("parent");

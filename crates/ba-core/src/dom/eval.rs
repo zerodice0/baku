@@ -1482,6 +1482,22 @@ impl NativeEngine {
         evaluated_meshes(&self.snapshot())
     }
 
+    /// Whether each non-hidden mesh entity has surface geometry, without copying
+    /// its evaluated mesh columns. Repeated names use the last entity in snapshot order.
+    pub fn visible_mesh_surfaces(&self) -> std::collections::HashMap<String, bool> {
+        let snapshot = self.snapshot();
+        let mut surfaces = std::collections::HashMap::new();
+        for entity in crate::scene::entities(&snapshot) {
+            if entity.geometry == [0; 16] || entity.flags & ba_scene_graph::Entity::AUTHORED_HIDDEN != 0 {
+                continue;
+            }
+            if let Some(mesh) = snapshot.mesh_view(entity.geometry) {
+                surfaces.insert(snapshot_name(&snapshot, entity.name), !mesh.indices.is_empty());
+            }
+        }
+        surfaces
+    }
+
     /// Evaluated mesh by Blender object name.
     pub fn evaluated_mesh_named(&self, name: &str) -> Result<EvaluatedMesh> {
         evaluated_mesh_named(&self.snapshot(), name)

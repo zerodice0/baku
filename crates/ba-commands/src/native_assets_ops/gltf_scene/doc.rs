@@ -63,7 +63,8 @@ impl<'a> Doc<'a> {
                 return Err(format!("the file requires {name}, which the reader does not decode"));
             }
         }
-        let (buffers, mut pointers) = gltf_decode::expand(&mut json, bin, &load)?;
+        let (buffers, mut pointers) = gltf_decode::expand(&mut json, bin.map(std::borrow::Cow::Owned), &load)?;
+        let buffers: Vec<_> = buffers.into_iter().map(std::borrow::Cow::into_owned).collect();
         gltf::check_primitives(&json)?;
         gltf::check_ranges(&json, &buffers.iter().map(Vec::as_slice).collect::<Vec<_>>())?;
         // A pointer at a node's transform or weights is an ordinary channel.

@@ -1405,11 +1405,23 @@ pub fn vertex_normals_into(
             Some(CustomNormals::Float(MeshDomain::Face, values)) => values[face],
             _ => face_normal(positions, verts)?,
         };
-        for (i, &v) in verts.iter().enumerate() {
-            let p = position_at(positions, v)?;
-            let prev = position_at(positions, verts[(i + verts.len() - 1) % verts.len()])?;
-            let next = position_at(positions, verts[(i + 1) % verts.len()])?;
-            let angle = corner_angle(dot(normalize(sub(prev, p)), normalize(sub(next, p))));
+        let mut point = position_at(positions, verts[0])?;
+        let closing = normalize(sub(point, position_at(positions, verts[verts.len() - 1])?));
+        let mut previous = closing.map(|v| -v);
+        let next_vertices = verts[1..].iter().copied().map(Some).chain(std::iter::once(None));
+        for (i, (&v, next)) in verts.iter().zip(next_vertices).enumerate() {
+            // A shared edge is oppositely directed at its two corners. Keep
+            // the corner accumulation order but normalize each edge once.
+            let direction = if let Some(next) = next {
+                let target = position_at(positions, next)?;
+                let direction = normalize(sub(target, point));
+                point = target;
+                direction
+            } else {
+                closing
+            };
+            let angle = corner_angle(dot(previous, direction));
+            previous = direction.map(|v| -v);
             let n = match custom {
                 Some(CustomNormals::Float(MeshDomain::Corner, values)) => values[start + i],
                 _ => normal,

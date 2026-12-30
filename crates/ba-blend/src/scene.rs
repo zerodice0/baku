@@ -172,19 +172,11 @@ fn axis_angle_matrix(axis: [f32; 3], angle: f32) -> Mat3 {
 }
 
 fn floats_or<const N: usize>(v: Value<'_>, name: &str, default: [f32; N]) -> [f32; N] {
-    if v.field(name).is_some() {
-        v.floats::<N>(name)
-    } else {
-        default
-    }
+    v.field(name).map_or(default, |field| field.floats::<N>(""))
 }
 
 fn float_or(v: Value<'_>, name: &str, default: f32) -> f32 {
-    if v.field(name).is_some() {
-        v.float(name)
-    } else {
-        default
-    }
+    floats_or::<1>(v, name, [default])[0]
 }
 
 fn f32_any(v: Value<'_>, names: &[&str], default: f32) -> f32 {
@@ -205,12 +197,7 @@ fn int_any(v: Value<'_>, names: &[&str], default: i64) -> i64 {
     default
 }
 
-fn read_rotation(v: Value<'_>, delta: bool) -> Mat3 {
-    let mode = if v.field("rotmode").is_some() {
-        v.int("rotmode") as i32
-    } else {
-        1
-    };
+fn read_rotation(v: Value<'_>, mode: i32, delta: bool) -> Mat3 {
     if mode == 0 {
         let q = if delta {
             floats_or::<4>(v, "dquat", [1.0, 0.0, 0.0, 0.0])
@@ -242,17 +229,17 @@ fn read_rotation(v: Value<'_>, delta: bool) -> Mat3 {
 
 /// Location, rotation and scale of an object with their deltas, before parenting.
 pub fn local_matrix(v: Value<'_>) -> Mat4 {
-    let loc = floats_or::<3>(v, "loc", [0.0; 3]);
+    let mode = int_any(v, &["rotmode"], 1) as i32;
+    local_with_deltas(
+        v, floats_or::<3>(v, "loc", [0.0; 3]), object_scale(v),
+        read_rotation(v, mode, false), mode,
+    )
+}
+
+fn local_with_deltas(v: Value<'_>, loc: [f32; 3], scale: [f32; 3], rotation: Mat3, mode: i32) -> Mat4 {
     let dloc = floats_or::<3>(v, "dloc", [0.0; 3]);
-    let scale = if v.field("scale").is_some() {
-        v.floats::<3>("scale")
-    } else if v.field("size").is_some() {
-        v.floats::<3>("size")
-    } else {
-        [1.0; 3]
-    };
     let dscale = floats_or::<3>(v, "dscale", [1.0; 3]);
-    let rot = mat3_mul(&read_rotation(v, false), &read_rotation(v, true));
+    let rot = mat3_mul(&rotation, &read_rotation(v, mode, true));
     let mut loc = [loc[0] + dloc[0], loc[1] + dloc[1], loc[2] + dloc[2]];
     if !loc.iter().all(|x| x.is_finite()) {
         loc = [0.0; 3];
@@ -283,7 +270,7 @@ pub fn read_parent_inverse(v: Value<'_>) -> Mat4 {
     m
 }
 
-fn world_matrix(blend: &Blend<'_>, v: Value<'_>, path: &mut HashSet<u64>) -> Mat4 {
+fn world_matrix(blend: &Blend<'_>, v: Value<'_>, mut parent: u64, mut local: Mat4) -> Mat4 {
     // BKE solve_parenting: (parent * parentinv) * local, each entry adding
     // its four products as two pairs like `mul_m4_m4m4`.
     let mul = |a: &Mat4, b: &Mat4| -> Mat4 {
@@ -294,22 +281,19 @@ fn world_matrix(blend: &Blend<'_>, v: Value<'_>, path: &mut HashSet<u64>) -> Mat
         })
     };
     let mut chain = Vec::new();
+    let mut path = HashSet::new();
     let mut current = v;
-    let world = loop {
-        let local = local_matrix(current);
-        let parent = current.ptr("parent");
-        let here = current.old();
-        if parent == 0 || parent == here || path.contains(&parent) {
-            break local;
-        }
+    while parent != 0 && parent != current.old() && !path.contains(&parent) {
         let Some(parent_value) = blend.get(parent).filter(|p| p.ty() == "Object") else {
-            break local;
+            break;
         };
-        path.insert(here);
+        path.insert(current.old());
         chain.push((local, read_parent_inverse(current)));
         current = parent_value;
-    };
-    let mut world = world;
+        local = local_matrix(current);
+        parent = current.ptr("parent");
+    }
+    let mut world = local;
     for (local, parent_inverse) in chain.into_iter().rev() {
         world = mul(&mul(&world, &parent_inverse), &local);
     }
@@ -472,6 +456,10 @@ pub struct Visibility {
 }
 
 impl Visibility {
+    pub fn from_object(object: Value<'_>) -> Self {
+        Self::from_bits(object_restrict_bits(object))
+    }
+
     fn from_bits(bits: i64) -> Self {
         let bit = |n: u32| (bits & (1i64 << n)) != 0;
         Self {
@@ -921,7 +909,7 @@ impl Object {
         let quat = floats_or::<4>(v, "quat", [1.0, 0.0, 0.0, 0.0]);
         let scale = object_scale(v);
         let rotmode = int_any(v, &["rotmode"], 1) as i32;
-        let visibility = Visibility::from_bits(object_restrict_bits(v));
+        let visibility = Visibility::from_object(v);
         let visible = visibility.viewport() && visibility.render();
         let data = v.ptr("data");
         let data_name = if data == 0 {
@@ -957,8 +945,13 @@ impl Object {
         } else {
             -1
         };
-        let mut path = HashSet::new();
-        let matrix_world = world_matrix(blend, v, &mut path);
+        let rotation = match rotmode {
+            0 => quat_matrix(quat),
+            mode if mode < 0 => read_rotation(v, mode, false),
+            mode => euler_matrix(rot, mode),
+        };
+        let local = local_with_deltas(v, loc, scale, rotation, rotmode);
+        let matrix_world = world_matrix(blend, v, parent_ptr, local);
         Self {
             old,
             name,
@@ -1524,7 +1517,7 @@ impl<'a> Blend<'a> {
                 Some(node.follow("parent").filter(|v| v.ty() == "Object")?)
             };
         }
-        Some(world_matrix(self, v, &mut HashSet::new()))
+        Some(world_matrix(self, v, v.ptr("parent"), local_matrix(v)))
     }
 
     /// Iterate typed cameras in file order.

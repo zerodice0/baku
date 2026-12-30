@@ -129,21 +129,12 @@ pub fn saved_file_state(path: &str) -> Option<Value> {
 }
 
 /// The scene's camera objects by name: the cameras the content digest may hash on their own.
-fn camera_names(engine: &NativeEngine) -> Result<Vec<String>, CommandError> {
-    let raw = engine.scene_inspect_json().map_err(shim)?;
-    let report: Value = serde_json::from_str(&raw).map_err(|e| {
-        CommandError::new(
-            ErrorCode::InternalError,
-            format!("scene.inspect returned invalid JSON: {e}"),
-        )
-    })?;
-    Ok(report["objects"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|object| object["type"] == "CAMERA")
-        .filter_map(|object| object["name"].as_str().map(str::to_string))
-        .collect())
+fn camera_names(engine: &NativeEngine) -> Vec<String> {
+    use ba_blend::scene::ObjectType;
+    engine.document().ids("OB")
+        .filter(|object| ObjectType::from_raw(object.int("type") as i16) == ObjectType::Camera)
+        .map(|object| object.id_name().to_owned())
+        .collect()
 }
 
 /// Active scene datablock name in O(1) with zero save, hash, or JSON work.
@@ -256,7 +247,8 @@ fn scene_digest(
         state.digest_cache.hits += 1;
         cached.clone()
     } else {
-        let cameras = camera_names(engine)?;
+        engine.active_scene().map_err(shim)?;
+        let cameras = camera_names(engine);
         let computed = crate::blend_digest::digest_document(engine.document(), &cameras)
             .map_err(|message| CommandError::new(ErrorCode::BlenderError, message))?;
         state.digest_cache.scene = Some((stamp, computed.clone()));
@@ -845,7 +837,7 @@ mod tests {
             }
             let document = h.engine.document();
             let bytes = document.to_bytes(ba_blend::Compression::Raw).unwrap();
-            let cameras = camera_names(&h.engine).unwrap();
+            let cameras = camera_names(&h.engine);
             assert_eq!(
                 crate::blend_digest::digest_document(document, &cameras).unwrap(),
                 crate::blend_digest::digest_blend(&bytes, &cameras).unwrap()
@@ -884,7 +876,7 @@ mod tests {
                 }
                 _ => {}
             }
-            let cameras = camera_names(&h.engine).unwrap();
+            let cameras = camera_names(&h.engine);
             let document = h.engine.document();
             let bytes = document.to_bytes(ba_blend::Compression::Raw).unwrap();
             assert_eq!(document.serialized_len(), bytes.len(), "{edit}");
@@ -929,7 +921,7 @@ mod tests {
         h.ok("session.save", json!({"path": path, "compress": true}));
         h.ok("session.open", json!({"path": path}));
         let bytes = h.engine.document().to_bytes(ba_blend::Compression::Raw).unwrap();
-        let cameras = camera_names(&h.engine).unwrap();
+        let cameras = camera_names(&h.engine);
         assert_eq!(
             crate::shots::scene_digest(&h.engine, &cameras).unwrap(),
             crate::blend_digest::digest_blend(&bytes, &cameras).unwrap()

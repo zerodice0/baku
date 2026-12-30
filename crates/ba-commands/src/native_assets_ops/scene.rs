@@ -1157,17 +1157,15 @@ fn shading(mesh: &Mesh) -> (Vec<bool>, Vec<bool>) {
     if mesh.normals.is_empty() {
         return (vec![true; mesh.face_count()], Vec::new());
     }
+    use std::collections::hash_map::Entry;
+
     let near = |a: Vec3, b: Vec3| a.dot(b) > 1.0 - 1e-4;
     let mut sharp_face = Vec::with_capacity(mesh.face_count());
-    let mut edges: HashMap<(u32, u32), usize> = HashMap::new();
-    let mut ends: Vec<[Option<(Vec3, Vec3)>; 2]> = Vec::new();
+    let mut edges = HashMap::new();
     let mut sharp_edge = Vec::new();
     for face in mesh.faces() {
         let own = mesh.face_normal(face.clone());
-        sharp_face.push(
-            face.clone()
-                .all(|corner| near(normal_of(&mesh.normals[corner]), own)),
-        );
+        let mut flat = true;
         for corner in face.clone() {
             let next = if corner + 1 == face.end {
                 face.start
@@ -1179,23 +1177,24 @@ fn shading(mesh: &Mesh) -> (Vec<bool>, Vec<bool>) {
                 normal_of(&mesh.normals[corner]),
                 normal_of(&mesh.normals[next]),
             );
-            // Normals at the edge's ends, ordered by vertex.
-            let pair = if a < b { (na, nb) } else { (nb, na) };
-            let index = *edges.entry((a.min(b), a.max(b))).or_insert_with(|| {
-                ends.push([None, None]);
-                sharp_edge.push(false);
-                ends.len() - 1
-            });
-            match &mut ends[index] {
-                [first @ None, _] => *first = Some(pair),
-                [Some(first), second] => {
-                    if !near(first.0, pair.0) || !near(first.1, pair.1) {
+            flat = flat && near(na, own);
+            // Keep the first pair in edge insertion order; every later face
+            // compares with that pair, even when more than two meet here.
+            let (edge, pair) = if a < b { ((a, b), (na, nb)) } else { ((b, a), (nb, na)) };
+            match edges.entry(edge) {
+                Entry::Vacant(slot) => {
+                    slot.insert((sharp_edge.len(), pair));
+                    sharp_edge.push(false);
+                }
+                Entry::Occupied(slot) => {
+                    let &(index, first) = slot.get();
+                    if !sharp_edge[index] && (!near(first.0, pair.0) || !near(first.1, pair.1)) {
                         sharp_edge[index] = true;
                     }
-                    *second = Some(pair);
                 }
             }
         }
+        sharp_face.push(flat);
     }
     if !sharp_edge.contains(&true) {
         sharp_edge.clear();
