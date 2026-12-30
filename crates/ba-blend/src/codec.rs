@@ -2,7 +2,8 @@
 //! consulted only for typed access, never to reserialize unknown data.
 use crate::{Block, Compression, Dna, Error, Header, Result, Value, compression};
 use im::{OrdMap, OrdSet, Vector};
-use rustc_hash::FxBuildHasher;
+use rayon::prelude::*;
+use rustc_hash::{FxBuildHasher, FxHashMap};
 
 mod references;
 pub use references::{IdReferrers, PointerBlock};
@@ -1114,10 +1115,10 @@ impl EditHistory {
 #[derive(Clone)]
 struct BlockLayout {
     blocks: Vec<Block>,
-    index: HashMap<u64, usize>,
+    index: FxHashMap<u64, usize>,
     unique_data: DataIndex,
     // Duplicate DATA addresses are meaningful only within the owning ID.
-    scoped: HashMap<(usize, u64), usize>,
+    scoped: FxHashMap<(usize, u64), usize>,
     owners: Vec<usize>,
     owner_indices: Vec<usize>,
     ids_by_code: OnceLock<HashMap<[u8; 4], Vec<usize>>>,
@@ -1153,8 +1154,16 @@ impl BlockLayout {
     }
 
     fn local_data(&self, from: usize, old: u64) -> Option<&Block> {
-        let i = self.unique_data.get(old)?;
-        self.data_in_owner(self.owner_pos(from)?, old, i)
+        if old == 0 { return None; }
+        let pos = self.owner_pos(from)?;
+        let start = self.owner_indices[pos] + 1;
+        let end = self.owner_indices.get(pos + 1).copied().unwrap_or(self.blocks.len());
+        if end - start <= 16 {
+            // Small IDs tend to read their DATA in serialized order. Stay
+            // local instead of searching the file-wide address table.
+            return self.blocks[start..end].iter().rev().find(|block| block.old == old);
+        }
+        self.data_in_owner(pos, old, self.unique_data.get(old)?)
     }
 
     fn data_in_owner(&self, pos: usize, old: u64, index: usize) -> Option<&Block> {
@@ -1179,7 +1188,11 @@ impl DataIndex {
     /// The second value says whether an address was repeated.
     fn build(mut pairs: Vec<(u64, usize)>) -> (Self, bool) {
         if !pairs.is_sorted_by_key(|pair| pair.0) {
-            pairs.sort_unstable_by_key(|pair| pair.0);
+            if pairs.len() >= 128 * 1024 {
+                pairs.par_sort_unstable_by_key(|pair| pair.0);
+            } else {
+                pairs.sort_unstable_by_key(|pair| pair.0);
+            }
         }
         let mut duplicates = false;
         pairs.dedup_by(|next, kept| {
@@ -2232,7 +2245,7 @@ impl<'a> Blend<'a> {
                 blocks,
                 index,
                 unique_data: DataIndex(data),
-                scoped: HashMap::new(),
+                scoped: FxHashMap::default(),
                 owners,
                 owner_indices,
             }),
@@ -2264,7 +2277,7 @@ impl<'a> Blend<'a> {
         let mut offset = header.len_bytes();
         let mut blocks = Vec::with_capacity(reserve_hint);
         let mut dna: Option<Arc<Dna>> = None;
-        let mut index = HashMap::with_capacity(reserve_hint);
+        let mut index = FxHashMap::with_capacity_and_hasher(reserve_hint, Default::default());
         let mut owners = Vec::with_capacity(reserve_hint);
         let mut owner_indices = Vec::with_capacity(reserve_hint);
         let mut data = Vec::new();
@@ -2325,7 +2338,7 @@ impl<'a> Blend<'a> {
         }
         let dna = dna.ok_or(Error::Invalid("missing DNA1"))?;
         let (unique_data, has_duplicate_data) = DataIndex::build(data);
-        let mut scoped = HashMap::new();
+        let mut scoped = FxHashMap::default();
         if !trusted || has_duplicate_data {
             let mut owner = 0;
             for (i, b) in blocks.iter().enumerate() {
@@ -2484,7 +2497,9 @@ impl<'a> Blend<'a> {
             let mut blocks = Vec::with_capacity(cap);
             let mut raw_starts = Vec::with_capacity(cap);
             let mut raw_to_real = HashMap::with_capacity(cap);
-            let mut index = HashMap::with_capacity(self.layout.index.len() + ov.added_ids.len());
+            let mut index = FxHashMap::with_capacity_and_hasher(
+                self.layout.index.len() + ov.added_ids.len(), Default::default(),
+            );
             let mut data = Vec::with_capacity(self.layout.unique_data.0.len() + ov.live_added_count);
             let mut owners = Vec::with_capacity(self.layout.owners.len() + ov.added_ids.len());
             let mut owner_indices = Vec::with_capacity(self.layout.owners.len() + ov.added_ids.len());
@@ -2516,7 +2531,7 @@ impl<'a> Blend<'a> {
             });
 
             let (unique_data, has_duplicate_data) = DataIndex::build(data);
-            let mut scoped = HashMap::new();
+            let mut scoped = FxHashMap::default();
             if has_duplicate_data {
                 let mut cur_owner = 0usize;
                 for (i, b) in blocks.iter().enumerate() {

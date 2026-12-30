@@ -31,18 +31,17 @@ impl Block {
             .get(offset..header_end)
             .ok_or(Error::Invalid("truncated block header"))?;
 
-        Self::parse_header(head, offset, bytes.len(), header)
+        Self::from_fields(read_fields(head)?, header_end, bytes.len())
     }
 
     /// Decode a block header without touching its payload.
     pub(crate) fn parse_header(head: &[u8], offset: usize, file_len: usize, header: Header) -> Result<Self> {
-        let code = take_array::<4>(head, 0)?;
-        let sdna = nonneg_i32(u32::from_le_bytes(take_array::<4>(head, 4)?))?;
-        let old = u64::from_le_bytes(take_array::<8>(head, 8)?);
-        let len = nonneg_i64(u64::from_le_bytes(take_array::<8>(head, 16)?))?;
-        let count = nonneg_i64(u64::from_le_bytes(take_array::<8>(head, 24)?))?;
-
+        let fields = read_fields(head)?;
         let start = offset.checked_add(header.block_size()).ok_or(Error::Invalid("block header offset overflow"))?;
+        Self::from_fields(fields, start, file_len)
+    }
+
+    fn from_fields((code, sdna, old, len, count): Fields, start: usize, file_len: usize) -> Result<Self> {
         let payload_end = start
             .checked_add(len)
             .ok_or(Error::Invalid("block payload offset overflow"))?;
@@ -94,6 +93,31 @@ impl Block {
         self.encode_into(header, &mut out)?;
         Ok(out)
     }
+}
+
+type Fields = ([u8; 4], usize, u64, usize, usize);
+
+fn read_fields(head: &[u8]) -> Result<Fields> {
+    if let Some(head) = head.first_chunk::<32>() {
+        let (prefix, words) = head.split_first_chunk::<8>().unwrap();
+        let [code, sdna] = *prefix.as_chunks::<4>().0.first_chunk::<2>().unwrap();
+        let [old, len, count] = *words.as_chunks::<8>().0.first_chunk::<3>().unwrap();
+        return Ok((
+            code,
+            nonneg_i32(u32::from_le_bytes(sdna))?,
+            u64::from_le_bytes(old),
+            nonneg_i64(u64::from_le_bytes(len))?,
+            nonneg_i64(u64::from_le_bytes(count))?,
+        ));
+    }
+    // Even a short header may contain an earlier invalid field.
+    Ok((
+        take_array::<4>(head, 0)?,
+        nonneg_i32(u32::from_le_bytes(take_array::<4>(head, 4)?))?,
+        u64::from_le_bytes(take_array::<8>(head, 8)?),
+        nonneg_i64(u64::from_le_bytes(take_array::<8>(head, 16)?))?,
+        nonneg_i64(u64::from_le_bytes(take_array::<8>(head, 24)?))?,
+    ))
 }
 
 fn take_array<const N: usize>(bytes: &[u8], at: usize) -> Result<[u8; N]> {

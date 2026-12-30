@@ -462,66 +462,47 @@ fn seekable(input: &[u8], limit: usize) -> Option<Result<Vec<u8>>> {
     {
         return None;
     }
-    let workers = std::thread::available_parallelism().ok()?.get();
-    if workers < 2 {
+    if std::thread::available_parallelism().ok()?.get() < 2 {
         return None;
     }
     let mut out = Vec::new();
     out.try_reserve_exact(size).ok()?;
     out.resize(size, 0);
-    let result = std::thread::scope(|scope| -> Result<()> {
-        let mut threads = Vec::new();
-        let mut output = &mut out[..];
-        let mut source = data;
-        for chunk in entries.chunks(n.div_ceil(workers)) {
-            let count = chunk.iter().map(|r| word(&r[4..])).sum();
-            let (dst, tail) = output.split_at_mut(count);
-            output = tail;
-            let count = chunk.iter().map(|r| word(&r[..4])).sum();
-            let (src, rest) = source.split_at(count);
-            source = rest;
-            threads.push(std::thread::Builder::new().spawn_scoped(
-                scope,
-                move || -> Result<()> {
-                    let mut src = src;
-                    let mut dst = dst;
-                    for r in chunk {
-                        let (frame, tail) = src.split_at(word(&r[..4]));
-                        src = tail;
-                        let (target, tail) = dst.split_at_mut(word(&r[4..]));
-                        dst = tail;
-                        // A fresh decoder grows its history on demand instead of
-                        // reserving a potentially oversized streaming window on reset.
-                        let mut decoder = FrameDecoder::new();
-                        let descriptor =
-                            *frame.get(4).ok_or(Error::Invalid("short seekable frame"))?;
-                        if descriptor & 0x20 != 0 {
-                            decoder.set_max_window_size(target.len() as u64)
-                        } else {
-                            decoder.set_max_window_size(window_size(
-                                *frame.get(5).ok_or(Error::Invalid("short seekable frame"))?,
-                            ))
-                        }
-                        let mut stream = StreamingDecoder::new_with_decoder(frame, &mut decoder)
-                            .map_err(|_| Error::Invalid("invalid seekable frame"))?;
-                        stream.read_exact(target)?;
-                        if stream.read(&mut [0])? != 0 || !stream.get_ref().is_empty() {
-                            return Err(Error::Invalid("inconsistent zstd seek table"));
-                        }
-                        verify_frame(&decoder, descriptor, target.len())?;
-                    }
-                    Ok(())
-                },
-            )?);
-        }
-        let mut result = Ok(());
-        for task in threads {
-            result = result.and(
-                task.join()
-                    .unwrap_or(Err(Error::Invalid("invalid compressed stream"))),
-            );
-        }
-        result
-    });
-    Some(result.map(|_| out))
+    let mut source = data;
+    let mut target = out.as_mut_slice();
+    let jobs: Vec<_> = entries.iter().map(|record| {
+        let (frame, rest) = source.split_at(word(&record[..4]));
+        source = rest;
+        let (dst, rest) = std::mem::take(&mut target).split_at_mut(word(&record[4..]));
+        target = rest;
+        (frame, dst)
+    }).collect();
+    // Frame sizes predict decoding work poorly. Let workers steal frames
+    // while writing to disjoint slices of the final allocation.
+    let results: Vec<_> = jobs.into_par_iter().map(|(frame, dst)| {
+        catch_unwind(AssertUnwindSafe(|| decode_seek_frame(frame, dst)))
+            .unwrap_or(Err(Error::Invalid("invalid compressed stream")))
+    }).collect();
+    Some(results.into_iter().collect::<Result<()>>().map(|_| out))
+}
+
+fn decode_seek_frame(frame: &[u8], target: &mut [u8]) -> Result<()> {
+    // A fresh decoder grows its history on demand instead of reserving the
+    // advertised window on reset.
+    let mut decoder = FrameDecoder::new();
+    let descriptor = *frame.get(4).ok_or(Error::Invalid("short seekable frame"))?;
+    if descriptor & 0x20 != 0 {
+        decoder.set_max_window_size(target.len() as u64)
+    } else {
+        decoder.set_max_window_size(window_size(
+            *frame.get(5).ok_or(Error::Invalid("short seekable frame"))?,
+        ))
+    }
+    let mut stream = StreamingDecoder::new_with_decoder(frame, &mut decoder)
+        .map_err(|_| Error::Invalid("invalid seekable frame"))?;
+    stream.read_exact(target)?;
+    if stream.read(&mut [0])? != 0 || !stream.get_ref().is_empty() {
+        return Err(Error::Invalid("inconsistent zstd seek table"));
+    }
+    verify_frame(&decoder, descriptor, target.len())
 }

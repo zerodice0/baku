@@ -8,7 +8,8 @@
 //! dimensions are folded into the field's element count and total byte size.
 
 use crate::{Endian, Error, Header, Result};
-use std::collections::{HashMap, HashSet};
+use rustc_hash::FxHashMap;
+use std::collections::HashSet;
 use std::num::NonZeroU16;
 use std::ops::Range;
 use std::sync::OnceLock;
@@ -17,6 +18,8 @@ use std::sync::OnceLock;
 const MAX_IDS: usize = i16::MAX as usize;
 const POINTER_SIZE: usize = 8;
 
+pub(crate) type Members<const N: usize> = OnceLock<(u16, [Option<Field>; N])>;
+
 /// Parsed SDNA schema.
 #[derive(Debug, Clone)]
 pub struct Dna {
@@ -24,10 +27,16 @@ pub struct Dna {
     types: Vec<String>,
     type_sizes: Vec<usize>,
     structures: Vec<Structure>,
-    by_name: HashMap<String, usize>,
+    by_name: FxHashMap<String, usize>,
     by_type: Box<[Option<NonZeroU16>]>,
-    fields_by_name: Vec<OnceLock<HashMap<Box<str>, usize>>>,
+    fields_by_name: Vec<OnceLock<FxHashMap<Box<str>, usize>>>,
     id_name_ranges: Box<[Option<(u16, u16)>]>,
+    pub(crate) mesh_attributes: Members<1>,
+    pub(crate) attribute_storage: Members<2>,
+    pub(crate) attribute: Members<5>,
+    pub(crate) attribute_array: Members<3>,
+    pub(crate) attribute_single: Members<1>,
+    pub(crate) object: Members<15>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -177,7 +186,7 @@ impl Dna {
             return Err(Error::Invalid("trailing data in SDNA"));
         }
 
-        let mut by_name = HashMap::with_capacity(structures.len());
+        let mut by_name = FxHashMap::with_capacity_and_hasher(structures.len(), Default::default());
         for (index, structure) in structures.iter().enumerate() {
             by_name.entry(structure.name.clone()).or_insert(index);
         }
@@ -193,6 +202,12 @@ impl Dna {
             by_type,
             fields_by_name,
             id_name_ranges: Box::default(),
+            mesh_attributes: OnceLock::new(),
+            attribute_storage: OnceLock::new(),
+            attribute: OnceLock::new(),
+            attribute_array: OnceLock::new(),
+            attribute_single: OnceLock::new(),
+            object: OnceLock::new(),
         };
         // Resolve the two ID members without filling the per-structure field maps.
         let field = |sdna: usize, name: &str| {
@@ -328,7 +343,7 @@ impl Dna {
         }
         let structure = self.structure(sdna)?;
         let index = self.fields_by_name[sdna].get_or_init(|| {
-            let mut index = HashMap::with_capacity(structure.fields.len());
+            let mut index = FxHashMap::with_capacity_and_hasher(structure.fields.len(), Default::default());
             for (i, member) in structure.fields.iter().enumerate() {
                 let full = self.member_name(member.name);
                 let bare = &full[bare_name_range(full)];
