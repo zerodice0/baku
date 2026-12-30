@@ -18,7 +18,7 @@ farm = ["ba-cli/farm", "ba-daemon/farm"]
 [dependencies]
 ba-ffi = { path = "../ba-ffi" }
 ba-cli = { path = "../ba-cli", default-features = false }
-ba-daemon = { path = "../ba-daemon", default-features = false }
+ba-daemon = { path = "../ba-daemon", default-features = false, features = ["script"] }
 ba-supervisor = { path = "../ba-supervisor" }
 ba-ext = { path = "../ba-ext" }
 blake3.workspace = true
