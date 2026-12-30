@@ -1,7 +1,7 @@
 //! Checked, borrowed SDNA field views (64-bit little-endian Blender 5.0+).
 //! Dotted paths descend through inline structs only. Use `follow` to explicitly cross a pointer.
-use crate::{Blend, Block, BlockMeta, Header};
-use std::collections::HashSet;
+use crate::{Blend, Block, BlockMeta, Header, dna::{Field, Members}};
+use rustc_hash::FxHashSet;
 
 #[derive(Clone, Copy)]
 pub struct Value<'a> {
@@ -149,27 +149,51 @@ impl<'a> Value<'a> {
     pub fn header(self) -> Header {
         self.file.header()
     }
-    pub fn field(mut self, name: &str) -> Option<Self> {
+    pub(crate) fn member_layout(self, name: &str) -> Option<Field> {
+        if self.pointer { return None; }
         let dna = self.file.dna();
-        if name.is_empty() {
-            return Some(self);
+        let sdna = if self.sdna == Self::UNKNOWN_SDNA { dna.find(self.ty)? } else { usize::from(self.sdna) };
+        dna.field(sdna, name).copied()
+    }
+
+    pub(crate) fn with_members<const N: usize, T>(
+        self, cache: &Members<N>, names: [&str; N], read: impl FnOnce(&[Option<Field>; N]) -> T,
+    ) -> T {
+        if self.pointer || self.sdna == Self::UNKNOWN_SDNA {
+            return read(&names.map(|name| self.member_layout(name)));
         }
-        for segment in name.split('.') {
-            if self.pointer {
-                return None;
+        let (sdna, fields) = cache.get_or_init(|| (self.sdna, names.map(|name| self.member_layout(name))));
+        if self.sdna == *sdna {
+            read(fields)
+        } else {
+            read(&names.map(|name| self.member_layout(name)))
+        }
+    }
+
+    pub(crate) fn member_int(self, f: Option<Field>) -> i64 {
+        f.and_then(|f| self.member(f)).map_or(0, |v| v.int(""))
+    }
+
+    pub(crate) fn member_ptr(self, f: Option<Field>) -> u64 {
+        if let Some(f) = f.filter(|f| f.pointer && f.size >= 8) { self.ptr_at(f.offset) } else { 0 }
+    }
+
+    pub(crate) fn member(mut self, f: Field) -> Option<Self> {
+        let dna = self.file.dna();
+        self.data = self.data.get(f.offset..)?.get(..f.size)?;
+        self.offset += f.offset;
+        self.count = f.count;
+        self.ty = dna.type_name(f.ty);
+        self.sdna = dna.structure_index_for_type(f.ty).map_or(Self::UNKNOWN_SDNA, |sdna| sdna as u16);
+        self.pointer = f.pointer;
+        Some(self)
+    }
+
+    pub fn field(mut self, name: &str) -> Option<Self> {
+        if !name.is_empty() {
+            for segment in name.split('.') {
+                self = self.member(self.member_layout(segment)?)?;
             }
-            let sdna = if self.sdna == Self::UNKNOWN_SDNA {
-                dna.find(self.ty)?
-            } else {
-                usize::from(self.sdna)
-            };
-            let f = dna.field(sdna, segment)?;
-            self.data = self.data.get(f.offset..)?.get(..f.size)?;
-            self.offset += f.offset;
-            self.count = f.count;
-            self.ty = dna.type_name(f.ty);
-            self.sdna = dna.structure_index_for_type(f.ty).map_or(Self::UNKNOWN_SDNA, |sdna| sdna as u16);
-            self.pointer = f.pointer;
         }
         Some(self)
     }
@@ -234,12 +258,10 @@ impl<'a> Value<'a> {
     }
     /// Read a C string within its owning field or pointed-to block.
     pub fn string(self, name: &str) -> &'a str {
-        let Some(v) = self.field(name) else { return "" };
-        let data = if v.pointer {
-            v.data("").unwrap_or_default()
-        } else {
-            v.data
-        };
+        self.field(name).map_or("", Self::string_value)
+    }
+    pub(crate) fn string_value(self) -> &'a str {
+        let data = if self.pointer { self.data("").unwrap_or_default() } else { self.data };
         Self::c_string(data)
     }
     fn c_string(data: &'a [u8]) -> &'a str {
@@ -283,11 +305,13 @@ impl<'a> Value<'a> {
         Self::from_raw(self.file, block, index)
     }
     pub fn follow(self, name: &str) -> Option<Self> {
-        let field = self.field(name)?;
-        let old = field.ptr("");
+        self.field(name)?.follow_pointer()
+    }
+    pub(crate) fn follow_pointer(self) -> Option<Self> {
+        let old = self.ptr("");
         if let Some(b) = self.file.global_raw(old)
             && let Some(target) = Self::from_raw(self.file, b, 0)
-            && (target.ty() == field.ty || field.ty == "ID" || target.ty() == "ID")
+            && (target.ty() == self.ty || self.ty == "ID" || target.ty() == "ID")
         {
             return Some(target);
         }
@@ -304,11 +328,21 @@ impl<'a> Value<'a> {
         self.local_payload(self.ptr(name))
     }
     pub fn array(self, name: &str) -> impl Iterator<Item = Self> {
-        self.file
-            .local_data_raw(self.start, self.ptr(name))
-            .into_iter()
-            .filter(|b| b.sdna != 0)
-            .flat_map(move |b| (0..b.count).filter_map(move |i| Self::from_raw(self.file, b, i)))
+        self.array_at(self.ptr(name))
+    }
+
+    pub(crate) fn array_at(self, old: u64) -> impl ExactSizeIterator<Item = Self> {
+        let (first, bytes, size, count) = self.file.local_data_raw(self.start, old).and_then(|b| {
+            let bytes = self.file.payload_raw(b);
+            let first = Self::from_payload(self.file, b, b.start, 0, bytes)?;
+            let size = first.data.len();
+            let count = bytes.len().checked_div(size).map_or(b.count, |n| n.min(b.count));
+            Some((first, bytes, size, count))
+        }).unwrap_or((self, &[], 0, 0));
+        (0..count).map(move |i| {
+            let offset = size * i;
+            Self { offset, data: &bytes[offset..offset + size], ..first }
+        })
     }
     pub fn pointers(self, name: &str) -> impl Iterator<Item = u64> {
         self.data(name)
@@ -320,7 +354,7 @@ impl<'a> Value<'a> {
     }
     pub fn list(self, name: &str) -> impl Iterator<Item = Self> {
         let mut next = self.field(name).and_then(|v| v.follow("first"));
-        let mut seen = HashSet::new();
+        let mut seen = FxHashSet::default();
         std::iter::from_fn(move || {
             let item = next.take()?;
             if !seen.insert(item.old) {

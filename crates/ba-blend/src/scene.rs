@@ -895,23 +895,41 @@ impl Object {
     fn from_value(blend: &Blend<'_>, v: Value<'_>) -> Self {
         let old = v.old();
         let name = v.id_name().to_string();
-        let raw_type = v.int("type") as i16;
+        let (raw_type, parent_ptr, loc, rot, quat, scale, rotmode, data, transflag,
+            duplicator_visibility_flag, instance_collection, instance_type) = v.with_members(
+            &blend.dna().object,
+            ["type", "parent", "loc", "rot", "quat", "scale", "size", "rotmode", "data",
+                "transflag", "duplicator_visibility_flag", "instance_collection", "dup_group",
+                "dupli_group", "instance_type"],
+            |&[ty, parent, loc, rot, quat, scale, size, mode, data, flags, dupe, collection, group, legacy_group, instance]| {
+                let member = |f: Option<crate::dna::Field>| f.and_then(|f| v.member(f));
+                let collection = [collection, group, legacy_group].into_iter()
+                    .map(|f| v.member_ptr(f)).find(|&ptr| ptr != 0).unwrap_or(0);
+                (
+                    v.member_int(ty) as i16,
+                    v.member_ptr(parent),
+                    member(loc).map_or([0.; 3], |f| f.floats("")),
+                    member(rot).map_or([0.; 3], |f| f.floats("")),
+                    member(quat).map_or([1., 0., 0., 0.], |f| f.floats("")),
+                    member(scale).or_else(|| member(size)).map_or([1.; 3], |f| f.floats("")),
+                    member(mode).map_or(1, |f| f.int("")) as i32,
+                    v.member_ptr(data),
+                    v.member_int(flags) as i16,
+                    member(dupe).map_or(3, |f| f.int("")) as u8,
+                    collection,
+                    member(instance).map_or(-1, |f| f.int("")) as i32,
+                )
+            },
+        );
         let ty = ObjectType::from_raw(raw_type);
         let kind = ty.as_str().to_string();
-        let parent_ptr = v.ptr("parent");
         let parent = if parent_ptr == 0 {
             None
         } else {
             Some(parent_ptr)
         };
-        let loc = floats_or::<3>(v, "loc", [0.0; 3]);
-        let rot = floats_or::<3>(v, "rot", [0.0; 3]);
-        let quat = floats_or::<4>(v, "quat", [1.0, 0.0, 0.0, 0.0]);
-        let scale = object_scale(v);
-        let rotmode = int_any(v, &["rotmode"], 1) as i32;
         let visibility = Visibility::from_object(v);
         let visible = visibility.viewport() && visibility.render();
-        let data = v.ptr("data");
         let data_name = if data == 0 {
             None
         } else {
@@ -922,13 +940,6 @@ impl Object {
         };
         let material_slots = read_material_slots(blend, v);
         let modifiers = read_modifiers(v);
-        let transflag = int_any(v, &["transflag"], 0) as i16;
-        let duplicator_visibility_flag = int_any(v, &["duplicator_visibility_flag"], 3) as u8;
-        let instance_collection = ["instance_collection", "dup_group", "dupli_group"]
-            .into_iter()
-            .map(|name| v.ptr(name))
-            .find(|&ptr| ptr != 0)
-            .unwrap_or(0);
         // Keep distinct collection prototypes distinct when a sidecar
         // groups geometry by data ID. These are never Mesh IDs: both
         // fixed-position writes and topology replacement must reject them.
@@ -939,11 +950,6 @@ impl Object {
             instance_collection
         } else {
             data
-        };
-        let instance_type = if v.field("instance_type").is_some() {
-            v.int("instance_type") as i32
-        } else {
-            -1
         };
         let rotation = match rotmode {
             0 => quat_matrix(quat),

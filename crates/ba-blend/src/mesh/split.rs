@@ -2,7 +2,8 @@
 //! ordered smooth fan at a vertex, not an octahedral world-space vector.
 use super::{CustomNormals, Mesh, MeshDomain, corner_angle, dot, face_normal, normalize, sub};
 use crate::{Error, Result};
-use std::f32::consts::TAU;
+use rayon::prelude::*;
+use std::{f32::consts::TAU, sync::atomic::{AtomicBool, Ordering}};
 
 type Vec3 = [f32; 3];
 const NONE: u32 = u32::MAX;
@@ -56,7 +57,8 @@ pub(super) fn decode_pairs(m: &Mesh, pairs: &[[i16; 2]]) -> Result<Option<Vec<[f
         return Err(Error::Invalid("invalid custom normal count"));
     }
     let mut result = vec![[0.; 3]; count];
-    visit_fans(m, &m.sharp_edge, false, |fan, _, n, basis| {
+    let mut topology = FanTopology::new(m, &m.sharp_edge)?;
+    let normal = |topology: &FanTopology<'_>, fan: &[usize]| {
         let mut sum = [0i64; 2];
         for &c in fan {
             for (s, q) in sum.iter_mut().zip(pairs[c]) {
@@ -64,14 +66,20 @@ pub(super) fn decode_pairs(m: &Mesh, pairs: &[[i16; 2]]) -> Result<Option<Vec<[f
             }
         }
         let pair = sum.map(|x| (x / fan.len() as i64) as i16);
-        let value = if pair[0] == 0 { n } else {
-            let (first, last, alpha) = basis();
+        let n = topology.normal(fan);
+        if pair[0] == 0 { n } else {
+            let (first, last, alpha) = topology.basis(fan, n);
             decode(n, first, last, alpha, pair)
-        };
-        for &i in fan {
-            result[i] = value;
         }
-    })?;
+    };
+    if count < 32 * 1024 || m.positions.len() < 32 || m.face_offsets.first() != Some(&0) {
+        topology.visit(|topology, fan| {
+            let value = normal(topology, fan);
+            for &i in fan { result[i] = value; }
+        })?;
+    } else {
+        topology.decode_parallel(&mut result, normal)?;
+    }
     Ok(Some(result))
 }
 
@@ -81,135 +89,245 @@ pub(super) fn visit_fans(
     with_edges: bool,
     mut visit: impl FnMut(&[usize], &[[usize; 2]], Vec3, &dyn Fn() -> (Vec3, Vec3, f32)),
 ) -> Result<()> {
-    let count = m.corner_verts.len();
-    if count == 0 {
-        return Ok(());
-    }
-    if m.corner_edges.len() != count
-        || m.face_offsets.len() < 2
-        || m.face_offsets.last().copied() != i32::try_from(count).ok()
-    {
-        return Err(Error::Invalid("missing custom normal topology"));
-    }
-    let mut faces = Vec::with_capacity(m.face_count());
-    let mut owner = vec![0u32; count];
-    let mut sides = vec![[NONE; 2]; m.edges.len()];
-    for (f, pair) in m.face_offsets.windows(2).enumerate() {
-        let start = pair[0] as usize;
-        let end = pair[1] as usize;
-        faces.push(face_normal(&m.positions, &m.corner_verts[start..end])?);
-        owner[start..end].fill(f as u32);
-        for c in start..end {
-            let edge = m.corner_edges[c] as usize;
-            let side = sides
-                .get_mut(edge)
-                .ok_or(Error::Invalid("invalid custom normal edge"))?;
-            if m.sharp_face.get(f) == Some(&true)
-                || sharp.get(edge) == Some(&true)
-                || side[1] != NONE
-            {
-                *side = [SHARP; 2];
-            } else if side[0] == NONE {
-                side[0] = c as u32;
-            } else {
-                side[1] = c as u32;
+    if m.corner_verts.is_empty() { return Ok(()); }
+    let mut topology = FanTopology::new(m, sharp)?;
+    let mut edges = Vec::new();
+    topology.visit(|topology, fan| {
+        edges.clear();
+        if with_edges {
+            edges.extend(fan.iter().map(|&c| [m.corner_edges[c] as usize, m.corner_edges[topology.prev(c)] as usize]));
+        }
+        let n = topology.normal(fan);
+        visit(fan, &edges, n, &|| topology.basis(fan, n));
+    })
+}
+
+struct FanTopology<'a> {
+    mesh: &'a Mesh,
+    faces: Vec<Vec3>,
+    owner: Vec<u32>,
+    link: Vec<u32>,
+    boundary: Vec<bool>,
+}
+
+impl<'a> FanTopology<'a> {
+    fn new(m: &'a Mesh, sharp: &[bool]) -> Result<Self> {
+        let count = m.corner_verts.len();
+        if m.corner_edges.len() != count
+            || m.face_offsets.len() < 2
+            || m.face_offsets.last().copied() != i32::try_from(count).ok()
+        {
+            return Err(Error::Invalid("missing custom normal topology"));
+        }
+        let mut faces = Vec::with_capacity(m.face_count());
+        let mut owner = vec![0u32; count];
+        let mut sides = vec![[NONE; 2]; m.edges.len()];
+        for (f, pair) in m.face_offsets.windows(2).enumerate() {
+            let start = pair[0] as usize;
+            let end = pair[1] as usize;
+            faces.push(face_normal(&m.positions, &m.corner_verts[start..end])?);
+            owner[start..end].fill(f as u32);
+            for c in start..end {
+                let edge = m.corner_edges[c] as usize;
+                let side = sides
+                    .get_mut(edge)
+                    .ok_or(Error::Invalid("invalid custom normal edge"))?;
+                if m.sharp_face.get(f) == Some(&true)
+                    || sharp.get(edge) == Some(&true)
+                    || side[1] != NONE
+                {
+                    *side = [SHARP; 2];
+                } else if side[0] == NONE {
+                    side[0] = c as u32;
+                } else {
+                    side[1] = c as u32;
+                }
             }
         }
+        // Link a corner across its incoming edge to the adjacent face. Walking
+        // from an outgoing boundary gives Blender's reference edge; a closed fan
+        // starts at the smallest corner number.
+        let mut topology = Self {
+            mesh: m,
+            faces,
+            owner,
+            link: vec![NONE; count],
+            boundary: vec![true; count],
+        };
+        for [a, b] in sides {
+            if b >= SHARP {
+                continue;
+            }
+            let (a, b) = (a as usize, b as usize);
+            let next_a = topology.next(a);
+            let next_b = topology.next(b);
+            if m.corner_verts[a] == m.corner_verts[next_b]
+                && m.corner_verts[b] == m.corner_verts[next_a]
+            {
+                topology.link[next_a] = b as u32;
+                topology.link[next_b] = a as u32;
+                topology.boundary[a] = false;
+                topology.boundary[b] = false;
+            }
+        }
+        Ok(topology)
     }
-    let next = |c: usize| {
-        let f = owner[c] as usize;
-        if c + 1 == m.face_offsets[f + 1] as usize {
-            m.face_offsets[f] as usize
+
+    fn next(&self, c: usize) -> usize {
+        let f = self.owner[c] as usize;
+        if c + 1 == self.mesh.face_offsets[f + 1] as usize {
+            self.mesh.face_offsets[f] as usize
         } else {
             c + 1
         }
-    };
-    let prev = |c: usize| {
-        let f = owner[c] as usize;
-        if c == m.face_offsets[f] as usize {
-            m.face_offsets[f + 1] as usize - 1
+    }
+
+    fn prev(&self, c: usize) -> usize {
+        let f = self.owner[c] as usize;
+        if c == self.mesh.face_offsets[f] as usize {
+            self.mesh.face_offsets[f + 1] as usize - 1
         } else {
             c - 1
         }
-    };
-    // Link a corner across its incoming edge to the adjacent face. Walking
-    // from an outgoing boundary gives Blender's reference edge; a closed fan
-    // starts at the smallest corner number.
-    let mut link = vec![NONE; count];
-    let mut boundary = vec![true; count];
-    for [a, b] in sides {
-        if b >= SHARP {
-            continue;
-        }
-        let (a, b) = (a as usize, b as usize);
-        if m.corner_verts[a] == m.corner_verts[next(b)]
-            && m.corner_verts[b] == m.corner_verts[next(a)]
-        {
-            link[next(a)] = b as u32;
-            link[next(b)] = a as u32;
-            boundary[a] = false;
-            boundary[b] = false;
-        }
     }
-    let point = |i: usize| m.positions[m.corner_verts[i] as usize];
-    let mut fan = Vec::new();
-    let mut fan_edges = Vec::new();
-    for open in [true, false] {
-        for (start, &outside) in boundary.iter().enumerate() {
-            if outside != open || link[start] == SHARP {
-                continue;
+
+    fn point(&self, c: usize) -> Vec3 {
+        self.mesh.positions[self.mesh.corner_verts[c] as usize]
+    }
+
+    fn visit(&mut self, mut visit: impl FnMut(&Self, &[usize])) -> Result<()> {
+        let count = self.link.len();
+        let mut fan = Vec::new();
+        for open in [true, false] {
+            for start in 0..count {
+                if self.boundary[start] != open || self.link[start] == SHARP {
+                    continue;
+                }
+                fan.clear();
+                let mut c = start;
+                loop {
+                    fan.push(c);
+                    let other = std::mem::replace(&mut self.link[c], SHARP);
+                    if other == NONE || other as usize == start {
+                        break;
+                    }
+                    if other == SHARP || fan.len() > count {
+                        return Err(Error::Invalid("invalid corner fan"));
+                    }
+                    c = other as usize;
+                }
+                visit(self, &fan);
             }
-            let center = point(start);
-            let direction = |i| normalize(sub(point(i), center));
-            fan.clear();
-            let mut c = start;
-            let normal = faces[owner[start] as usize];
-            fan_edges.clear();
-            loop {
-                fan.push(c);
-                if with_edges {
-                    fan_edges.push([m.corner_edges[c] as usize, m.corner_edges[prev(c)] as usize]);
-                }
-                let other = std::mem::replace(&mut link[c], SHARP);
-                if other == NONE || other as usize == start {
-                    break;
-                }
-                if other == SHARP || fan.len() > count {
-                    return Err(Error::Invalid("invalid corner fan"));
-                }
-                c = other as usize;
-            }
-            // The weighted sum must still be normalized for a multi-face
-            // fan of identical normals: the rounding affects its short pairs.
-            let n = if fan.len() == 1 {
-                normal
-            } else {
-                let mut sum = [0.; 3];
-                for &i in &fan {
-                    let angle = corner_angle(dot(direction(prev(i)), direction(next(i))));
-                    let normal = faces[owner[i] as usize];
-                    for k in 0..3 {
-                        sum[k] += normal[k] * angle;
+        }
+        Ok(())
+    }
+
+    fn decode_parallel(
+        &self,
+        result: &mut [Vec3],
+        normal: impl Fn(&Self, &[usize]) -> Vec3 + Sync,
+    ) -> Result<()> {
+        let corners = &self.mesh.corner_verts;
+        let mut heads = vec![NONE; self.mesh.positions.len()];
+        let mut next = vec![NONE; corners.len()];
+        for (i, &v) in corners.iter().enumerate().rev() {
+            // Geometry was checked before the links were built.
+            next[i] = std::mem::replace(&mut heads[v as usize], i as u32);
+        }
+        let visited: Vec<_> = (0..corners.len()).map(|_| AtomicBool::new(false)).collect();
+        let batch = heads.len().div_ceil(32).max(32);
+        let chunks: Vec<Result<Vec<_>>> = heads
+            .par_chunks(batch)
+            .map(|vertices| {
+                let mut fan = Vec::new();
+                let mut decoded = Vec::new();
+                for &head in vertices {
+                    // Every link stays at its vertex. Within that vertex, visit the
+                    // same boundary seeds first, then closed seeds in corner order.
+                    for open in [true, false] {
+                        let mut seed = head;
+                        while seed != NONE {
+                            let start = seed as usize;
+                            seed = next[start];
+                            if self.boundary[start] != open
+                                || visited[start].load(Ordering::Relaxed)
+                            {
+                                continue;
+                            }
+                            fan.clear();
+                            let mut c = start;
+                            loop {
+                                fan.push(c);
+                                visited[c].store(true, Ordering::Relaxed);
+                                let other = self.link[c];
+                                if other == NONE || other as usize == start {
+                                    break;
+                                }
+                                c = other as usize;
+                                if visited[c].load(Ordering::Relaxed) {
+                                    return Err(Error::Invalid("invalid corner fan"));
+                                }
+                            }
+                            let value = normal(self, &fan);
+                            decoded.extend(fan.iter().map(|&c| (c as u32, value)));
+                        }
                     }
                 }
-                if dot(sum, sum) == 0. { normal } else { normalize(sum) }
-            };
-            let basis = || {
-                let first = direction(next(start));
-                let last = direction(prev(c));
-                let mut alpha = fan.iter().map(|&i| corner_angle(dot(n, direction(next(i))))).sum::<f32>();
-                // An open fan can wrap back onto the same radial edge at a
-                // terminating sharp seam. Its direction already contributed.
-                let extra = open && (fan.len() == 1 || m.corner_verts[prev(c)] != m.corner_verts[next(start)]);
-                if extra {
-                    alpha += corner_angle(dot(n, last));
-                }
-                (first, last, alpha / (fan.len() + usize::from(extra)) as f32)
-            };
-            visit(&fan, &fan_edges, n, &basis);
+                Ok(decoded)
+            })
+            .collect();
+        for chunk in chunks {
+            for (corner, value) in chunk? {
+                result[corner as usize] = value;
+            }
+        }
+        Ok(())
+    }
+
+    fn normal(&self, fan: &[usize]) -> Vec3 {
+        let start = fan[0];
+        let normal = self.faces[self.owner[start] as usize];
+        if fan.len() == 1 {
+            return normal;
+        }
+        // Even a fan of identical normals must be normalized after summing.
+        let center = self.point(start);
+        let direction = |i| normalize(sub(self.point(i), center));
+        let mut sum = [0.; 3];
+        for &i in fan {
+            let angle = corner_angle(dot(direction(self.prev(i)), direction(self.next(i))));
+            let n = self.faces[self.owner[i] as usize];
+            for k in 0..3 {
+                sum[k] += n[k] * angle;
+            }
+        }
+        if dot(sum, sum) == 0. {
+            normal
+        } else {
+            normalize(sum)
         }
     }
-    Ok(())
+
+    fn basis(&self, fan: &[usize], n: Vec3) -> (Vec3, Vec3, f32) {
+        let start = fan[0];
+        let center = self.point(start);
+        let direction = |i| normalize(sub(self.point(i), center));
+        let next = self.next(start);
+        let prev = self.prev(*fan.last().unwrap());
+        let first = direction(next);
+        let last = direction(prev);
+        let mut alpha = fan
+            .iter()
+            .map(|&i| corner_angle(dot(n, direction(self.next(i)))))
+            .sum::<f32>();
+        // A sharp seam may end at the same radial edge that started the fan.
+        let extra = self.boundary[start]
+            && (fan.len() == 1 || self.mesh.corner_verts[prev] != self.mesh.corner_verts[next]);
+        if extra {
+            alpha += corner_angle(dot(n, last));
+        }
+        (first, last, alpha / (fan.len() + usize::from(extra)) as f32)
+    }
 }
 
 pub(super) fn encode_normals(

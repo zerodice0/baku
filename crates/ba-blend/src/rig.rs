@@ -7,8 +7,10 @@
 //! slot, action influence and NLA tracks/strips; F-Curves expose extrapolation,
 //! easing and ordered F-Modifiers. Everything is an owned snapshot.
 
-use crate::{Blend, Value};
-use std::{collections::HashSet, sync::Arc};
+use crate::{Blend, Value, dna::Field};
+use rayon::prelude::*;
+use rustc_hash::{FxHashMap, FxHashSet as HashSet};
+use std::sync::Arc;
 
 fn as_i32(v: Value<'_>, name: &str) -> i32 {
     i32::try_from(v.int(name)).unwrap_or(0)
@@ -20,10 +22,6 @@ fn as_i16(v: Value<'_>, name: &str) -> i16 {
 
 fn as_i8(v: Value<'_>, name: &str) -> i8 {
     i8::try_from(v.int(name)).unwrap_or(0)
-}
-
-fn as_u8(v: Value<'_>, name: &str) -> u8 {
-    u8::try_from(v.int(name)).unwrap_or(0)
 }
 
 fn as_usize(v: Value<'_>, name: &str) -> usize {
@@ -551,7 +549,7 @@ pub struct NlaStrip {
 fn parse_armature(v: Value<'_>) -> Armature {
     let mut bones: Vec<Bone> = Vec::new();
     let mut roots: Vec<usize> = Vec::new();
-    let mut seen: HashSet<(u64, usize)> = HashSet::new();
+    let mut seen: HashSet<(u64, usize)> = HashSet::default();
     let mut stack: Vec<(Value<'_>, Option<usize>)> =
         v.list("bonebase").map(|bone| (bone, None)).collect();
     stack.reverse();
@@ -602,23 +600,128 @@ fn parse_armature(v: Value<'_>) -> Armature {
     }
 }
 
+#[derive(Default)]
 struct ParseState {
     seen: HashSet<(u64, usize)>,
     seen_curves: HashSet<(u64, usize)>,
     seen_key_arrays: HashSet<u64>,
+    curve: Option<(u16, [Option<Field>; 8])>,
+    bezier: Option<(u16, BezierLayout)>,
+    sample: Option<(u16, Floats)>,
 }
 
 impl ParseState {
-    fn new() -> Self {
-        Self {
-            seen: HashSet::new(),
-            seen_curves: HashSet::new(),
-            seen_key_arrays: HashSet::new(),
-        }
-    }
+    fn new() -> Self { Self::default() }
 
     fn mark(&mut self, v: Value<'_>) -> bool {
         self.seen.insert((v.old(), v.offset()))
+    }
+}
+
+fn cached_layout<T: Copy>(cache: &mut Option<(u16, T)>, v: Value<'_>, build: impl FnOnce(Value<'_>) -> T) -> T {
+    if let Some((sdna, layout)) = *cache
+        && v.sdna() == sdna
+    {
+        return layout;
+    }
+    let layout = build(v);
+    *cache = Some((v.sdna(), layout));
+    layout
+}
+
+#[derive(Clone, Copy, Default)]
+struct Floats {
+    offset: usize,
+    words: usize,
+}
+
+impl Floats {
+    fn new(v: Value<'_>, name: &str) -> Self {
+        v.member_layout(name).filter(|f| !f.pointer).map_or(Self::default(), |f| {
+            Self { offset: f.offset, words: f.size / 4 }
+        })
+    }
+
+    #[inline]
+    fn read<const N: usize>(self, row: &[u8]) -> [f32; N] {
+        let mut out = [0.; N];
+        let len = self.words.min(N) * 4;
+        for (value, raw) in out.iter_mut().zip(row[self.offset..self.offset + len].as_chunks::<4>().0) {
+            *value = f32::from_le_bytes(*raw);
+        }
+        out
+    }
+}
+
+#[derive(Clone, Copy)]
+enum KeyByte {
+    Missing,
+    Unsigned(usize),
+    Signed(usize),
+    Other(Field),
+}
+
+impl KeyByte {
+    fn new(v: Value<'_>, name: &str) -> Self {
+        let Some(f) = v.member_layout(name).filter(|f| !f.pointer && f.count != 0) else { return Self::Missing; };
+        let ty = v.file().dna().type_name(f.ty);
+        if f.size / f.count != 1 {
+            Self::Other(f)
+        } else if ty.starts_with('u') || matches!(ty, "bool" | "char") {
+            Self::Unsigned(f.offset)
+        } else {
+            Self::Signed(f.offset)
+        }
+    }
+
+    #[inline]
+    fn read(self, v: Value<'_>) -> u8 {
+        match self {
+            Self::Missing => 0,
+            Self::Unsigned(offset) => v.bytes()[offset],
+            Self::Signed(offset) => (v.bytes()[offset] as i8).max(0) as u8,
+            Self::Other(field) => v.member(field).and_then(|f| u8::try_from(f.int("")).ok()).unwrap_or(0),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct BezierLayout {
+    coords: Floats,
+    modes: [KeyByte; 4],
+    parameters: [Floats; 3],
+}
+
+impl BezierLayout {
+    fn new(v: Value<'_>) -> Self {
+        Self {
+            coords: Floats::new(v, "vec"),
+            modes: ["ipo", "h1", "h2", "easing"].map(|name| KeyByte::new(v, name)),
+            parameters: ["back", "amplitude", "period"].map(|name| Floats::new(v, name)),
+        }
+    }
+
+    #[inline]
+    fn read(self, v: Value<'_>) -> Keyframe {
+        let bytes = v.bytes();
+        let m = self.coords.read::<8>(bytes);
+        let [interpolation, handle_left_type, handle_right_type, easing] = self.modes.map(|f| f.read(v));
+        let [back, amplitude, period] = self.parameters.map(|f| f.read::<1>(bytes)[0]);
+        Keyframe {
+            frame: m[3],
+            value: m[4],
+            co: [m[3], m[4]],
+            handle_left: [m[0], m[1]],
+            handle_right: [m[6], m[7]],
+            interpolation,
+            handle_left_type,
+            handle_right_type,
+            easing,
+            back,
+            amplitude,
+            period,
+            sampled: false,
+        }
     }
 }
 
@@ -636,66 +739,44 @@ fn parse_fcurve(v: Value<'_>, state: &mut ParseState) -> Option<FCurve> {
         return None;
     }
 
-    let rna_path = field_string(v, &["rna_path", "rna_path_ptr"]);
-    let group = match v.follow("grp") {
-        Some(group) => group.string("name").to_owned(),
-        None => String::new(),
-    };
+    let [path, group, count, bezt, fpt, index, flag, extend] = cached_layout(&mut state.curve, v, |v| {
+        [
+            v.member_layout("rna_path").or_else(|| v.member_layout("rna_path_ptr")),
+            v.member_layout("grp"), v.member_layout("totvert"), v.member_layout("bezt"),
+            v.member_layout("fpt"), v.member_layout("array_index"), v.member_layout("flag"),
+            v.member_layout("extend"),
+        ]
+    });
+    let member = |f: Option<Field>| f.and_then(|f| v.member(f));
+    let int = |f| member(f).map_or(0, |f| f.int(""));
+    let rna_path = member(path).map_or("", Value::string_value).to_owned();
+    let group = member(group).and_then(Value::follow_pointer).map_or("", |g| g.string("name")).to_owned();
+    let want = usize::try_from(int(count)).unwrap_or(0);
     let mut keyframes = Vec::new();
-    let want = as_usize(v, "totvert");
-    if want > 0 {
-        let bezt_old = v.ptr("bezt");
-        if bezt_old != 0 {
-            let valid = matches!(v.follow("bezt"), Some(b) if b.ty() == "BezTriple");
-            if valid && state.seen_key_arrays.insert(bezt_old) {
-                for point in v.array("bezt").take(want) {
-                    if point.ty() != "BezTriple" {
-                        break;
-                    }
-                    let m = point.floats::<9>("vec");
-                    let co = [m[3], m[4]];
-                    keyframes.push(Keyframe {
-                        frame: co[0],
-                        value: co[1],
-                        co,
-                        handle_left: [m[0], m[1]],
-                        handle_right: [m[6], m[7]],
-                        interpolation: as_u8(point, "ipo"),
-                        handle_left_type: as_u8(point, "h1"),
-                        handle_right_type: as_u8(point, "h2"),
-                        easing: as_u8(point, "easing"),
-                        back: point.float("back"),
-                        amplitude: point.float("amplitude"),
-                        period: point.float("period"),
-                        sampled: false,
-                    });
-                }
-            }
-        } else {
-            let fpt_old = v.ptr("fpt");
-            if fpt_old != 0 {
-                let valid = matches!(v.follow("fpt"), Some(p) if p.ty() == "FPoint");
-                if valid && state.seen_key_arrays.insert(fpt_old) {
-                    for point in v.array("fpt").take(want) {
-                        if point.ty() != "FPoint" {
-                            break;
-                        }
-                        let co = point.floats::<2>("vec");
-                        keyframes.push(Keyframe {
-                            frame: co[0],
-                            value: co[1],
-                            co,
-                            handle_left: [0.0; 2],
-                            handle_right: [0.0; 2],
-                            interpolation: 0,
-                            handle_left_type: 0,
-                            handle_right_type: 0,
-                            easing: 0,
-                            back: 0.0,
-                            amplitude: 0.0,
-                            period: 0.0,
-                            sampled: true,
-                        });
+    if want != 0 {
+        let bezier = member(bezt).filter(|f| f.ptr("") != 0);
+        let sampled = bezier.is_none();
+        let ty = if sampled { "FPoint" } else { "BezTriple" };
+        if let Some(field) = bezier.or_else(|| member(fpt)) {
+            let old = field.ptr("");
+            if old != 0
+                && field.follow_pointer().is_some_and(|p| p.ty() == ty)
+                && state.seen_key_arrays.insert(old)
+            {
+                let rows = v.array_at(old).take(want);
+                let len = rows.len();
+                let mut rows = rows.peekable();
+                if let Some(&first) = rows.peek().filter(|p| p.ty() == ty) {
+                    keyframes.reserve_exact(len);
+                    if sampled {
+                        let layout = cached_layout(&mut state.sample, first, |p| Floats::new(p, "vec"));
+                        keyframes.extend(rows.map(|p| {
+                            let co = layout.read(p.bytes());
+                            Keyframe { frame: co[0], value: co[1], co, sampled: true, ..Default::default() }
+                        }));
+                    } else {
+                        let layout = cached_layout(&mut state.bezier, first, BezierLayout::new);
+                        keyframes.extend(rows.map(|p| layout.read(p)));
                     }
                 }
             }
@@ -710,10 +791,10 @@ fn parse_fcurve(v: Value<'_>, state: &mut ParseState) -> Option<FCurve> {
     Some(FCurve {
         old: v.old(),
         rna_path,
-        array_index: as_i32(v, "array_index"),
+        array_index: i32::try_from(int(index)).unwrap_or(0),
         group,
-        flag: as_i32(v, "flag"),
-        extend: as_i32(v, "extend"),
+        flag: i32::try_from(int(flag)).unwrap_or(0),
+        extend: i32::try_from(int(extend)).unwrap_or(0),
         cycles,
         modifiers,
         keyframes,
@@ -957,7 +1038,7 @@ pub fn visit_keyed_action_channels(
     .map(|record| (record, None))
     .collect();
     let mut sources = Vec::new();
-    let mut seen_records = HashSet::new();
+    let mut seen_records = HashSet::default();
     for layer in iter_layered_items(action, "layer_array", "layer_array_num", "layers") {
         if !seen_records.insert((layer.old(), layer.offset())) {
             continue;
@@ -976,8 +1057,8 @@ pub fn visit_keyed_action_channels(
             }
         }
     }
-    let mut seen_curves = HashSet::new();
-    let mut seen_keys = HashSet::new();
+    let mut seen_curves = HashSet::default();
+    let mut seen_keys = HashSet::default();
     let mut scan = |curve: Value<'_>, enabled, slot| {
         if curve.ty() != "FCurve" || !seen_curves.insert((curve.old(), curve.offset()))
             || curve.int("totvert") <= 0
@@ -1028,7 +1109,7 @@ fn parse_action(v: Value<'_>) -> Action {
         "strip_keyframe_data_array_num",
         "strip_keyframe_data",
     );
-    let mut sources = std::collections::HashMap::<usize, (usize, usize)>::new();
+    let mut sources = FxHashMap::<usize, (usize, usize)>::default();
     let mut layers: Vec<ActionLayer> = Vec::new();
     for layer in layered_items(v, "layer_array", "layer_array_num", "layers") {
         if !state.mark(layer) {
@@ -1134,9 +1215,38 @@ impl Blend<'_> {
     /// Iterate action datablocks (`AC`) as owned snapshots, including both
     /// legacy F-Curve lists and layered 4.4+/5.3 slot/channel-bag channels.
     pub fn actions(&self) -> impl Iterator<Item = Action> + '_ {
-        self.ids("AC")
-            .filter(|v| v.ty() == "bAction")
-            .map(parse_action)
+        const BATCH: usize = 32;
+        const PARALLEL_BYTES: usize = 128 * 1024;
+        let mut ids = self.ids("AC").filter(|v| v.ty() == "bAction").peekable();
+        let mut ready = Vec::new().into_iter();
+        std::iter::from_fn(move || {
+            if let Some(action) = ready.next() {
+                return Some(action);
+            }
+            let first = ids.next()?;
+            if ids.peek().is_none() {
+                return Some(parse_action(first));
+            }
+            let mut batch = [first; BATCH];
+            let mut len = 1;
+            for action in ids.by_ref().take(BATCH - 1) {
+                batch[len] = action;
+                len += 1;
+            }
+            let bytes = batch[..len].iter().flat_map(|v| self.owned_data(v.old()));
+            let mut budget = PARALLEL_BYTES;
+            let large = bytes.map(|(block, _)| block.len).any(|len| {
+                budget = budget.saturating_sub(len);
+                budget == 0
+            });
+            if large {
+                ready = batch[..len].par_iter().copied().map(parse_action).collect::<Vec<_>>().into_iter();
+            } else {
+                ready = batch[1..len].iter().copied().map(parse_action).collect::<Vec<_>>().into_iter();
+                return Some(parse_action(first));
+            }
+            ready.next()
+        })
     }
 }
 
