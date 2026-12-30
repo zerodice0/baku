@@ -2,10 +2,14 @@
 #![allow(unsafe_code)]
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::{Duration, Instant};
 
 use cranelift_jit::{JITBuilder, JITModule};
+use cranelift_module::Module as _;
 use rustc_hash::{FxHashMap, FxHashSet};
 
+use super::work::{self, Inbox, Job, Made};
 use super::{Entered, helpers};
 use crate::bytecode::FuncProto;
 use crate::object::Kind;
@@ -38,6 +42,11 @@ const IDLE: u32 = 400;
 const NEAR: u32 = 12;
 /// Machine code functions of a VM.
 const MAX_UNITS: usize = 4000;
+/// Turns until the interpreter asks again for a unit that is being made, or may not be made yet.
+const WAIT: u32 = 100;
+/// The run spends at most this and one part in `SHARE` of its time on preparing units.
+const START: Duration = Duration::from_millis(2);
+const SHARE: u32 = 10;
 
 /// A place code is entered: a function, for one closure's upvalues or for any closure's, at an instruction.
 #[repr(C)]
@@ -54,6 +63,8 @@ pub(super) struct Cell {
     /// The frame's exception handlers at `pc`.
     pub handlers: Vec<Handler>,
     state: State,
+    /// How often it was wanted while it was being made.
+    wanted: Arc<AtomicU32>,
     remakes: u32,
     /// Runs in a row that left having done next to nothing.
     idle: u32,
@@ -69,6 +80,8 @@ impl Cell {
 #[derive(Clone, Copy, PartialEq)]
 enum State {
     New,
+    /// Being made (see `work`).
+    Coming,
     Ready,
     Never,
 }
@@ -163,6 +176,14 @@ pub(crate) struct Jit {
     pub(super) kept: Vec<Arc<FuncProto>>,
     pub(super) module: Option<Module>,
     pub(super) units: usize,
+    /// Where units being made arrive, and how many still do.
+    inbox: Inbox,
+    coming: usize,
+    /// Whether the run waits for units instead: what runs compiled then depends on the program alone.
+    wait: bool,
+    /// When the first unit was asked for, and the time spent on preparing them since.
+    began: Option<Instant>,
+    spent: Duration,
     /// Places nothing is compiled for.
     never: FxHashSet<(usize, u32)>,
     pub(super) infos: FxHashMap<usize, Arc<super::analysis::Info>>,
@@ -188,12 +209,14 @@ unsafe impl Sync for Jit {}
 
 impl Default for Jit {
     fn default() -> Jit {
-        static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-            std::env::var_os("BAKU_SCRIPT_JIT").is_none_or(|v| v != "0")
-                && super::compile::layout().is_some()
+        // Whether there is compiled code, and whether runs wait for it, for tests.
+        static MODE: std::sync::LazyLock<(bool, bool)> = std::sync::LazyLock::new(|| {
+            let set = std::env::var_os("BAKU_SCRIPT_JIT");
+            let is = |v: &str| set.as_ref().is_some_and(|s| s == v);
+            (!is("0") && super::compile::layout().is_some(), is("wait"))
         });
         Jit {
-            on: *ON,
+            on: MODE.0,
             skip: false,
             stale: false,
             ready: false,
@@ -212,6 +235,11 @@ impl Default for Jit {
             kept: Vec::new(),
             module: None,
             units: 0,
+            inbox: Inbox::default(),
+            coming: 0,
+            wait: MODE.1,
+            began: None,
+            spent: Duration::ZERO,
             never: FxHashSet::default(),
             infos: FxHashMap::default(),
             base_writes: 0,
@@ -242,6 +270,8 @@ impl Jit {
         self.infos.clear();
         self.module = None;
         self.units = 0;
+        self.inbox = Inbox::default();
+        self.coming = 0;
         self.stale = false;
     }
 
@@ -262,6 +292,7 @@ impl Jit {
                 depth: 0,
                 handlers: Vec::new(),
                 state: State::New,
+                wanted: Arc::default(),
                 remakes: 0,
                 idle: 0,
             }));
@@ -327,6 +358,43 @@ impl Jit {
         }
     }
 
+    /// Puts the units that arrived in place.
+    fn receive(&mut self) {
+        for made in self.inbox.take() {
+            self.coming -= 1;
+            self.place(made);
+        }
+    }
+
+    /// Puts a unit in place; whether its cell has code now.
+    fn place(&mut self, made: Made) -> bool {
+        let code = made.code.and_then(|(bytes, align, relocs)| {
+            let module = self.module.as_mut()?.0.as_mut()?;
+            module
+                .define_function_bytes(made.id, align, &bytes, &relocs)
+                .ok()?;
+            module.finalize_definitions().ok()?;
+            let p = module.get_finalized_function(made.id);
+            // The code follows `compile::unit_signature`, which is `Code`'s.
+            Some(unsafe { std::mem::transmute::<*const u8, Code>(p) })
+        });
+        let cell = &mut self.cells[made.cell];
+        let Some(code) = code else {
+            cell.state = State::Never;
+            return false;
+        };
+        cell.code = code;
+        cell.need = u64::from(made.need);
+        cell.state = State::Ready;
+        true
+    }
+
+    /// Whether the run may stop for preparing a unit now.
+    fn affords(&mut self) -> bool {
+        let began = *self.began.get_or_insert_with(Instant::now);
+        self.wait || self.spent <= START + began.elapsed() / SHARE
+    }
+
     pub(super) fn module(&mut self) -> Option<&mut JITModule> {
         if self.module.is_none() {
             let isa = super::compile::isa()?;
@@ -386,6 +454,9 @@ impl Vm {
                 }
             }
         }
+        if self.jit.inbox.any() {
+            self.jit.receive();
+        }
         if func.is_generator
             || func.needs_extra
             || self.replay_meter.is_some()
@@ -421,12 +492,18 @@ impl Vm {
                 self.jit.never.insert((at, pc as u32));
                 return Entered::Stay;
             }
+            State::Coming => {
+                self.jit.cells[ci].wanted.fetch_add(1, Ordering::Relaxed);
+                func.meta.hot.cool(WAIT);
+                return Entered::Stay;
+            }
             State::New => {
                 self.jit.cells[ci].depth = depth as u32;
                 let from = self.frames[fi].hbase as usize;
                 self.jit.cells[ci].handlers = self.handlers[from..].to_vec();
                 let at = unsafe { self.stack.as_ptr().add(base) };
                 if !self.jit_compile(ci, at) {
+                    func.meta.hot.cool(WAIT);
                     return Entered::Stay;
                 }
             }
@@ -460,8 +537,9 @@ impl Vm {
             RETRY => Entered::Stay,
             LEFT => {
                 // Whether it left by itself, a few instructions from where it was entered. A callee that leaves is
-                // no reason to give up its caller.
-                let at_once = budget - self.budget <= 3
+                // no reason to give up its caller, nor is one that is not there yet.
+                let at_once = self.jit.coming == 0
+                    && budget - self.budget <= 3
                     && matches!(self.jit.records[..], [(e, _)] if {
                         let e = &self.jit.exits[e as usize];
                         e.cell == ci
@@ -597,39 +675,67 @@ impl Vm {
         self.jit.remake(ci);
     }
 
-    /// Compiles `cell` for the frame at `base`; whether there is code now.
+    /// Compiles `cell` for the frame at `base`, or has it compiled; whether there is code now.
     fn jit_compile(&mut self, ci: usize, base: *const Slot) -> bool {
-        if self.stack_remaining() < COMPILE_ROOM || self.jit.units >= MAX_UNITS {
+        if self.stack_remaining() < COMPILE_ROOM
+            || self.jit.units >= MAX_UNITS
+            || !self.jit.affords()
+        {
             return false;
         }
+        let start = Instant::now();
         self.heap.settle();
         let cell: *mut Cell = &mut *self.jit.cells[ci];
         // The cell is boxed and stays where it is; compiling adds cells but drops none.
-        let made = unsafe { super::compile::compile(self, ci, &*cell, base) };
-        let cell = &mut self.jit.cells[ci];
-        match made {
-            Some((code, need)) => {
-                cell.code = code;
-                cell.need = need as u64;
-                cell.state = State::Ready;
-                self.jit.units += 1;
-                true
+        let made = unsafe { super::compile::compile(self, &*cell, ci, base) };
+        self.jit.spent += start.elapsed();
+        let jit = &mut self.jit;
+        let cell = &mut jit.cells[ci];
+        let Some((ctx, id, need)) = made else {
+            cell.state = State::Never;
+            return false;
+        };
+        jit.units += 1;
+        cell.state = State::Coming;
+        cell.wanted = Arc::default();
+        let (wanted, to) = (cell.wanted.clone(), jit.inbox.0.clone());
+        let job = Job {
+            cell: ci,
+            need,
+            id,
+            ctx,
+            wanted,
+            to,
+        };
+        if !jit.wait {
+            match work::submit(job) {
+                Ok(()) => jit.coming += 1,
+                // Without a thread to make it there is no code.
+                Err(_) => cell.state = State::Never,
             }
-            None => {
-                cell.state = State::Never;
-                false
-            }
+            return false;
         }
+        jit.place(work::make(job))
     }
 
     /// `jit_compile` for a call from compiled code, whose arguments are at `base`.
     pub(super) fn jit_compile_call(&mut self, cell: *mut Cell, base: *mut Slot) -> bool {
+        if self.jit.inbox.any() {
+            self.jit.receive();
+        }
+        // One of `cells`, which only `clear` drops.
+        match unsafe { (*cell).state } {
+            State::New => {}
+            State::Ready => return true,
+            State::Coming => {
+                unsafe { (*cell).wanted.fetch_add(1, Ordering::Relaxed) };
+                return false;
+            }
+            State::Never => return false,
+        }
         let Some(ci) = self.jit.cells.iter().position(|c| std::ptr::eq(&**c, cell)) else {
             return false;
         };
-        if self.jit.cells[ci].state != State::New {
-            return false;
-        }
         self.jit_compile(ci, base)
     }
 }

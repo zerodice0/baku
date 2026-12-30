@@ -49,6 +49,14 @@ mod ops;
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 mod unit;
+#[cfg(all(
+    feature = "jit",
+    not(feature = "labels"),
+    target_pointer_width = "64",
+    target_endian = "little",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+mod work;
 
 #[cfg(all(
     feature = "jit",
@@ -86,6 +94,11 @@ impl Hot {
         }
         self.0.store(n + weight, Relaxed);
         false
+    }
+
+    /// Has the function count `turns` more before it is hot again.
+    pub(crate) fn cool(&self, turns: u32) {
+        self.0.store(HOT - turns.min(HOT), std::sync::atomic::Ordering::Relaxed);
     }
 }
 
