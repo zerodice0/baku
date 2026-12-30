@@ -399,7 +399,14 @@ mod tests {
             volmode: VOLUME_X,
             ..Default::default()
         };
-        assert!(evaluate_raw(Mat4::IDENTITY, target, &data).is_err());
+        for unbound in [-1., f32::NAN] {
+            data.orglength = unbound;
+            assert!(evaluate_raw(Mat4::IDENTITY, target, &data).is_err());
+        }
+        data.orglength = 0.;
+        let (first, length) = evaluate_raw_with_length(Mat4::IDENTITY, target, &data)?;
+        assert_eq!(length, Some(4.));
+        assert!(first.abs_diff_eq(Mat4::IDENTITY, 1e-6), "the first evaluation neither stretches nor bulges");
         data.orglength = 1.;
         let m = evaluate_raw(Mat4::IDENTITY, target, &data)?;
         assert_eq!(m.x_axis.x, 0.5);
