@@ -2,10 +2,19 @@ use crate::{
     wire::{self, Codec, Entry},
     *,
 };
+use rayon::prelude::*;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     sync::{Arc, OnceLock},
 };
+use self::index::Slabs;
+
+pub(crate) mod index;
+
+const BATCH_ROWS: usize = 512;
+const MESH_BATCH: usize = 128;
+type Pending = HashMap<H, Arc<Slab>>;
+type RecentMesh = [Option<Arc<Slab>>; 7];
 
 #[derive(Debug)]
 pub struct Slab {
@@ -55,15 +64,26 @@ impl Payload {
             u32::from(invalid)
         }
         fn mesh_floats<const N: usize>(values: &mut MeshArray<[f32; N]>) -> u32 {
+            fn scan(values: &[f32]) -> (bool, bool) {
+                values.iter().fold((false, false), |(negative_zero, nonfinite), &v| {
+                    (negative_zero | (v.to_bits() == 0x8000_0000), nonfinite | !v.is_finite())
+                })
+            }
             if cfg!(target_endian = "little") {
-                let (negative_zero, nonfinite) = values.as_flattened().iter().fold(
-                    (false, false), |(negative_zero, nonfinite), &v| {
-                        (negative_zero | (v.to_bits() == 0x8000_0000), nonfinite | !v.is_finite())
-                    },
-                );
-                if !negative_zero {
-                    return u32::from(nonfinite);
+                if let Some(unique) = values.unique_mut() {
+                    let mut invalid = false;
+                    // Keep a block hot if it needs a second pass to normalize zero.
+                    for block in unique.as_flattened_mut().chunks_mut(4096) {
+                        let (negative_zero, nonfinite) = scan(block);
+                        invalid |= nonfinite;
+                        if negative_zero {
+                            for f in block { if *f == 0. { *f = 0.; } }
+                        }
+                    }
+                    return u32::from(invalid);
                 }
+                let (negative_zero, nonfinite) = scan(values.as_flattened());
+                if !negative_zero { return u32::from(nonfinite); }
             }
             floats(values.as_flattened_mut())
         }
@@ -87,11 +107,19 @@ impl Slab {
         self.bytes.bytes()
     }
 
-    fn prepare(&mut self, prehashed: Option<H>) {
+    fn canonicalize(&mut self) {
         if let Some(summary) = self.bytes.canonicalize() {
             // Identical to the validator's float summary after zero canonicalization.
             self.summary = OnceLock::from(summary);
         }
+    }
+
+    fn prepare(&mut self, prehashed: Option<H>) {
+        self.canonicalize();
+        self.hash(prehashed);
+    }
+
+    fn hash(&mut self, prehashed: Option<H>) {
         self.entry.hash = prehashed.unwrap_or_else(|| {
             let e = self.entry;
             if matches!(self.bytes, Payload::Float3(_)) && e.byte_len >= paged::HASH_TREE_MIN as u64 {
@@ -138,12 +166,12 @@ impl Slab {
 #[derive(Clone, Default, Debug)]
 pub struct Resources {
     pub(crate) slabs: Slabs,
+    pending: Option<Pending>,
     prior: Option<Slabs>,
     meshes: Directory,
     materials: Directory,
     assets: Directory,
 }
-type Slabs = im::OrdMap<H, Arc<Slab>>;
 
 /// Shareable streams of a mesh, independent of its material slots.
 #[derive(Clone, Debug)]
@@ -157,7 +185,7 @@ impl PreparedMesh {
     /// still validates their format, counts and all contextual references.
     pub fn new(mesh: Mesh) -> Result<Self, Error> {
         let mut streams = Resources::default();
-        let record = streams.mesh_streams(mesh, crate::PARALLEL_BYTES, None)?;
+        let record = streams.mesh_streams(mesh, crate::PARALLEL_BYTES, None, None)?;
         Ok(Self { streams, record })
     }
 
@@ -214,8 +242,8 @@ impl Resources {
 
     /// Merge all interned slabs from `other` into `self`.
     pub fn extend_from(&mut self, other: Resources) {
-        for (h, slab) in other.slabs {
-            self.slabs.entry(h).or_insert(slab);
+        for (h, slab) in other.slabs.into_items() {
+            self.slabs.or_insert_with(h, || slab);
         }
     }
 
@@ -227,38 +255,38 @@ impl Resources {
         &mut self, kind: u16, format: u16, stride: u32, bytes: Vec<u8>,
         digest: impl FnOnce(&mut blake3::Hasher, &[u8]),
     ) -> Result<H, Error> {
+        self.intern(Self::contiguous(kind, format, stride, bytes, digest))
+    }
+
+    fn contiguous(
+        kind: u16, format: u16, stride: u32, bytes: Vec<u8>,
+        digest: impl FnOnce(&mut blake3::Hasher, &[u8]),
+    ) -> Slab {
         let byte_len = bytes.len() as u64;
         let count = byte_len / u64::from(stride);
         let mut hash = wire::slab_hasher(kind, format, stride, count, byte_len);
         digest(&mut hash, &bytes);
-        let hash = hash.finalize().into();
-        let entry = Entry {
-            hash,
-            kind,
-            format,
-            stride,
-            count,
-            byte_len,
-        };
-        self.intern(Slab {
-            entry,
+        Slab {
+            entry: Entry {
+                hash: hash.finalize().into(), kind, format, stride, count, byte_len,
+            },
             bytes: Payload::Bytes(bytes),
             summary: OnceLock::new(),
             tree: OnceLock::new(),
-        })
+        }
     }
 
     fn intern(&mut self, slab: Slab) -> Result<H, Error> {
         slab.entry.check()?;
         let hash = slab.entry.hash;
         let prior = &self.prior;
-        self.slabs.entry(hash).or_insert_with(|| {
-            prior
-                .as_ref()
-                .and_then(|map| map.get(&hash))
-                .cloned()
-                .unwrap_or_else(|| Arc::new(slab))
-        });
+        let reuse = || prior.as_ref().and_then(|map| map.get(&hash)).cloned()
+            .unwrap_or_else(|| Arc::new(slab));
+        if let Some(pending) = &mut self.pending {
+            pending.entry(hash).or_insert_with(reuse);
+        } else {
+            self.slabs.or_insert_with(hash, reuse);
+        }
         Ok(hash)
     }
 
@@ -284,12 +312,12 @@ impl Resources {
     /// Share an immutable validated stream with a rebuilt scene.
     pub fn share(&mut self, source: &Snapshot, hash: H) -> Result<(), Error> {
         let slab = source.slabs.slabs.get(&hash).ok_or(Error::Reference)?;
-        self.slabs.entry(hash).or_insert_with(|| Arc::clone(slab));
+        self.slabs.or_insert_with(hash, || Arc::clone(slab));
         Ok(())
     }
     fn import(&mut self, other: &Self) {
         for (&hash, slab) in other.slabs.iter() {
-            self.slabs.entry(hash).or_insert_with(|| Arc::clone(slab));
+            self.slabs.or_insert_with(hash, || Arc::clone(slab));
         }
     }
 
@@ -322,7 +350,12 @@ impl Resources {
         self.add(13, format, *stride, bytes)
     }
     fn record(&mut self, kind: u16, record: &impl Codec) -> Result<H, Error> {
-        self.add(kind, 1, 1, record.encode())
+        self.intern(Self::record_slab(kind, record))
+    }
+    fn record_slab(kind: u16, record: &impl Codec) -> Slab {
+        let mut bytes = Vec::with_capacity(size_of_val(record));
+        record.put(&mut bytes);
+        Self::contiguous(kind, 1, 1, bytes, wire::update_bytes)
     }
     pub fn string(&mut self, s: &str) -> Result<H, Error> {
         let mut b = 1u32.encode();
@@ -364,7 +397,7 @@ impl Resources {
     /// Intern geometry once so other IDs with the same validated contents can
     /// use the resulting record without encoding and hashing its streams again.
     pub fn stage_mesh(&mut self, id: Id, mesh: Mesh) -> Result<H, Error> {
-        let hash = self.mesh_with_hashes(mesh, crate::PARALLEL_BYTES, None)?;
+        let (hash, _) = self.mesh_with_hashes(mesh, crate::PARALLEL_BYTES, None, None)?;
         self.meshes.insert(id, hash);
         Ok(hash)
     }
@@ -374,13 +407,56 @@ impl Resources {
         self.meshes.insert(id, hash);
     }
 
-    fn mesh_with_hashes(&mut self, mut mesh: Mesh, threshold: usize, prehashed: Option<(H, H)>) -> Result<H, Error> {
+    fn mesh_with_hashes(
+        &mut self, mut mesh: Mesh, threshold: usize, prehashed: Option<(H, H)>,
+        mut recent: Option<&mut RecentMesh>,
+    ) -> Result<(H, MeshRecord), Error> {
         let slots = std::mem::take(&mut mesh.slots);
-        let mut record = self.mesh_streams(mesh, threshold, prehashed)?;
-        record.slots = self.raw(1, slots.into_flattened())?;
-        self.record(4, &record)
+        let mut record = self.mesh_streams(mesh, threshold, prehashed, recent.as_deref_mut())?;
+        let bytes = slots.into_flattened();
+        record.slots = self.intern_stream(1, Payload::Bytes(bytes), recent.map(|r| &mut r[6]))?;
+        Ok((self.record(4, &record)?, record))
     }
-    fn mesh_streams(&mut self, mut mesh: Mesh, threshold: usize, prehashed: Option<(H, H)>) -> Result<MeshRecord, Error> {
+
+    fn intern_stream(&mut self, format: u16, bytes: Payload, recent: Option<&mut Option<Arc<Slab>>>) -> Result<H, Error> {
+        self.intern_mesh_slab(Self::stream_slab(format, bytes), recent)
+    }
+
+    fn stream_slab(format: u16, bytes: Payload) -> Slab {
+        let stride = wire::RAW_STRIDES[usize::from(format) - 1];
+        let byte_len = bytes.bytes().len() as u64;
+        Slab {
+            entry: Entry {
+                hash: NULL, kind: 13, format, stride, count: byte_len / u64::from(stride), byte_len,
+            },
+            bytes,
+            summary: OnceLock::new(),
+            tree: OnceLock::new(),
+        }
+    }
+
+    fn intern_mesh_slab(&mut self, mut slab: Slab, recent: Option<&mut Option<Arc<Slab>>>) -> Result<H, Error> {
+        slab.canonicalize();
+        // Nearby meshes often have identical small topology and slot streams.
+        // Compare canonical bytes before hashing, but never rescan a big column.
+        if let Some(recent) = recent.filter(|_| slab.entry.byte_len <= 512) {
+            if let Some(old) = recent.as_ref()
+                && old.bytes() == slab.bytes() {
+                return Ok(old.entry.hash);
+            }
+            slab.hash(None);
+            let hash = self.intern(slab)?;
+            *recent = self.pending.as_ref().unwrap().get(&hash).cloned();
+            return Ok(hash);
+        }
+        slab.hash(None);
+        self.intern(slab)
+    }
+
+    fn mesh_streams(
+        &mut self, mesh: Mesh, threshold: usize, prehashed: Option<(H, H)>,
+        recent: Option<&mut RecentMesh>,
+    ) -> Result<MeshRecord, Error> {
         let vertices = mesh.positions.len().try_into().map_err(|_| Error::Size)?;
         let triangles = mesh.indices.len().try_into().map_err(|_| Error::Size)?;
         let mut streams = [
@@ -391,75 +467,43 @@ impl Resources {
             (3, Payload::MeshWords(mesh.tri_material)),
             (1, Payload::MeshBytes(mesh.tri_flags)),
         ]
-        .map(|(format, bytes)| {
-            let stride = wire::RAW_STRIDES[usize::from(format) - 1];
-            let byte_len = bytes.bytes().len() as u64;
-            Slab {
-                entry: Entry {
-                    hash: NULL,
-                    kind: 13,
-                    format,
-                    stride,
-                    count: byte_len / u64::from(stride),
-                    byte_len,
-                },
-                bytes,
-                summary: OnceLock::new(),
-                tree: OnceLock::new(),
+        .map(|(format, bytes)| Self::stream_slab(format, bytes));
+        let mut hashes = [NULL; 6];
+        if let Some(recent) = recent {
+            for (i, slab) in streams.into_iter().enumerate() {
+                if !matches!(i, 2 | 3) || slab.entry.byte_len != 0 {
+                    hashes[i] = self.intern_mesh_slab(slab, Some(&mut recent[i]))?;
+                }
             }
-        });
-        let large = streams
-            .iter()
-            .filter(|s| s.bytes().len() >= threshold)
-            .count();
-        let fixed = [
-            prehashed.map(|p| p.0),
-            prehashed.map(|p| p.1),
-            None,
-            None,
-            None,
-            None,
-            None,
-        ];
-        let work = |(index, slab): (usize, &mut Slab)| slab.prepare(fixed[index]);
-        if large >= 2 {
-            use rayon::prelude::*;
-            streams.par_iter_mut().enumerate().for_each(work);
         } else {
-            streams.iter_mut().enumerate().for_each(work);
+            let large = streams.iter().filter(|s| s.bytes().len() >= threshold).count();
+            let fixed = [prehashed.map(|p| p.0), prehashed.map(|p| p.1), None, None, None, None];
+            let work = |(index, slab): (usize, &mut Slab)| slab.prepare(fixed[index]);
+            if large >= 2 {
+                streams.par_iter_mut().enumerate().for_each(work);
+            } else {
+                streams.iter_mut().enumerate().for_each(work);
+            }
+            for (i, slab) in streams.into_iter().enumerate() {
+                if !matches!(i, 2 | 3) || slab.entry.byte_len != 0 {
+                    hashes[i] = self.intern(slab)?;
+                }
+            }
         }
-        let [
+        let [positions, indices, normals, uv, tri_material, tri_flags] = hashes;
+        let mut attrs = mesh.attrs;
+        let record = MeshRecord {
+            subtype: 1,
+            flags: mesh.corner_normals.into(),
+            vertices,
+            triangles,
             positions,
             indices,
             normals,
             uv,
             tri_material,
             tri_flags,
-        ] = streams;
-        let record = MeshRecord {
-            subtype: 1,
-            flags: mesh.corner_normals.into(),
-            vertices,
-            triangles,
-            positions: self.intern(positions)?,
-            indices: self.intern(indices)?,
-            normals: if normals.bytes().is_empty() {
-                NULL
-            } else {
-                self.intern(normals)?
-            },
-            uv: if uv.bytes().is_empty() {
-                NULL
-            } else {
-                self.intern(uv)?
-            },
-            tri_material: self.intern(tri_material)?,
-            tri_flags: self.intern(tri_flags)?,
-            attrs: if mesh.attrs.is_empty() {
-                NULL
-            } else {
-                self.attributes(&mut mesh.attrs)?
-            },
+            attrs: if attrs.is_empty() { NULL } else { self.attributes(&mut attrs)? },
             slots: NULL,
             author_topology: mesh.author_topology,
             deform: mesh.deform,
@@ -467,7 +511,7 @@ impl Resources {
         Ok(record)
     }
     fn get(&self, h: H) -> &[u8] {
-        self.slabs[&h].bytes()
+        self.slabs.get(&h).expect("validated slab reference").bytes()
     }
 }
 
@@ -568,8 +612,8 @@ impl Scene {
         reused_assets: &BTreeMap<Id, H>,
     ) -> Result<Snapshot, Error> {
         let mut slabs = base.slabs.slabs.clone();
-        for (h, slab) in self.resources.slabs {
-            slabs.entry(h).or_insert(slab);
+        for (h, slab) in self.resources.slabs.into_items() {
+            slabs.or_insert_with(h, || slab);
         }
         self.resources.slabs = slabs;
         for (&id, &h) in reused_meshes {
@@ -592,21 +636,95 @@ impl Scene {
 
     fn build_scene(self, threshold: usize, base: Option<&Snapshot>, prehashed: Option<&BTreeMap<Id, (H, H)>>) -> Result<Snapshot, Error> {
         let mut r = self.resources;
-        let mut groups = BTreeMap::<u8, Directory>::new();
-        for (id, e) in self.entities {
-            groups
-                .entry(id[0])
-                .or_default()
-                .insert(id, r.record(3, &e)?);
+        let mesh_chunk = if self.meshes.len() >= 2 * MESH_BATCH {
+            Some(MESH_BATCH)
+        } else if self.meshes.values().filter(|mesh| {
+            size_of_val(mesh.positions.as_slice()) >= threshold
+                || size_of_val(mesh.indices.as_slice()) >= threshold
+        }).take(2).count() == 2 {
+            Some(1)
+        } else {
+            None
+        };
+        let batch = base.is_none() && (self.entities.len() >= BATCH_ROWS
+            || mesh_chunk.is_some() || r.slabs.len() >= BATCH_ROWS);
+        if batch {
+            let mut pending = Pending::with_capacity(
+                r.slabs.len() + self.entities.len() + 2 * self.meshes.len(),
+            );
+            pending.extend(std::mem::take(&mut r.slabs).into_items());
+            r.pending = Some(pending);
+        }
+        let mut groups: [Vec<u8>; 256] = std::array::from_fn(|_| Vec::new());
+        let mut row = |id: Id, slab| -> Result<(), Error> {
+            let hash = r.intern(slab)?;
+            let page = &mut groups[usize::from(id[0])];
+            id.put(page);
+            hash.put(page);
+            Ok(())
+        };
+        if self.entities.len() >= BATCH_ROWS {
+            let entities: Vec<_> = self.entities.into_iter().collect();
+            let rows = entities.into_par_iter().with_min_len(256)
+                .map(|(id, e)| (id, Resources::record_slab(3, &e)))
+                .collect::<Vec<_>>();
+            for (id, slab) in rows { row(id, slab)?; }
+        } else {
+            for (id, e) in self.entities { row(id, Resources::record_slab(3, &e))?; }
         }
         let mut pages = [NULL; 256];
-        for (key, page) in groups {
-            pages[key as usize] = r.directory(&page)?;
+        for (hash, page) in pages.iter_mut().zip(groups) {
+            if !page.is_empty() { *hash = r.add(2, 1, 48, page)?; }
         }
         let mut geometry = std::mem::take(&mut r.meshes);
-        for (id, mesh) in self.meshes {
-            let prehashed = prehashed.and_then(|hashes| hashes.get(&id).copied());
-            geometry.insert(id, r.mesh_with_hashes(mesh, threshold, prehashed)?);
+        let prior = &r.prior;
+        let mut geometry_bytes = Vec::with_capacity((self.meshes.len() + geometry.len()) * 48);
+        if let Some(chunk) = mesh_chunk.filter(|_| batch) {
+            let meshes: Vec<_> = self.meshes.into_iter().collect();
+            let batches = meshes.into_par_iter().chunks(chunk)
+                .map(|chunk| {
+                    let mut local = Resources {
+                        prior: prior.clone(), pending: Some(Pending::with_capacity(chunk.len() * 2)),
+                        ..Resources::default()
+                    };
+                    let mut recent = std::array::from_fn(|_| None);
+                    let reuse = prehashed.is_none() && prior.is_none() && chunk.len() > 1;
+                    let mut rows = Vec::with_capacity(chunk.len());
+                    for (id, mesh) in chunk {
+                        let hashes = prehashed.and_then(|hashes| hashes.get(&id).copied());
+                        let scratch = if reuse { Some(&mut recent) } else { None };
+                        rows.push((id, local.mesh_with_hashes(mesh, threshold, hashes, scratch)?.0));
+                    }
+                    Ok::<_, Error>((rows, local.pending.take().unwrap()))
+                }).collect::<Vec<_>>();
+            let pending = r.pending.as_mut().unwrap();
+            let mut staged = geometry.into_iter().peekable();
+            for batch in batches {
+                let (rows, slabs) = batch?;
+                for (h, slab) in slabs { pending.entry(h).or_insert(slab); }
+                for (id, hash) in rows {
+                    while let Some((other, h)) = staged.next_if(|(other, _)| *other < id) {
+                        other.put(&mut geometry_bytes);
+                        h.put(&mut geometry_bytes);
+                    }
+                    staged.next_if(|(other, _)| *other == id);
+                    id.put(&mut geometry_bytes);
+                    hash.put(&mut geometry_bytes);
+                }
+            }
+            for (id, hash) in staged {
+                id.put(&mut geometry_bytes);
+                hash.put(&mut geometry_bytes);
+            }
+        } else {
+            for (id, mesh) in self.meshes {
+                let prehashed = prehashed.and_then(|hashes| hashes.get(&id).copied());
+                geometry.insert(id, r.mesh_with_hashes(mesh, threshold, prehashed, None)?.0);
+            }
+            for (id, hash) in geometry {
+                id.put(&mut geometry_bytes);
+                hash.put(&mut geometry_bytes);
+            }
         }
         let mut materials = std::mem::take(&mut r.materials);
         for (id, m) in self.materials {
@@ -639,7 +757,7 @@ impl Scene {
             fps_den: self.fps[1],
             required: 0,
             pages: r.record(17, &pages)?,
-            geometry: r.directory(&geometry)?,
+            geometry: r.add(2, 1, 48, geometry_bytes)?,
             materials: r.directory(&materials)?,
             cameras: r.directory(&cameras)?,
             lights: r.directory(&lights)?,
@@ -651,12 +769,30 @@ impl Scene {
         };
         let hash = r.record(1, &root)?;
         r.prior = None; // No history chain in a published snapshot.
+        if let Some(pending) = r.pending.take() {
+            let (live, edges) = validate::reachable_pending(hash, &pending)?;
+            let mut payload_bytes = 0;
+            let all_live = live.len() == pending.len();
+            let mut retained = Vec::with_capacity(live.len());
+            for (h, slab) in pending {
+                if all_live || live.contains(&h) {
+                    payload_bytes += slab.entry.byte_len;
+                    retained.push((h, slab));
+                }
+            }
+            r.slabs = Slabs::from_bulk(retained);
+            return Ok(Snapshot {
+                revision: 0, root: hash, slabs: r, payload_bytes,
+                entity_edges: edges.map(Arc::new), entity_pages: OnceLock::new(),
+            });
+        }
         let mut s = Snapshot {
             revision: 0,
             root: hash,
             slabs: r,
             payload_bytes: 0,
             entity_edges: None,
+            entity_pages: OnceLock::new(),
         };
         if let Some(base) = base {
             s.prune_and_validate_incremental(base)?;
@@ -688,6 +824,7 @@ pub struct Snapshot {
     slabs: Resources,
     payload_bytes: u64,
     entity_edges: Option<Arc<validate::EntityEdges>>,
+    entity_pages: OnceLock<Arc<[Option<Arc<Slab>>; 256]>>,
 }
 
 impl Snapshot {
@@ -726,9 +863,24 @@ impl Snapshot {
             slabs,
             payload_bytes: len,
             entity_edges: None,
+            entity_pages: OnceLock::new(),
         };
         Validated::new(descriptor, result.slabs().map(Slab::bytes))?;
         Ok(result)
+    }
+
+    pub(crate) fn entity_page(&self, page: u8) -> Option<&[u8]> {
+        if self.slabs.slabs.len() < BATCH_ROWS {
+            let pages = self.bytes(Root::pages_from_bytes(self.bytes(self.root)?)?)?;
+            return self.bytes(*pages.as_chunks::<32>().0.get(usize::from(page))?);
+        }
+        let pages = self.entity_pages.get_or_init(|| {
+            let root = self.bytes(self.root).unwrap();
+            let pages = self.bytes(Root::pages_from_bytes(root).unwrap()).unwrap();
+            let hashes: &[[u8; 32]] = pages.as_chunks().0;
+            Arc::new(std::array::from_fn(|i| self.shared_slab(hashes[i])))
+        });
+        pages[usize::from(page)].as_ref().map(|p| p.bytes())
     }
 
     pub fn revision(&self) -> u64 {
@@ -741,7 +893,7 @@ impl Snapshot {
         wire::descriptor(self.revision, self.root, self.slabs().map(|s| s.entry))
     }
     pub fn slabs(&self) -> impl ExactSizeIterator<Item = &Slab> {
-        self.slabs.slabs.values().map(Arc::as_ref)
+        self.slabs.slabs.iter().map(|(_, slab)| slab.as_ref())
     }
     /// Pin just this immutable slab for transport, without retaining the graph.
     pub fn shared_slab(&self, hash: H) -> Option<Arc<Slab>> {
@@ -927,7 +1079,7 @@ impl Snapshot {
         }
         for h in new_slabs {
             if !self.slabs.slabs.contains_key(&h) {
-                payload_bytes = payload_bytes.checked_add(slabs.slabs[&h].entry.byte_len)
+                payload_bytes = payload_bytes.checked_add(slabs.slabs.get(&h).unwrap().entry.byte_len)
                     .ok_or(Error::Size)?;
             }
         }
@@ -935,7 +1087,10 @@ impl Snapshot {
             payload_bytes <= wire::MAX_BYTES && slabs.slabs.len() <= wire::MAX_ENTRIES,
             "snapshot size",
         )?;
-        Ok(Some(Self { revision: 0, root: root_hash, slabs, payload_bytes, entity_edges }))
+        Ok(Some(Self {
+            revision: 0, root: root_hash, slabs, payload_bytes, entity_edges,
+            entity_pages: self.entity_pages.clone(),
+        }))
     }
 
     /// Apply a targeted incremental delta to this already-validated snapshot,
@@ -1162,7 +1317,7 @@ impl Snapshot {
                 geometry.insert(rows.id, r.record(4, &record)?);
             }
             for (id, mesh) in patch.meshes_put {
-                geometry.insert(id, r.mesh_with_hashes(mesh, crate::PARALLEL_BYTES, None)?);
+                geometry.insert(id, r.mesh_with_hashes(mesh, crate::PARALLEL_BYTES, None, None)?.0);
             }
             root.geometry = r.directory(&geometry)?;
         }
@@ -1295,6 +1450,7 @@ impl Snapshot {
             slabs: r,
             payload_bytes: 0,
             entity_edges: None,
+            entity_pages: OnceLock::new(),
         };
         next.prune_and_validate_incremental(self)?;
         Ok(next)
@@ -1394,11 +1550,10 @@ impl Snapshot {
             {
                 return Ok(None);
             }
-            let hash = slabs.mesh_with_hashes(mesh.clone(), crate::PARALLEL_BYTES, None)?;
-            let record = MeshRecord::decode(slabs.get(hash))?;
+            let (hash, record) = slabs.mesh_with_hashes(mesh.clone(), crate::PARALLEL_BYTES, None, None)?;
             validate::check_flat_mesh(hash, &record, &slabs, self, slabs.get(root.materials))?;
             for edge in validate::flat_mesh_edges(hash, &record) {
-                *edges.mesh_slabs.entry(edge).or_insert(0) += 1;
+                edges.mesh_slabs.add(edge);
                 retired.remove(&edge);
                 if self.slab(edge).is_none() {
                     created.insert(edge);
@@ -1422,12 +1577,13 @@ impl Snapshot {
         }
         for new in created {
             if self.slab(new).is_none() {
-                payload_bytes += slabs.slabs[&new].entry.byte_len;
+                payload_bytes += slabs.slabs.get(&new).unwrap().entry.byte_len;
             }
         }
         require(payload_bytes <= wire::MAX_BYTES && slabs.slabs.len() <= wire::MAX_ENTRIES, "snapshot size")?;
         let mesh_only = Self {
             revision: 0, root: hash, slabs, payload_bytes, entity_edges: Some(Arc::new(edges)),
+            entity_pages: self.entity_pages.clone(),
         };
         let Some(next) = mesh_only.patch_plain_entities(&puts, &patch.entities_remove, order)? else { return Ok(None) };
         let edges = next.entity_edges.as_ref().expect("flat patch maintains edge index");
@@ -1818,6 +1974,7 @@ impl Snapshot {
             slabs: r,
             payload_bytes,
             entity_edges: edges,
+            entity_pages: OnceLock::new(),
         };
         if structural && !update_sizes {
             next.prune_and_validate()?;
@@ -1875,6 +2032,51 @@ pub use paged::PAGE as COLUMN_PAGE_BYTES;
 #[cfg(test)]
 mod incremental_tests {
     use super::*;
+
+    fn ordered_id(n: u16) -> Id {
+        let mut id = [0; 16];
+        id[..2].copy_from_slice(&n.to_be_bytes());
+        id
+    }
+
+    #[test]
+    fn large_build_reports_the_first_serial_error() {
+        let mut scene = Scene::default();
+        for i in 1..=1024 {
+            let id = ordered_id(i);
+            scene.entities.insert(id, Entity::new(id));
+            scene.meshes.insert(id, Mesh::default());
+        }
+        scene.entities.get_mut(&ordered_id(1)).unwrap().flags = u32::MAX;
+        scene.entities.get_mut(&ordered_id(1024)).unwrap().geometry = [9; 16];
+        assert!(matches!(scene.clone().build(), Err(Error::Invalid("entity ID/flags"))));
+
+        let first = scene.meshes.get_mut(&ordered_id(1)).unwrap();
+        first.indices = vec![[0, 0, 0]].into();
+        let last = scene.meshes.get_mut(&ordered_id(1024)).unwrap();
+        last.positions = vec![[f32::NAN, 0., 0.]].into();
+        assert!(matches!(scene.build(), Err(Error::Invalid("vertex index"))));
+    }
+
+    #[test]
+    fn bulk_entity_pages_do_not_reuse_a_stale_cache_after_edits() {
+        let mut scene = Scene::default();
+        for i in 1..=1024 {
+            let id = ordered_id(i);
+            scene.entities.insert(id, Entity::new(id));
+        }
+        let edited = ordered_id(1);
+        let removed = ordered_id(2);
+        let original = scene.build().unwrap();
+        let mut entity = original.entity(edited).unwrap();
+        entity.transform[3] = 7.;
+        let next = original.patch_plain_entities(&[(entity, "edited".into())], &[removed], None)
+            .unwrap().unwrap();
+        assert_eq!(next.entity_transform(edited).unwrap()[3], 7.);
+        assert!(next.entity(removed).is_none());
+        assert_eq!(original.entity_transform(edited).unwrap()[3], 0.);
+        assert!(original.entity(removed).is_some());
+    }
 
     fn sample_mesh(offset: f32, mat: Id) -> Mesh {
         Mesh {
@@ -1947,8 +2149,8 @@ mod incremental_tests {
         assert_eq!(source.positions[0][0], 0.0);
         assert!(source.indices.is_shared_with(&changed.indices));
         let mut resources = Resources::default();
-        let a = resources.mesh_streams(source.clone(), usize::MAX, None).unwrap();
-        let b = resources.mesh_streams(changed, usize::MAX, None).unwrap();
+        let a = resources.mesh_streams(source.clone(), usize::MAX, None, None).unwrap();
+        let b = resources.mesh_streams(changed, usize::MAX, None, None).unwrap();
         assert_ne!(a.positions, b.positions);
         assert_eq!(a.indices, b.indices);
         assert_eq!(source.positions[0][2].to_bits(), 0x8000_0000);

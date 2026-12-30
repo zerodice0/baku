@@ -165,7 +165,8 @@ pub fn slab_hash(kind: u16, format: u16, stride: u32, count: u64, bytes: &[u8]) 
     hasher.finalize().into()
 }
 
-pub(crate) const SLAB_HASH_PREFIX_LEN: usize = b"BSG1/slab".len() + 32 + 2 + 2 + 4 + 8 + 8;
+const SLAB_DOMAIN: &[u8; 9] = b"BSG1/slab";
+pub(crate) const SLAB_HASH_PREFIX_LEN: usize = SLAB_DOMAIN.len() + 32 + 2 + 2 + 4 + 8 + 8;
 
 pub fn slab_hasher(
     kind: u16,
@@ -174,14 +175,16 @@ pub fn slab_hasher(
     count: u64,
     len: u64,
 ) -> blake3::Hasher {
+    let mut prefix = [0; SLAB_HASH_PREFIX_LEN];
+    prefix[..9].copy_from_slice(SLAB_DOMAIN);
+    prefix[9..41].copy_from_slice(&*SCHEMA);
+    prefix[41..43].copy_from_slice(&kind.to_le_bytes());
+    prefix[43..45].copy_from_slice(&format.to_le_bytes());
+    prefix[45..49].copy_from_slice(&stride.to_le_bytes());
+    prefix[49..57].copy_from_slice(&count.to_le_bytes());
+    prefix[57..].copy_from_slice(&len.to_le_bytes());
     let mut h = blake3::Hasher::new();
-    h.update(b"BSG1/slab")
-        .update(&*SCHEMA)
-        .update(&kind.to_le_bytes())
-        .update(&format.to_le_bytes())
-        .update(&stride.to_le_bytes())
-        .update(&count.to_le_bytes())
-        .update(&len.to_le_bytes());
+    h.update(&prefix);
     h
 }
 
