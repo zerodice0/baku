@@ -2052,8 +2052,11 @@ impl Document {
                 eval::LocalLowering::Unavailable => {}
             }
         }
-        // Only a file outside the document can have changed behind the cache.
-        if refresh && !confined && !local_frame_basis && self.external_reads {
+        // Only a file outside the document can have changed behind the cache. A deferred
+        // evaluation leaves its record there, not on the authored document.
+        if refresh && !confined && !local_frame_basis
+            && (self.external_reads || self.eval_cache.external_reads(external_start))
+        {
             self.eval_cache.clear();
         }
         crate::blend_bridge::with_denoise_use_gpu_override(self.denoise_use_gpu_override, || -> Result<()> {
