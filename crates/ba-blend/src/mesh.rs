@@ -309,8 +309,23 @@ impl Blend<'_> {
     /// Until the returned scope drops, a mesh read by [`Self::mesh_shared`] is
     /// decoded once however many passes read it.
     pub fn share_meshes(&self) -> MeshScope<'_> {
-        self.kept_meshes.lock().scopes += 1;
-        MeshScope(&self.kept_meshes)
+        self.share_meshes_with(None)
+    }
+
+    /// [`Self::share_meshes`] that starts from the meshes an earlier scope left in
+    /// `store`, and leaves its own there. Meshes edited in between are decoded again.
+    pub fn share_meshes_with<'a>(&'a self, store: Option<&'a DecodedMeshes>) -> MeshScope<'a> {
+        let mut kept = self.kept_meshes.lock();
+        kept.scopes += 1;
+        if let Some(store) = store {
+            for (&old, (revision, mesh)) in &*store.lock() {
+                if self.id_revision(old) == Some(*revision) && !kept.meshes.contains_key(&old) {
+                    kept.bytes += decoded_bytes(mesh);
+                    kept.meshes.insert(old, Arc::clone(mesh));
+                }
+            }
+        }
+        MeshScope { blend: self, store }
     }
 
     fn kept_mesh(&self, old: u64) -> Option<Arc<Mesh>> {
@@ -329,7 +344,7 @@ impl Blend<'_> {
     /// passes read the same mesh.
     pub fn mesh_shared(&self, old: u64) -> Result<Arc<Mesh>> {
         let mesh = self.mesh_read(old)?;
-        let bytes = mesh.positions.len() * 56 + mesh.corner_verts.len() * 24 + mesh.edges.len() * 13;
+        let bytes = decoded_bytes(&mesh);
         let mut kept = self.kept_meshes.lock();
         if kept.scopes != 0 && bytes <= KEPT_BYTES - kept.bytes && !kept.meshes.contains_key(&old) {
             kept.bytes += bytes;
@@ -759,6 +774,28 @@ impl RawAttr<'_> {
 /// Decoded columns an open [`MeshScope`] may keep; the rest are decoded again.
 const KEPT_BYTES: usize = 2 << 30;
 
+/// Decoded columns a [`DecodedMeshes`] may hold between scopes.
+const STORED_BYTES: usize = 256 << 20;
+
+/// Approximate heap size of the decoded columns.
+fn decoded_bytes(mesh: &Mesh) -> usize {
+    mesh.positions.len() * 56 + mesh.corner_verts.len() * 24 + mesh.edges.len() * 13
+}
+
+/// Meshes decoded by the last scope over a document, with the ID revision each came from.
+#[derive(Default)]
+pub struct DecodedMeshes(Mutex<HashMap<u64, (u64, Arc<Mesh>)>>);
+
+impl DecodedMeshes {
+    fn lock(&self) -> MutexGuard<'_, HashMap<u64, (u64, Arc<Mesh>)>> {
+        self.0.lock().unwrap_or_else(|error| error.into_inner())
+    }
+
+    pub fn clear(&self) {
+        *self.lock() = HashMap::new();
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct KeptMeshes(Mutex<Kept>);
 
@@ -776,14 +813,29 @@ impl KeptMeshes {
 }
 
 /// See [`Blend::share_meshes`]. The borrow keeps the file from being edited.
-pub struct MeshScope<'a>(&'a KeptMeshes);
+pub struct MeshScope<'a> {
+    blend: &'a Blend<'a>,
+    store: Option<&'a DecodedMeshes>,
+}
 
 impl Drop for MeshScope<'_> {
     fn drop(&mut self) {
-        let mut kept = self.0.lock();
+        let mut kept = self.blend.kept_meshes.lock();
         kept.scopes -= 1;
-        if kept.scopes == 0 {
-            *kept = Kept::default();
+        if kept.scopes != 0 {
+            return;
+        }
+        let done = std::mem::take(&mut *kept);
+        drop(kept);
+        if let Some(store) = self.store {
+            let mut left = STORED_BYTES;
+            *store.lock() = done.meshes.into_iter().filter_map(|(old, mesh)| {
+                // The evaluation plan already holds some of them, at no further cost.
+                if Arc::strong_count(&mesh) == 1 {
+                    left = left.checked_sub(decoded_bytes(&mesh))?;
+                }
+                Some((old, (self.blend.id_revision(old)?, mesh)))
+            }).collect();
         }
     }
 }

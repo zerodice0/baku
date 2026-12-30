@@ -711,7 +711,8 @@ impl Rig {
     }
 
     /// Re-read pose and dependencies while retaining an unchanged local mesh binding.
-    /// Call only after checking armature-data, mesh-data and modifier revisions.
+    /// Call only after checking that the armature data, the mesh data and everything
+    /// but the transform of the mesh objects are unchanged.
     pub fn refresh_pose_binding(&mut self, file: &Blend<'_>, name: &str, meshes: &[&str]) -> Result<()> {
         let next = Self::bind_resolved(file, name, meshes, &Ok, true, Some(self))?;
         *self = next;
@@ -1000,8 +1001,9 @@ impl Rig {
         if let Some(old) = &previous {
             ensure!(old.segments.rest() == segments.rest(), "changed B-Bone rest binding");
         }
-        let envelopes = skins.iter().any(|s: &Skin| s.sources.envelope)
-            || !skins.is_empty() && pose.armature().bones.iter().any(|b| b.flag & MULT_VG_ENV != 0);
+        let bound = previous.as_ref().map_or(&skins, |old| &old.skins);
+        let envelopes = bound.iter().any(|s: &Skin| s.sources.envelope)
+            || !bound.is_empty() && pose.armature().bones.iter().any(|b| b.flag & MULT_VG_ENV != 0);
         if segments.enabled() || envelopes {
             let mut world = HashMap::<u64, Mat4>::new();
             for obj in &objects {
@@ -1023,7 +1025,7 @@ impl Rig {
             if let Some(old) = &previous {
                 for (skin, object) in old.skins.iter().zip(&retained) {
                     let mesh = world.get(object).context("missing skin bind transform")?;
-                    ensure!(skin.bind == rig.inverse() * *mesh, "changed B-Bone mesh bind space");
+                    ensure!(skin.bind == rig.inverse() * *mesh, "changed skin bind space");
                 }
             }
             for skin in &mut skins {

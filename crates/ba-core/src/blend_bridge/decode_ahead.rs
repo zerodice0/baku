@@ -53,7 +53,7 @@ pub(super) fn shared(blend: &Blend<'_>, olds: impl Iterator<Item = u64>) -> Hash
         left = left.saturating_sub(bytes);
         fits
     }).collect();
-    let decode = |old| Some((old, blend.mesh_read(old).ok()?));
+    let decode = |old| Some((old, blend.mesh_shared(old).ok()?));
     if WINDOW_BYTES - left < MIN_BYTES {
         olds.into_iter().filter_map(decode).collect()
     } else {

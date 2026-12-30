@@ -2052,20 +2052,18 @@ impl Document {
                 eval::LocalLowering::Unavailable => {}
             }
         }
-        if refresh && !confined && !local_frame_basis {
+        // Only a file outside the document can have changed behind the cache.
+        if refresh && !confined && !local_frame_basis && self.external_reads {
             self.eval_cache.clear();
         }
         crate::blend_bridge::with_denoise_use_gpu_override(self.denoise_use_gpu_override, || -> Result<()> {
             let adt_owners = self.eval_cache.adt_owners_for_rev(self.plan_rev);
-            let cached_actions = self.eval_cache.actions_for_rev(self.plan_rev);
-            let actions_ref = cached_actions
-                .as_ref()
-                .map(|(a, s)| (a.as_slice(), s.as_ref()));
+            let actions = self.eval_cache.actions(doc.file.blend());
             let mut patched = eval::compute_channel_patches_blend(
                 doc.file.blend(),
                 adt_owners.as_deref(),
                 Some(&doc.driver_state),
-                actions_ref,
+                Some((actions.actions.as_slice(), actions.stacks.as_ref())),
             )?;
             if tracking_pending {
                 let updates = rig_constraints::tracking_writebacks(

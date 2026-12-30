@@ -407,23 +407,43 @@ struct PreparedSkins {
     units: usize,
 }
 
+/// What the retained skins were bound from. [`Rig::refresh_pose_binding`] reads
+/// the armature object and every transform again.
 #[derive(PartialEq, Eq)]
 struct BindingRevision {
-    object: (u64, u64),
     armature: (u64, u64),
-    meshes: Vec<(u64, u64, u64, u64)>,
+    meshes: Vec<(ba_scene_graph::H, u64, u64)>,
 }
 
 impl BindingRevision {
     fn read(file: &Blend<'_>, arm: &Object, users: &[&Object]) -> Option<Self> {
-        let object = (arm.old, file.id_revision(arm.old)?);
         let armature = (arm.data, file.id_revision(arm.data)?);
         let meshes = users.iter().map(|ob| {
             let data = file.get(ob.data).filter(|m| m.ty() == "Mesh" && m.ptr("key") == 0)?;
-            Some((ob.old, file.id_revision(ob.old)?, data.old(), file.id_revision(data.old())?))
+            Some((untransformed_digest(file, ob.old)?, data.old(), file.id_revision(data.old())?))
         }).collect::<Option<Vec<_>>>()?;
-        Some(Self { object, armature, meshes })
+        Some(Self { armature, meshes })
     }
+}
+
+/// Digest of an object ID and the blocks it owns, without its own transform.
+fn untransformed_digest(file: &Blend<'_>, old: u64) -> Option<ba_scene_graph::H> {
+    let object = file.get(old)?;
+    let mut bytes = object.bytes().to_vec();
+    for name in ["loc", "dloc", "rot", "drot", "quat", "dquat", "rotAxis", "drotAxis",
+        "rotAngle", "drotAngle", "scale", "dscale", "size", "dsize", "rotmode"]
+    {
+        if let Some(field) = object.field(name) {
+            let start = field.offset() - object.offset();
+            bytes.get_mut(start..start + field.bytes().len())?.fill(0);
+        }
+    }
+    let mut hash = blake3::Hasher::new();
+    super::hash_block(&mut hash, file.id_block_meta(old)?, &bytes);
+    for (block, payload) in file.owned_data(old) {
+        super::hash_block(&mut hash, block, payload);
+    }
+    Some(*hash.finalize().as_bytes())
 }
 
 struct SkinOutput {

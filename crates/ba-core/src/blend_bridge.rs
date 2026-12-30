@@ -1107,7 +1107,8 @@ fn sidecar_cannot_change_a_hidden_shared_user_or_child() -> Result<()> {
 
 #[derive(Default)]
 pub struct EvalCache(std::sync::Mutex<EvalCacheInner>, GeometryCache, AuthoredCages, rigs::SkinPrograms,
-                     particles::playback::Cache, rigid::Playback, std::sync::atomic::AtomicBool);
+                     particles::playback::Cache, rigid::Playback, std::sync::atomic::AtomicBool,
+                     ba_blend::mesh::DecodedMeshes, eval_plan::ActionCache);
 
 impl EvalCache {
     /// Whether an evaluation through this cache looked up a file outside the document.
@@ -1316,6 +1317,7 @@ impl EvalCache {
         // patching the next edit. The decoded working cages are expendable.
         self.1.reclaim();
         *self.2.0.lock().unwrap_or_else(|e| e.into_inner()) = AuthoredCageEntries::default();
+        self.7.clear();
     }
 
     pub(crate) fn can_reuse_static_snapshot(&self, plan_rev: u64, snapshot: &Snapshot) -> bool {
@@ -1787,7 +1789,7 @@ impl EvalCache {
         let world = if let Some(world) = blend.object_world(object) {
             world
         } else {
-            let current = keyframes_changed.then(|| eval_plan::ActionInputs::read(blend));
+            let current = keyframes_changed.then(|| self.8.read(blend));
             let inputs = current.as_ref().map_or(
                 (plan.cached_actions.as_slice(), plan.cached_stacks.as_ref()),
                 |inputs| (inputs.actions.as_slice(), &inputs.stacks),
@@ -1849,7 +1851,7 @@ impl EvalCache {
             return Ok(None);
         };
         let frame = last.base_scene.frame as f32 + last.base_scene.subframe;
-        let updated_inputs = keyframes_changed.then(|| eval_plan::ActionInputs::read(blend));
+        let updated_inputs = keyframes_changed.then(|| self.8.read(blend));
         let inputs = updated_inputs.as_ref().map_or(
             (plan.cached_actions.as_slice(), plan.cached_stacks.as_ref()),
             |inputs| (inputs.actions.as_slice(), &inputs.stacks),
@@ -1928,8 +1930,8 @@ impl EvalCache {
             ..Default::default()
         })?);
         if let Some(inputs) = updated_inputs {
-            plan.cached_actions = Arc::new(inputs.actions);
-            plan.cached_stacks = Arc::new(inputs.stacks);
+            plan.cached_actions = inputs.actions;
+            plan.cached_stacks = inputs.stacks;
         }
         for ancestor in static_ancestors.into_values() {
             eval_plan::remember_dynamic_pose(plan, ancestor, false);
@@ -2091,7 +2093,7 @@ impl EvalCache {
         {
             return Ok(None);
         }
-        let updated_inputs = (!keyframes.is_empty()).then(|| eval_plan::ActionInputs::read(blend));
+        let updated_inputs = (!keyframes.is_empty()).then(|| self.8.read(blend));
         let inputs = updated_inputs.as_ref().map_or(
             (plan.cached_actions.as_slice(), plan.cached_stacks.as_ref()),
             |inputs| (inputs.actions.as_slice(), &inputs.stacks),
@@ -2726,8 +2728,8 @@ impl EvalCache {
             eval_plan::remember_dynamic_pose(plan, object, true);
         }
         if let Some(inputs) = updated_inputs {
-            plan.cached_actions = Arc::new(inputs.actions);
-            plan.cached_stacks = Arc::new(inputs.stacks);
+            plan.cached_actions = inputs.actions;
+            plan.cached_stacks = inputs.stacks;
         }
         if has_evaluated_geometry {
             plan.all_plain_meshes = false;
@@ -3069,6 +3071,9 @@ impl EvalCache {
                 .map(|p| (Arc::clone(&p.cached_actions), Arc::clone(&p.cached_stacks)));
         }
         None
+    }
+    pub(crate) fn actions(&self, blend: &Blend<'_>) -> eval_plan::ActionInputs {
+        self.8.read(blend)
     }
 }
 
@@ -3863,11 +3868,7 @@ fn hash_skins(skins: &HashMap<u64, graph::MeshArray<[f32; 3]>>, poses: &HashMap<
         hasher.update(&key.to_le_bytes());
         let points = &skins[&key];
         hasher.update(&(points.len() as u64).to_le_bytes());
-        for point in points {
-            for value in point {
-                hasher.update(&value.to_bits().to_le_bytes());
-            }
-        }
+        hash_bytes(&mut hasher, bytemuck::cast_slice(points.as_slice()));
     }
     let mut keys: Vec<_> = poses.keys().copied().collect();
     keys.sort_unstable();
@@ -3994,11 +3995,7 @@ fn dep_state_hash(
     }
     if let Some(skin) = skins.get(&old) {
         hasher.update(&(skin.len() as u64).to_le_bytes());
-        for point in skin {
-            for value in point {
-                hasher.update(&value.to_bits().to_le_bytes());
-            }
-        }
+        hash_bytes(hasher, bytemuck::cast_slice(skin.as_slice()));
     } else {
         hasher.update(&0u64.to_le_bytes());
     }
@@ -5166,7 +5163,7 @@ fn lower_impl(
     cache: Option<(&EvalCache, Option<u64>)>,
     previous_pose: Option<&Snapshot>,
 ) -> Result<LoweredScene> {
-    let _meshes = blend.share_meshes();
+    let _meshes = blend.share_meshes_with(cache.map(|(cache, _)| &cache.7));
     let rigid_playback = cache.and_then(|(cache, revision)| revision.map(|rev| (&cache.5, rev)));
     let physics_programs = cache.and_then(|(cache, revision)|
         revision.map(|rev| (rev, cache.3.physics(blend.evaluation()))));
@@ -5247,8 +5244,10 @@ fn lower_impl(
     let frame = scene.frame as f32 + scene.subframe;
     let world_animated = world_is_animated(blend);
     let mut objects: Vec<_> = blend.objects().collect();
-    let action_inputs = collect_cache.then(|| eval_plan::ActionInputs::read(blend));
-    let actions = action_inputs.as_ref().map(|inputs| (inputs.actions.as_slice(), &inputs.stacks));
+    let action_inputs = collect_cache.then(|| cache.map_or_else(
+        || eval_plan::ActionInputs::read(blend), |(cache, _)| cache.8.read(blend),
+    ));
+    let actions = action_inputs.as_ref().map(|inputs| (inputs.actions.as_slice(), inputs.stacks.as_ref()));
     let influences = animation::sample_with_actions(blend, &mut objects, frame, &mut warnings, actions);
     eval::boolean::bind_linked_materials(blend,dir,&mut objects);
     let rigs::Sample {

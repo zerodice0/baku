@@ -362,9 +362,10 @@ fn all_modifier_targets(blend: &Blend<'_>, o: &Object) -> Vec<u64> {
 }
 
 /// Shared, ordered action inputs for sampling and dependency classification.
-pub(super) struct ActionInputs {
-    pub actions: Vec<ba_blend::rig::Action>,
-    pub stacks: ba_anim::fmodifier::Stacks,
+#[derive(Clone)]
+pub(crate) struct ActionInputs {
+    pub actions: Arc<Vec<ba_blend::rig::Action>>,
+    pub stacks: Arc<ba_anim::fmodifier::Stacks>,
 }
 
 impl ActionInputs {
@@ -372,7 +373,26 @@ impl ActionInputs {
         let mut actions: Vec<_> = blend.actions().collect();
         actions.sort_unstable_by_key(|a| a.old);
         let stacks = ba_anim::fmodifier::stacks(blend, &actions);
-        Self { actions, stacks }
+        Self { actions: Arc::new(actions), stacks: Arc::new(stacks) }
+    }
+}
+
+/// The last decoded actions, with the revision of every action ID they came from.
+#[derive(Default)]
+pub(super) struct ActionCache(std::sync::Mutex<Option<(Vec<(u64, u64)>, ActionInputs)>>);
+
+impl ActionCache {
+    pub(super) fn read(&self, blend: &Blend<'_>) -> ActionInputs {
+        let revisions: Option<Vec<_>> = blend.ids("AC")
+            .map(|id| Some((id.old(), blend.id_revision(id.old())?))).collect();
+        let Some(revisions) = revisions else { return ActionInputs::read(blend); };
+        let mut last = self.0.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some((_, inputs)) = last.as_ref().filter(|(read, _)| *read == revisions) {
+            return inputs.clone();
+        }
+        let inputs = ActionInputs::read(blend);
+        *last = Some((revisions, inputs.clone()));
+        inputs
     }
 }
 
@@ -419,8 +439,7 @@ impl DependencyPlan {
         let active_camera_old = source.map_or(0, |s| s.ptr("camera"));
         let world_old = source.map_or(0, |s| s.ptr("world"));
 
-        let cached_actions = Arc::new(inputs.actions);
-        let cached_stacks = Arc::new(inputs.stacks);
+        let ActionInputs { actions: cached_actions, stacks: cached_stacks } = inputs;
 
         // Collect ONLY IDs with `adt` that can actually emit channel patches!
         // Object transforms are sampled separately; only patched channels need a payload edit.
@@ -887,7 +906,7 @@ impl DependencyPlan {
             }
         }
         let build_cage = |(data, geom_id): (u64, Id)| {
-            let base_mesh = blend.mesh_read(data).ok()?;
+            let base_mesh = blend.mesh_shared(data).ok()?;
             let prepared_shapes = shapes::PreparedShapes::build(blend, &base_mesh).ok().flatten();
             let default_color = blend.get(data).and_then(|raw| {
                 let render = raw.string("default_color_attribute");
@@ -3225,6 +3244,75 @@ mod tests {
                 assert!((after[2] - before[2] - z).abs() < 1e-5);
             }
             assert_matches_uncached(&eng, &["Cube", "Bone Child"], "same-frame pose edit");
+        }
+    }
+
+    /// Every edit starts from the skins, meshes and actions the last evaluation kept.
+    #[test]
+    fn edits_to_a_rigged_scene_match_a_fresh_open() {
+        let mut eng = factory();
+        let cube = eng.find(Kind::Object, "Cube").unwrap();
+        let source = eng.ptr(cube, "data").unwrap().unwrap();
+        let data = eng.create(Kind::Armature, "Rig").unwrap();
+        let rig = eng.create_object("Rig", Some(data)).unwrap();
+        eng.create_bone(data, "Bone", [0.; 3], [0., 1., 0.], None).unwrap();
+        eng.create_bone(data, "Tip", [0., 1., 0.], [0., 2., 1.], None).unwrap();
+        eng.ensure_object_pose(rig).unwrap();
+        let bone = eng.find_pose_bone(rig, "Bone").unwrap();
+        eng.keyframes_insert(rig, "pose.bones[\"Tip\"].location",
+            &[(1., vec![0.; 3]), (10., vec![0., 2., 1.])]).unwrap();
+        let parent = eng.create_object("Parent", None).unwrap();
+        let names = ["Weighted", "Envelope", "Child"];
+        let mut objects = Vec::new();
+        for name in names {
+            let mesh = eng.copy_id(source).unwrap();
+            let object = eng.create_object(name, Some(mesh)).unwrap();
+            eng.vertex_group_assign(object, "Bone", &[], &[0.75; 8], 0).unwrap();
+            eng.vertex_group_assign(object, "Tip", &[], &[0.25; 8], 0).unwrap();
+            let skin = eng.create_modifier(object, "ARMATURE", "Skin").unwrap();
+            eng.set_ptr(skin, "object", Some(rig)).unwrap();
+            eng.set_bool(skin, "use_bone_envelopes", name == "Envelope").unwrap();
+            if name != "Weighted" {
+                eng.set_ptr(object, "parent", Some(parent)).unwrap();
+            }
+            objects.push(object);
+        }
+        let material = eng.create(Kind::Material, "Paint").unwrap();
+        eng.append_material(objects[0], material).unwrap();
+        eng.depsgraph_update().unwrap();
+        type Edit = Box<dyn Fn(&mut NativeEngine, f32)>;
+        let (weighted, envelope, child) = (objects[0], objects[1], objects[2]);
+        let edits: Vec<(&str, Edit)> = vec![
+            ("move weighted", Box::new(move |e, t| e.set_vec(weighted, "location", &[t, 0., 0.]).unwrap())),
+            ("turn envelope", Box::new(move |e, t| e.set_vec(envelope, "rotation_euler", &[0., t, 0.]).unwrap())),
+            ("scale child", Box::new(move |e, t| e.set_vec(child, "scale", &[1. + t, 1., 1.]).unwrap())),
+            ("move parent", Box::new(move |e, t| e.set_vec(parent, "location", &[0., t, t]).unwrap())),
+            ("move rig", Box::new(move |e, t| e.set_vec(rig, "location", &[t, t, 0.]).unwrap())),
+            ("pose", Box::new(move |e, t| e.set_vec(bone, "location", &[0., 0., t]).unwrap())),
+            ("frame", Box::new(|e, t| { e.frame_set((t * 8.) as i32).unwrap(); })),
+            ("material", Box::new(move |e, t| e.set_vec(material, "diffuse_color", &[t, 0., 0., 1.]).unwrap())),
+            ("weights", Box::new(move |e, t| {
+                e.vertex_group_assign(weighted, "Tip", &[0, 1, 2], &[t; 3], 0).unwrap();
+            })),
+            ("group name", Box::new(move |e, t| {
+                let mesh = e.ptr(child, "data").unwrap().unwrap();
+                e.set_str(mesh, "name", &format!("Renamed{t}")).unwrap();
+                e.vertex_group_assign(child, &format!("Extra{t}"), &[0], &[1.], 0).unwrap();
+            })),
+        ];
+        let all = |eng: &NativeEngine| names.map(|name| {
+            let id = eng.object_entity_id(name).unwrap();
+            let mesh = crate::dom::eval::evaluated_mesh(&eng.snapshot(), id).unwrap();
+            mesh.positions.iter().map(|p| p.map(f32::to_bits)).collect::<Vec<_>>()
+        });
+        for round in 1..4 {
+            for (label, edit) in &edits {
+                edit(&mut eng, round as f32 * 0.25);
+                eng.depsgraph_update().unwrap();
+                assert_matches_uncached(&eng, &names, label);
+                let fresh = NativeEngine::from_bytes(eng.exact_save()).unwrap();
+                assert_eq!(all(&eng), all(&fresh), "{label} round {round}");
+            }
         }
     }
 
