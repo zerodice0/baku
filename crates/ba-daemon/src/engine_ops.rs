@@ -3798,6 +3798,14 @@ fn tick_engine(
     push_lp(&mut out, &status_blob);
     if maintenance {
         out.push(u8::from(xr_running && eng.engine.screen_editor_attached()));
+        out.push(u8::from(crate::renderer::local_worker_active()));
+        for (armed, limit) in [
+            (eng.reclaim_heap_when_idle, crate::actor::RECLAIM_IDLE),
+            (eng.reclaim_caches_when_idle, crate::actor::RECLAIM_CACHES_IDLE),
+        ] {
+            let idle_ns = if armed { limit.as_nanos() as u64 } else { 0 };
+            out.extend_from_slice(&idle_ns.to_le_bytes());
+        }
     }
     Ok(out)
 }

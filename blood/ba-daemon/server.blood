@@ -7,30 +7,81 @@ namespace ba_daemon
 // slowloris client never blocks any other client, and accept NEVER touches
 // ctx_mark_work (P-BH-6).
 
-/// Accept loop thread entry (`THREAD_ACCEPT`).
-/// `arg` is `listen_fd` encoded as `u64`.
-/// Exits cleanly when `ctx_is_shutdown(ctx)` or when the watcher rebinds and
-/// replaces `ctx.listen_fd_atomic`.
+/// The startup thread, then the file watcher, then teardown own listener swaps
+/// in sequence. The stop socket remains readable (EOF) until that acceptor exits.
+pub fn server_install_accept(ctx: DaemonCtx, listen_fd: i32) -> bool needs { Os } {
+    let .Some((read_fd, stop_fd)) = os_socketpair() else { return false }
+    let args = Os.box_new()
+    let w = BinWriter.with_capacity(8u64)
+    w.write_i32(listen_fd)
+    w.write_i32(read_fd)
+    if args == 0u64 || Os.box_set(args, BinWriter.into_vec(move w)) != 0 {
+        if args != 0u64 { Os.box_release(args) }
+        Os.close_fd(read_fd)
+        Os.close_fd(stop_fd)
+        return false
+    }
+
+    // The new acceptor cannot see a stale listening fd; failed spawns leave
+    // the old fd and acceptor untouched.
+    Os.mutex_lock(ctx.park_mtx)
+    let handle = Os.thread_spawn(THREAD_ACCEPT, args, 0i32)
+    if handle == 0u64 {
+        Os.mutex_unlock(ctx.park_mtx)
+        Os.box_release(args)
+        Os.close_fd(read_fd)
+        Os.close_fd(stop_fd)
+        return false
+    }
+    let old_fd = ctx_get_listen_fd(ctx)
+    ctx_set_listen_fd(ctx, listen_fd)
+    Os.mutex_unlock(ctx.park_mtx)
+    server_swap_accept(ctx, handle, stop_fd.to_u64(), old_fd)
+    true
+}
+
+priv fn server_swap_accept(ctx: DaemonCtx, handle: u64, stop_fd: u64, old_fd: i32) needs { Os } {
+    let old_stop = Os.atomic_swap(ctx.accept_stop_fd_atomic, stop_fd)
+    let old_handle = Os.atomic_swap(ctx.accept_handle_atomic, handle)
+    if old_stop != NO_FD_U64 { Os.close_fd(old_stop.to_i32()) }
+    if old_handle != 0u64 { let _ = Os.thread_join(old_handle) }
+    if old_fd >= 0i32 { Os.close_fd(old_fd) }
+}
+
+pub fn server_stop_accept(ctx: DaemonCtx) needs { Os } {
+    let fd = ctx_get_listen_fd(ctx)
+    ctx_set_listen_fd(ctx, -1i32)
+    server_swap_accept(ctx, 0u64, NO_FD_U64, fd)
+}
+
+/// Accept until shutdown or listener replacement signals this thread's stop fd.
 pub fn server_accept_thread(arg: u64) needs { Os, ba_bridge.Bridge, std.sys.Stdio } {
+    let raw = os_box_get(arg)
+    Os.box_release(arg)
+    let listen_fd = std.bytes.load_i32_le(raw, 0u64)
+    let stop_fd = std.bytes.load_i32_le(raw, 4u64)
     let ctx = ctx_load()
-    let listen_fd = arg.to_i32()
-    if listen_fd < 0 {
-        return
-    }
 
-    // Hold off accepting until startup finishes (including CKPT_RESUMED).
-    while Os.global_get(GSLOT_STARTUP_READY) == 0u64 && !ctx_is_shutdown(ctx) && ctx_get_listen_fd(ctx) == listen_fd {
-        Os.sleep_ms(5u64)
-    }
+    // Startup holds threads_mtx until CKPT_RESUMED; install holds park_mtx
+    // until the new fd is published.
+    Os.mutex_lock(ctx.threads_mtx)
+    Os.mutex_unlock(ctx.threads_mtx)
+    Os.mutex_lock(ctx.park_mtx)
+    Os.mutex_unlock(ctx.park_mtx)
 
+    let fds: [i32; 2] = [stop_fd, listen_fd]
+    let events: [i16; 2] = [OS_POLLIN, OS_POLLIN]
+    let ready: [i16; 2] = [0i16, 0i16]
     while !ctx_is_shutdown(ctx) && ctx_get_listen_fd(ctx) == listen_fd {
-        let prc = Os.poll_read(listen_fd, 100i32)
-        if ctx_is_shutdown(ctx) || ctx_get_listen_fd(ctx) != listen_fd {
+        let prc = Os.poll_many(fds, events, mut ready, 2u32, -1i32)
+        if ctx_is_shutdown(ctx) || ctx_get_listen_fd(ctx) != listen_fd || ready[0] != 0i16 {
             break
         }
-        if prc < 0 {
-            Os.sleep_ms(5u64)
-            continue
+        if prc < 0 || ready[1] == OS_POLLERR {
+            std.sys.Stdio.eprintln("ba-daemon: accept wait failed (errno ${Os.last_errno()})")
+            Os.atomic_store(ctx.shutdown, 1u64)
+            ctx_wake_actor(ctx)
+            break
         }
         if prc == 0 {
             continue
@@ -51,7 +102,7 @@ pub fn server_accept_thread(arg: u64) needs { Os, ba_bridge.Bridge, std.sys.Stdi
                 Os.sleep_ms(5u64)
                 break
             }
-            if ctx_is_shutdown(ctx) {
+            if ctx_is_shutdown(ctx) || ctx_get_listen_fd(ctx) != listen_fd {
                 Os.close_fd(client_fd)
                 break
             }
@@ -93,6 +144,7 @@ pub fn server_accept_thread(arg: u64) needs { Os, ba_bridge.Bridge, std.sys.Stdi
             }
         }
     }
+    Os.close_fd(stop_fd)
 }
 
 /// Per-connection thread entry (`THREAD_CONN`).

@@ -54,18 +54,25 @@ mod platform {
 
         fn add(&mut self, path: &Path) -> rustix::io::Result<()> {
             let path = std::path::absolute(path).map_err(|_| Errno::INVAL)?;
-            let mask = WatchFlags::ONLYDIR | WatchFlags::CREATE | WatchFlags::DELETE
-                | WatchFlags::MOVED_FROM | WatchFlags::MOVED_TO | WatchFlags::ATTRIB
-                | WatchFlags::CLOSE_WRITE | WatchFlags::DELETE_SELF | WatchFlags::MOVE_SELF;
+            let self_mask = WatchFlags::ONLYDIR | WatchFlags::MASK_ADD
+                | WatchFlags::DELETE_SELF | WatchFlags::MOVE_SELF;
+            let children = WatchFlags::CREATE | WatchFlags::DELETE | WatchFlags::MOVED_FROM
+                | WatchFlags::MOVED_TO | WatchFlags::ATTRIB | WatchFlags::CLOSE_WRITE;
             let mut watching = false;
             for child in path.ancestors() {
                 let (Some(parent), Some(name)) = (child.parent(), child.file_name()) else {
                     break;
                 };
+                // Only the closest existing directory needs child events. At
+                // higher levels, watch the directory's own removal or rename
+                // without waking for unrelated siblings (e.g. writes in /).
+                let mask = if watching { self_mask } else { self_mask | children };
                 match inotify::add_watch(&self.fd, parent, mask) {
                     Ok(wd) => {
-                        watching = true;
-                        self.names.push((wd, name.to_owned()));
+                        if !watching {
+                            self.names.push((wd, name.to_owned()));
+                            watching = true;
+                        }
                     }
                     // A missing directory can be created, and a directory above an
                     // existing watch can be moved with the watched inode still alive.
@@ -150,7 +157,168 @@ mod platform {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
+mod platform {
+    use super::*;
+    use rustix::{
+        event::kqueue::{Event, EventFilter, EventFlags, VnodeEvents, kevent, kqueue},
+        fd::OwnedFd,
+        io::{Errno, FdFlags, fcntl_setfd},
+    };
+    use std::{
+        collections::HashMap,
+        fs::{File, Metadata, OpenOptions},
+        io::{ErrorKind, Read},
+        os::unix::{
+            fs::{FileTypeExt, MetadataExt, OpenOptionsExt},
+            io::AsRawFd,
+            net::UnixStream,
+        },
+        path::Path,
+        ptr,
+    };
+
+    pub(super) type Stop = UnixStream;
+
+    // The kqueue must be dropped before the vnode descriptors it watches.
+    struct Files {
+        queue: OwnedFd,
+        _watched: Vec<File>,
+    }
+
+    impl Files {
+        fn new(paths: &[PathBuf], stop: &UnixStream) -> std::io::Result<Self> {
+            let queue = kqueue()?;
+            fcntl_setfd(&queue, FdFlags::CLOEXEC)?;
+            let mut watched = Vec::new();
+            let mut changes = vec![Event::new(
+                EventFilter::Read(stop.as_raw_fd()),
+                EventFlags::ADD,
+                ptr::null_mut(),
+            )];
+            let mut nodes = HashMap::<PathBuf, (File, VnodeEvents)>::new();
+            let self_flags = VnodeEvents::DELETE | VnodeEvents::RENAME | VnodeEvents::REVOKE;
+            let write_flags = VnodeEvents::WRITE | VnodeEvents::EXTEND | VnodeEvents::ATTRIBUTES;
+            for path in paths {
+                let path = std::path::absolute(path)?;
+                let target = path.canonicalize().ok().filter(|target| *target != path);
+                for file in std::iter::once(path.as_path()).chain(target.as_deref()) {
+                    // Watch the vnode for in-place config writes, and ancestors
+                    // for replacements or re-creation of a missing path.
+                    let mut nearest_parent = true;
+                    for ancestor in file.ancestors() {
+                        let flags = if nearest_parent || ancestor == file {
+                            self_flags | write_flags
+                        } else {
+                            self_flags
+                        };
+                        if let Some((_, registered)) = nodes.get_mut(ancestor) {
+                            *registered |= flags;
+                        } else {
+                            let fd = match OpenOptions::new().read(true)
+                                .custom_flags(libc::O_EVTONLY).open(ancestor)
+                            {
+                                Ok(fd) => fd,
+                                Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                                Err(_) if ancestor == file && file.metadata()
+                                    .is_ok_and(|meta| meta.file_type().is_socket()) =>
+                                {
+                                    // Some filesystems refuse opens on socket vnodes.
+                                    // Their parent still reports unlink and rename.
+                                    continue;
+                                }
+                                Err(e) => return Err(e),
+                            };
+                            nodes.insert(ancestor.to_owned(), (fd, flags));
+                        }
+                        if ancestor != file {
+                            nearest_parent = false;
+                        }
+                    }
+                }
+            }
+            for (fd, flags) in nodes.into_values() {
+                changes.push(Event::new(
+                    EventFilter::Vnode { vnode: fd.as_raw_fd(), flags },
+                    EventFlags::ADD | EventFlags::CLEAR,
+                    ptr::null_mut(),
+                ));
+                watched.push(fd);
+            }
+            let mut no_events: [Event; 0] = [];
+            // SAFETY: both the owned vnodes and the borrowed stop socket outlive the queue.
+            unsafe { kevent(&queue, &changes, &mut no_events, Some(Duration::ZERO)) }?;
+            Ok(Self { queue, _watched: watched })
+        }
+
+        fn wait(&self, stop: &UnixStream, retry: bool) -> rustix::io::Result<bool> {
+            let mut event = [Event::new(
+                EventFilter::Read(stop.as_raw_fd()), EventFlags::empty(), ptr::null_mut(),
+            )];
+            loop {
+                // SAFETY: the registered descriptors are still open.
+                match unsafe { kevent(&self.queue, &[], &mut event, retry.then_some(RETRY)) } {
+                    Ok(0) => return Ok(true),
+                    Ok(_) if event[0].flags().contains(EventFlags::ERROR) => return Err(Errno::IO),
+                    Ok(_) => return Ok(!matches!(event[0].filter(), EventFilter::Read(_))),
+                    Err(Errno::INTR) => continue,
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+    }
+
+    fn stamp(path: &Path) -> [Option<(u64, u64, i64, i64, i64, i64)>; 2] {
+        fn id(meta: Metadata) -> (u64, u64, i64, i64, i64, i64) {
+            (meta.dev(), meta.ino(), meta.mtime(), meta.mtime_nsec(), meta.ctime(), meta.ctime_nsec())
+        }
+        let link = path.symlink_metadata().ok();
+        let target = if link.as_ref().is_some_and(|meta| meta.is_symlink()) {
+            path.metadata().ok().map(id)
+        } else {
+            None
+        };
+        [link.map(id), target]
+    }
+
+    pub(super) fn spawn(
+        paths: &[PathBuf],
+        poll_always: bool,
+        mut check: impl FnMut() -> bool + Send + 'static,
+    ) -> std::io::Result<Watch> {
+        let (stop, mut signal) = UnixStream::pair()?;
+        signal.set_read_timeout(Some(RETRY))?;
+        let paths = paths.to_vec();
+        let thread = thread::Builder::new().name("ba-daemon-watch".into()).spawn(move || {
+            let mut previous = Vec::new();
+            let mut retry = false;
+            loop {
+                let files = (!poll_always).then(|| Files::new(&paths, &signal).ok()).flatten();
+                let current: Vec<_> = paths.iter().map(|p| stamp(p)).collect();
+                if retry || files.is_none() || current != previous {
+                    retry = !check();
+                    previous = current;
+                }
+                if let Some(files) = files {
+                    match files.wait(&signal, retry) {
+                        Ok(true) => continue,
+                        Ok(false) => break,
+                        Err(_) => {}
+                    }
+                }
+                match signal.read(&mut [0]) {
+                    Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut
+                        | ErrorKind::Interrupted) => {}
+                    _ => break,
+                }
+                retry = true;
+            }
+        })?;
+        Ok(Watch { stop, thread })
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 mod platform {
     use super::*;
     use std::sync::mpsc;

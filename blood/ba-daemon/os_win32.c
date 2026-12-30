@@ -384,6 +384,19 @@ uint32_t ba_os_getpid(void) {
  * ------------------------------------------------------------------------- */
 
 static _Atomic int32_t g_stop_sig = 0;
+static HANDLE g_control_event;
+
+void ba_os_control_wake(void) {
+    (void)SetEvent(g_control_event);
+}
+
+int32_t ba_os_control_wait(void) {
+    if (WaitForSingleObject(g_control_event, INFINITE) == WAIT_OBJECT_0) {
+        return 0;
+    }
+    ba_os_set_errno(win_err_to_errno(GetLastError()));
+    return -1;
+}
 
 static BOOL WINAPI win_ctrl_handler(DWORD ctrl_type) {
     int32_t sig = 0;
@@ -404,13 +417,21 @@ static BOOL WINAPI win_ctrl_handler(DWORD ctrl_type) {
     (void)atomic_compare_exchange_strong_explicit(
         &g_stop_sig, &expected, sig, memory_order_seq_cst, memory_order_relaxed
     );
+    ba_os_control_wake();
     return TRUE;
 }
 
 int32_t ba_os_install_signals(void) {
     atomic_store_explicit(&g_stop_sig, 0, memory_order_seq_cst);
-    if (!SetConsoleCtrlHandler(win_ctrl_handler, TRUE)) {
+    g_control_event = CreateEventW(NULL, FALSE, FALSE, NULL);
+    if (!g_control_event) {
         ba_os_set_errno(win_err_to_errno(GetLastError()));
+        return -1;
+    }
+    if (!SetConsoleCtrlHandler(win_ctrl_handler, TRUE)) {
+        const DWORD err = GetLastError();
+        CloseHandle(g_control_event);
+        ba_os_set_errno(win_err_to_errno(err));
         return -1;
     }
     return 0;

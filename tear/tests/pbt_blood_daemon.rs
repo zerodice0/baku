@@ -153,12 +153,12 @@ impl Bins {
     }
 }
 
-/// Short `/tmp/bh-XXXXXX` directory so `AF_UNIX` `sun_path` stays under macOS's 104-byte limit.
+/// Use the caller's short temporary directory so `AF_UNIX` fits macOS's 104-byte limit.
 fn short_tempdir() -> tempfile::TempDir {
     tempfile::Builder::new()
         .prefix("bh-")
-        .tempdir_in("/tmp")
-        .expect("create short /tmp/bh-* tempdir")
+        .tempdir()
+        .expect("create short bh-* tempdir")
 }
 
 struct DaemonProc {
@@ -380,6 +380,31 @@ fn rpc_call(sock: &Path, token: Option<&str>, cmd: &str, params: Value) -> io::R
     Response::read(&mut stream, &mut |_| {})
         .map_err(io::Error::other)?
         .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "daemon closed connection"))
+}
+
+/// The fork retains this one-shot watch transport alongside typed BKU1 and
+/// the standard, persistent `Response`-enveloped command socket.
+fn assert_raw_set_frame(id: &str, sock: &Path, token: &str, session: &str, frame: i32) {
+    let mut stream = UnixStream::connect(sock).unwrap_or_else(|e| panic!("{id}: connect: {e}"));
+    stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    stream.set_write_timeout(Some(Duration::from_secs(10))).unwrap();
+    let mut req = Request::new("scene.set_frame", json!({"session": session, "frame": frame}));
+    req.token = Some(token.to_owned());
+    write_frame(&mut stream, &req).unwrap_or_else(|e| panic!("{id}: send raw set-frame: {e}"));
+    let reply = loop {
+        let msg: Value = read_frame(&mut stream)
+            .unwrap_or_else(|e| panic!("{id}: read raw set-frame: {e}"))
+            .unwrap_or_else(|| panic!("{id}: EOF before raw set-frame reply"));
+        if msg["idle"] != true {
+            break msg;
+        }
+    };
+    assert_eq!(reply["frame"], frame, "{id}: raw set-frame reply: {reply}");
+    assert!(reply.get("ok").is_none(), "{id}: unexpected command envelope: {reply}");
+    assert!(reply.get("error").is_none(), "{id}: raw set-frame failed: {reply}");
+    let eof = read_frame::<_, Value>(&mut stream)
+        .unwrap_or_else(|e| panic!("{id}: wait for one-shot connection to close: {e}"));
+    assert_eq!(eof, None, "{id}: raw set-frame did not close its connection");
 }
 
 fn rpc_ok(id: &str, sock: &Path, token: Option<&str>, cmd: &str, params: Value) -> Value {
@@ -4448,17 +4473,65 @@ fn p_bd_23_bku2_invalid_args_anim_op_and_perf_dump() {
     );
 }
 
-/// P-BD-24: `BKU1` `SetFrame` and `AnimKeysList` succeed while removed unwrapped
-/// framed `session_rpc` calls are rejected with standard `Response` envelopes,
-/// `SIGTERM` cancels a running `daemon.selftest` job promptly and exits cleanly (A-8), and
-/// `--socket` inside a `0755` user-owned directory leaves that directory `0755` (K-14).
+/// P-BD-24: BKU1 and the fork's one-shot session calls work independently of
+/// standard command validation. SIGTERM cancels a running selftest promptly (A-8),
+/// and binding within an existing folder preserves its permissions (K-14).
 #[test]
 fn p_bd_24_bku1_session_calls_sigterm_cancel_and_sock_dir_mode() {
-    use std::os::unix::fs::PermissionsExt;
-
-    let Some(bins) = Bins::require_blood("P-BD-24", false, false) else {
+    let Some(bins) = Bins::require_blood("P-BD-24", false, true) else {
         return;
     };
+    for daemon in [&bins.blood_daemon, &bins.rust_daemon] {
+        check_bku1_session_calls_sigterm_cancel_and_sock_dir_mode(daemon);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn idle_blood_actor_blocks_until_the_next_command() {
+    let Some(bins) = Bins::require_blood("idle actor", false, false) else {
+        return;
+    };
+    let tmp = short_tempdir();
+    let rt = tmp.path().join("rt");
+    let sock = rt.join("d.sock");
+    let d = DaemonProc::start(
+        "idle actor",
+        &bins.blood_daemon,
+        &rt,
+        &tmp.path().join("cfg"),
+        &sock,
+        "idle-actor",
+        &["--idle-shutdown", "0"],
+        &[],
+        "d",
+    );
+    let query = || rpc_ok("idle actor", &sock, None, "anim.keys.list", json!({}));
+    assert_eq!(query()["schema"], "baku.anim-timeline/1");
+
+    // /proc/<pid>/status counts the actor (main thread), not the background
+    // workers. Let the post-command cache reclamation deadline pass first;
+    // the old actor continues waking every 200 ms after that.
+    let switches = || -> u64 {
+        fs::read_to_string(format!("/proc/{}/status", d.pid))
+            .unwrap()
+            .lines()
+            .find_map(|line| line.strip_prefix("voluntary_ctxt_switches:"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap()
+    };
+    thread::sleep(Duration::from_millis(1500));
+    let before = switches();
+    thread::sleep(Duration::from_millis(1100));
+    let wakes = switches() - before;
+    assert!(wakes <= 2, "idle actor blocked and woke {wakes} times");
+    assert_eq!(query()["schema"], "baku.anim-timeline/1");
+}
+
+fn check_bku1_session_calls_sigterm_cancel_and_sock_dir_mode(daemon: &Path) {
+    use std::os::unix::fs::PermissionsExt;
     let tmp = short_tempdir();
     let rt = tmp.path().join("rt");
     let cfg = tmp.path().join("cfg");
@@ -4471,7 +4544,7 @@ fn p_bd_24_bku1_session_calls_sigterm_cancel_and_sock_dir_mode() {
 
     let mut d = DaemonProc::start(
         "P-BD-24",
-        &bins.blood_daemon,
+        daemon,
         &rt,
         &cfg,
         &sock,
@@ -4492,8 +4565,14 @@ fn p_bd_24_bku1_session_calls_sigterm_cancel_and_sock_dir_mode() {
         "P-BD-24a: expected sock_dir mode 0755 preserved, got {mode:04o}"
     );
 
-    // (b) BKU1 SetFrame and AnimKeysList succeed, and removed unwrapped framed
-    //     session_rpc calls return standard Response-enveloped errors.
+    assert_eq!(
+        fs::metadata(&sock).unwrap().permissions().mode() & 0o777,
+        0o600,
+        "P-BD-24a: socket itself must be private"
+    );
+
+    // (b) BKU1 and the one-shot session route succeed. The standard command
+    //     still rejects a session parameter using the Response envelope.
     {
         use ba_ui_rpc::binary::{Call, Response as BinResponse};
         let sf = bku1_call_frame(
@@ -4531,23 +4610,7 @@ fn p_bd_24_bku1_session_calls_sigterm_cancel_and_sock_dir_mode() {
         );
     }
 
-    let bad_sf = rpc_call(
-        &sock,
-        Some(tok),
-        "scene.set_frame",
-        json!({"session": session, "frame": 7}),
-    )
-    .expect("P-BD-24b: framed scene.set_frame transport");
-    assert!(
-        !bad_sf.ok,
-        "P-BD-24b: expected scene.set_frame rejected: {bad_sf:?}"
-    );
-    assert_eq!(
-        bad_sf.error.as_ref().map(|e| e.code),
-        Some(ba_protocol::ErrorCode::UnknownCommand),
-        "P-BD-24b: unexpected scene.set_frame error: {:?}",
-        bad_sf.error
-    );
+    assert_raw_set_frame("P-BD-24b", &sock, tok, session, 8);
 
     let bad_kl = rpc_call(
         &sock,
@@ -4606,7 +4669,8 @@ fn p_bd_24_bku1_session_calls_sigterm_cancel_and_sock_dir_mode() {
     let elapsed = t0.elapsed();
     assert!(
         exit_st.success() && elapsed < Duration::from_secs(8),
-        "P-BD-24c: expected prompt clean exit on SIGTERM, got status={exit_st} elapsed={elapsed:?}"
+        "P-BD-24c ({}): expected prompt clean exit on SIGTERM, got status={exit_st} elapsed={elapsed:?}",
+        daemon.display(),
     );
     let diag_path = ba_supervisor::logs_dir(&rt).join(format!("{session}.diag.json"));
     let diag_raw = fs::read_to_string(&diag_path).expect("P-BD-24c: read diag.json");
@@ -5397,10 +5461,10 @@ fn p_bd_27_r2_cross_compat_playback_and_restore_invariants() {
 /// 1-keyframe camera `location`/`rotation_euler` fcurves and calling
 /// `anim.keys.list` as a standard CLI/MCP command returns a valid
 /// `Response`-enveloped `baku.anim-timeline/1` reply, keeps the socket open for
-/// subsequent commands, rejects unknown params (including removed `params.session`)
-/// with `VALIDATION_ERROR`, rejects removed framed `scene.set_frame` with
-/// `UNKNOWN_COMMAND`, serves `BKU1` `Call::AnimKeysList` with the same `Camera`
-/// track, and leaves the daemon alive and responsive with the same PID.
+/// subsequent commands, rejects unknown params (including `params.session`)
+/// with `VALIDATION_ERROR`, preserves one-shot `scene.set_frame`, serves
+/// `BKU1` `Call::AnimKeysList` with the same `Camera` track, and leaves the
+/// daemon alive and responsive with the same PID.
 #[test]
 fn p_bd_28_anim_keys_list_command_and_watch_parity() {
     let Some(bins) = Bins::require_blood("P-BD-28", true, true) else {
@@ -5420,7 +5484,7 @@ fn p_bd_28_anim_keys_list_command_and_watch_parity() {
     let blend = tmp.path().join("one_key_cam.blend");
     fs::write(
         &script,
-        "use baku\n\npub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {\n    let _ = s.box(\"Hero\", 0.9, 0.9, 0.9)?\n    s.shot(baku.Shot {\n        frame: 0u32,\n        name: \"MainCam\",\n        camera: baku.camera(42.0).at(0.0, -4.6, 1.65).look_at(0.0, 0.0, 0.85),\n    })?\n}\n",
+        "use baku\n\npub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {\n    let _ = s.box(\"Hero\", 0.9, 0.9, 0.9)?\n    s.shot(baku.Shot {\n        frame: 0u32,\n        name: \"MainCam\",\n        camera: baku.camera(42.0).at(0.0, -4.6, 1.65).look_at(0.0, 0.0, 0.85).glide(),\n    })?\n}\n",
     )
     .expect("P-BD-28: write make_cam.blood");
 
@@ -5620,9 +5684,8 @@ fn p_bd_28_anim_keys_list_command_and_watch_parity() {
             bad.error
         );
 
-        // (e) Removed unwrapped session_rpc params/commands are rejected with
-        //     standard Response envelopes; BKU1 Call::AnimKeysList is the sole
-        //     typed session-scoped timeline RPC.
+        // (e) Standard command validation is independent of the fork's
+        //     one-shot frame setter and the typed BKU1 timeline call.
         let bad_sess = rpc_call(
             &sock,
             Some(tok),
@@ -5641,23 +5704,7 @@ fn p_bd_28_anim_keys_list_command_and_watch_parity() {
             bad_sess.error
         );
 
-        let bad_sf = rpc_call(
-            &sock,
-            Some(tok),
-            "scene.set_frame",
-            json!({"session": session, "frame": 1}),
-        )
-        .unwrap_or_else(|e| panic!("P-BD-28 ({label}): scene.set_frame transport error: {e}"));
-        assert!(
-            !bad_sf.ok,
-            "P-BD-28 ({label}): expected unknown command for scene.set_frame, got {bad_sf:?}"
-        );
-        assert_eq!(
-            bad_sf.error.as_ref().map(|e| e.code),
-            Some(ba_protocol::ErrorCode::UnknownCommand),
-            "P-BD-28 ({label}): unexpected error for scene.set_frame: {:?}",
-            bad_sf.error
-        );
+        assert_raw_set_frame(&format!("P-BD-28 ({label})"), &sock, tok, &session, 1);
 
         {
             use ba_ui_rpc::binary::{Call, Response as BinResponse};

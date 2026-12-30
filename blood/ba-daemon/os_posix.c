@@ -223,15 +223,55 @@ uint32_t ba_os_getpid(void) {
  * ========================================================================= */
 
 static volatile sig_atomic_t g_stop_sig = 0;
+/* Set up before registering the handlers; these CLOEXEC fds live until exit. */
+static int g_control_pipe[2] = {-1, -1};
+
+void ba_os_control_wake(void) {
+    const int saved = errno;
+    const uint8_t byte = 1;
+    while (write(g_control_pipe[1], &byte, 1) < 0 && errno == EINTR) {}
+    /* EAGAIN means there is already a wake pending. */
+    errno = saved;
+}
+
+int32_t ba_os_control_wait(void) {
+    struct pollfd pfd = { .fd = g_control_pipe[0], .events = POLLIN };
+    int rc;
+    do {
+        rc = poll(&pfd, 1, -1);
+    } while (rc < 0 && errno == EINTR);
+    if (rc < 0) {
+        ba_os_set_errno(errno);
+        return -1;
+    }
+    uint8_t buf[64];
+    while (read(pfd.fd, buf, sizeof(buf)) > 0) {}
+    return 0;
+}
 
 static void os_handle_stop(int sig) {
     if (g_stop_sig == 0) {
         g_stop_sig = (sig_atomic_t)sig;
     }
+    ba_os_control_wake();
 }
 
 int32_t ba_os_install_signals(void) {
     g_stop_sig = 0;
+    if (pipe(g_control_pipe) < 0) {
+        ba_os_set_errno(errno);
+        return -1;
+    }
+    for (size_t i = 0; i < 2; i++) {
+        const int fd = g_control_pipe[i];
+        if (fcntl(fd, F_SETFD, FD_CLOEXEC) < 0 || fcntl(fd, F_SETFL, O_NONBLOCK) < 0) {
+            const int saved = errno;
+            close(g_control_pipe[0]);
+            close(g_control_pipe[1]);
+            ba_os_set_errno(saved);
+            return -1;
+        }
+    }
 
     struct sigaction ign;
     memset(&ign, 0, sizeof(ign));

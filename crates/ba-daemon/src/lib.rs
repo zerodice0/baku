@@ -143,20 +143,27 @@ fn socket_bind_error(path: &Path, error: std::io::Error) -> String {
     }
 }
 
+fn create_private_dirs(path: &Path) -> std::io::Result<()> {
+    let mut dirs = std::fs::DirBuilder::new();
+    dirs.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        dirs.mode(0o700);
+    }
+    dirs.create(path)
+}
+
 /// Bind the session's socket. The caller holds the session's life lock, which makes it the owner
-/// of the path: whatever a gone daemon left there is removed. On Unix the socket and its folder
-/// are made owner-only (0700 / 0600); on Windows the per-user runtime folder's ACL is the outer
-/// layer and the session token is the authorization check.
+/// of the path: whatever a gone daemon left there is removed. On Unix newly created folders
+/// and the socket are owner-only (0700 / 0600); existing folders keep their permissions.
+/// On Windows the per-user runtime folder's ACL is the outer layer and the session token is
+/// the authorization check.
 fn bind_socket(path: &Path) -> Result<(transport::Listener, (u64, u64)), String> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
-        std::fs::create_dir_all(parent).map_err(|e| runtime_dir_error("create", parent, e))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
-        }
+        create_private_dirs(parent).map_err(|e| runtime_dir_error("create", parent, e))?;
     }
     match std::fs::remove_file(path) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
@@ -836,12 +843,47 @@ pub(crate) fn write_daemon_diag(
     }
 }
 
+#[cfg(unix)]
+struct StopSignals {
+    handle: signal_hook::iterator::Handle,
+    worker: Option<thread::JoinHandle<()>>,
+}
+
+#[cfg(unix)]
+impl StopSignals {
+    fn spawn(shared: Arc<Shared>, wake: mpsc::Sender<ActorMsg>) -> std::io::Result<Self> {
+        use signal_hook::consts::signal::{SIGHUP, SIGINT, SIGTERM};
+        let mut signals = signal_hook::iterator::Signals::new([SIGINT, SIGTERM, SIGHUP])?;
+        let handle = signals.handle();
+        let worker = thread::Builder::new().name("ba-daemon-signal".into()).spawn(move || {
+            if signals.forever().next().is_some() {
+                shared.stop_requested.store(true, Ordering::SeqCst);
+                server::cancel_running_work(&shared);
+                let _ = wake.send(ActorMsg::Wake);
+            }
+        })?;
+        Ok(Self { handle, worker: Some(worker) })
+    }
+}
+
+#[cfg(unix)]
+impl Drop for StopSignals {
+    fn drop(&mut self) {
+        self.handle.close();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
 fn serve_in_runtime(
     opts: ServerOptions,
     park_on_idle: bool,
     local_gpu: bool,
     setup: impl FnOnce(&Path),
 ) -> Result<(), String> {
+    create_private_dirs(&opts.runtime_root)
+        .map_err(|e| runtime_dir_error("create", &opts.runtime_root, e))?;
     install_build_identity();
     ba_core::perf_ring::global().configure(
         ba_core::perf_ring::PerfRole::Daemon,
@@ -979,12 +1021,6 @@ fn serve_in_runtime(
     if restore.is_some() {
         ba_supervisor::parking::resumed(&opts.runtime_root, &opts.session_id)?;
     }
-    println!("READY {}", socket_path.display());
-    // A CLI's default session is started for the request that follows, mostly a
-    // script. The work overlaps that request's arrival instead of following it.
-    if park_on_idle {
-        ba_commands::native_script_ops::prewarm();
-    }
     let session_id = opts.session_id.clone();
     // The task system's wake rule "a job I named ended" (config `tasks`, read as it is then).
     let (tasks_root, tasks_session) = (opts.runtime_root.clone(), session_id.clone());
@@ -1021,6 +1057,15 @@ fn serve_in_runtime(
 
     let (tx, rx) = mpsc::channel::<ActorMsg>();
     let _ = shared.actor_wake.set(tx.clone());
+    #[cfg(unix)]
+    let signals = StopSignals::spawn(shared.clone(), tx.clone())
+        .map_err(|e| format!("cannot install daemon signal handling: {e}"))?;
+    println!("READY {}", socket_path.display());
+    // A CLI's default session is started for the request that follows, mostly a
+    // script. The work overlaps that request's arrival instead of following it.
+    if park_on_idle {
+        ba_commands::native_script_ops::prewarm();
+    }
     let accept_shared = Arc::clone(&shared);
     let accept_tx = tx.clone();
     let accept_opts = Arc::new(opts.clone());
@@ -1055,6 +1100,8 @@ fn serve_in_runtime(
         park_on_idle,
         &mut diagnostics,
     );
+    #[cfg(unix)]
+    drop(signals);
     diagnostics.finish(result.is_ok());
 
     drop(permit);
