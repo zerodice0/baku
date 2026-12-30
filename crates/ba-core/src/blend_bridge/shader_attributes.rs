@@ -1085,7 +1085,7 @@ pub(in crate::blend_bridge) fn stage_evaluated(
                 }
                 if let Some(mesh) = decoded.get(&o.data) {
                     classify_uvs(mesh, &wanted_scan, &mut present, &mut auxiliary);
-                } else if let Ok(mesh) = file.mesh(o.data) {
+                } else if let Ok(mesh) = file.mesh_read(o.data) {
                     classify_uvs(&mesh, &wanted_scan, &mut present, &mut auxiliary);
                 }
             }

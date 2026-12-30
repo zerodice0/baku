@@ -48,7 +48,8 @@ pub(super) fn shared(blend: &Blend<'_>, olds: impl Iterator<Item = u64>) -> Hash
     let mut left = WINDOW_BYTES;
     let olds: Vec<_> = olds.take_while(|&old| {
         let bytes = decoded_bytes(blend, old);
-        let fits = bytes <= left;
+        // One mesh over the window is still cheaper to hold than to decode again.
+        let fits = bytes <= left || left == WINDOW_BYTES;
         left = left.saturating_sub(bytes);
         fits
     }).collect();

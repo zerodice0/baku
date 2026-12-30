@@ -757,7 +757,7 @@ impl RawAttr<'_> {
 }
 
 /// Decoded columns an open [`MeshScope`] may keep; the rest are decoded again.
-const KEPT_BYTES: usize = 512 << 20;
+const KEPT_BYTES: usize = 2 << 30;
 
 #[derive(Default)]
 pub(crate) struct KeptMeshes(Mutex<Kept>);

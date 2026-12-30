@@ -206,40 +206,82 @@ fn compute_vertex_normals(
     face_offsets: &[i32],
     face_normals: &[[f32; 3]],
 ) -> Vec<[f32; 3]> {
+    let term = |face: usize, verts: &[i32], i: usize| {
+        let p = positions[verts[i] as usize];
+        let prev = positions[verts[(i + verts.len() - 1) % verts.len()] as usize];
+        let next = positions[verts[(i + 1) % verts.len()] as usize];
+        let angle = corner_angle(dot(normalize(sub(prev, p)), normalize(sub(next, p))));
+        face_normals[face].map(|value| value * angle)
+    };
+    let finish = |index: usize, sum: Option<[f32; 3]>| {
+        let normal = normalize(sum.unwrap_or(positions[index]));
+        if dot(normal, normal) > 0. { normal } else { [0., 0., 1.] }
+    };
+    if corner_verts.len() >= 1 << 16 && face_offsets[0] == 0 {
+        use rayon::prelude::*;
+        const NONE: u32 = u32::MAX;
+        let faces = face_offsets.len() - 1;
+        let (terms, (heads, next)) = rayon::join(
+            || {
+                let mut terms = vec![[0f32; 3]; corner_verts.len()];
+                let mut rest = terms.as_mut_slice();
+                let runs: Vec<_> = (0..faces).step_by(4096).map(|first| {
+                    let last = (first + 4096).min(faces);
+                    let count = (face_offsets[last] - face_offsets[first]) as usize;
+                    let (run, tail) = std::mem::take(&mut rest).split_at_mut(count);
+                    rest = tail;
+                    (first..last, run)
+                }).collect();
+                runs.into_par_iter().for_each(|(range, out)| {
+                    let mut out = out.iter_mut();
+                    for face in range {
+                        let verts = &corner_verts[face_offsets[face] as usize..face_offsets[face + 1] as usize];
+                        for i in 0..verts.len() {
+                            *out.next().unwrap() = term(face, verts, i);
+                        }
+                    }
+                });
+                terms
+            },
+            || {
+                // Built from the last corner back, so each vertex adds its
+                // corners in ascending order, as the serial sum does.
+                let mut heads = vec![NONE; positions.len()];
+                let mut next = vec![NONE; corner_verts.len()];
+                let used = face_offsets[faces] as usize;
+                for (corner, &vertex) in corner_verts[..used].iter().enumerate().rev() {
+                    next[corner] = std::mem::replace(&mut heads[vertex as usize], corner as u32);
+                }
+                (heads, next)
+            },
+        );
+        return heads.into_par_iter().enumerate().map(|(index, head)| {
+            let mut sum = [0f32; 3];
+            let mut corner = head;
+            while corner != NONE {
+                for (sum, value) in sum.iter_mut().zip(terms[corner as usize]) {
+                    *sum += value;
+                }
+                corner = next[corner as usize];
+            }
+            finish(index, (head != NONE).then_some(sum))
+        }).collect();
+    }
     let mut sums = vec![[0f32; 3]; positions.len()];
     let mut used = vec![false; positions.len()];
     for (face, pair) in face_offsets.windows(2).enumerate() {
-        let start = pair[0] as usize;
-        let end = pair[1] as usize;
-        let verts = &corner_verts[start..end];
-        let normal = face_normals[face];
+        let verts = &corner_verts[pair[0] as usize..pair[1] as usize];
         for (i, &vertex) in verts.iter().enumerate() {
-            let index = vertex as usize;
-            let p = positions[index];
-            let prev = positions[verts[(i + verts.len() - 1) % verts.len()] as usize];
-            let next = positions[verts[(i + 1) % verts.len()] as usize];
-            let angle = corner_angle(dot(normalize(sub(prev, p)), normalize(sub(next, p))));
-            used[index] = true;
-            for (sum, value) in sums[index].iter_mut().zip(normal) {
-                *sum += value * angle;
+            used[vertex as usize] = true;
+            for (sum, value) in sums[vertex as usize].iter_mut().zip(term(face, verts, i)) {
+                *sum += value;
             }
         }
     }
     sums.into_iter()
         .zip(used)
         .enumerate()
-        .map(|(index, (sum, used))| {
-            let normal = if used {
-                normalize(sum)
-            } else {
-                normalize(positions[index])
-            };
-            if dot(normal, normal) > 0. {
-                normal
-            } else {
-                [0., 0., 1.]
-            }
-        })
+        .map(|(index, (sum, used))| finish(index, used.then_some(sum)))
         .collect()
 }
 
@@ -1348,14 +1390,14 @@ fn lower_attributes(
     let _phase = crate::dom::modal_phase("mesh-triangulate-and-pack");
     let flat_normals = (any_flat && custom_corner.is_none() && custom_face.is_none()
         && custom_point.is_none()).then(|| faces().as_slice());
-    let pack = |range: std::ops::Range<usize>, capacity: usize| -> Result<TriangleRows> {
+    let pack = |range: std::ops::Range<usize>, capacity: usize, exact: bool| -> Result<TriangleRows> {
         let mut rows = TriangleRows {
             indices: Vec::with_capacity(capacity),
             uvs: Vec::new(),
             material: Vec::with_capacity(capacity),
             flags: Vec::with_capacity(capacity),
             normals: Vec::new(),
-            exact: true,
+            exact,
         };
         if has_uvs {
             rows.uvs.try_reserve_exact(capacity * 3)?;
@@ -1412,18 +1454,21 @@ fn lower_attributes(
         }
         Ok(rows)
     };
-    // Once one face gives up on exact clipping, so do all later faces. The
-    // runs cannot know that about each other: repeat such a mesh in order.
     let parallel = (face_count >= 2 * FACE_RUN).then(|| {
         use rayon::prelude::*;
-        let runs: Vec<_> = (0..face_count.div_ceil(FACE_RUN)).into_par_iter().map(|run| {
+        let pack_run = |run: usize, exact| {
             let range = run * FACE_RUN..face_count.min((run + 1) * FACE_RUN);
             let corners = (m.face_offsets[range.end] - m.face_offsets[range.start]) as usize;
             let capacity = corners.saturating_sub(2 * range.len());
-            pack(range, capacity)
-        }).collect();
-        if runs.iter().take_while(|run| run.is_ok()).flatten().any(|run| !run.exact) {
-            return Ok(None);
+            pack(range, capacity, exact)
+        };
+        let count = face_count.div_ceil(FACE_RUN);
+        let mut runs: Vec<_> = (0..count).into_par_iter().map(|run| pack_run(run, true)).collect();
+        // Once one face gives up on exact clipping, so do all later faces. The
+        // runs cannot know that about each other: repeat the later ones.
+        if let Some(first) = runs.iter().take_while(|run| run.is_ok()).flatten().position(|run| !run.exact) {
+            runs.truncate(first + 1);
+            runs.par_extend((first + 1..count).into_par_iter().map(|run| pack_run(run, false)));
         }
         let runs = runs.into_iter().collect::<Result<Vec<_>>>()?;
         let ((indices, uvs), (normals, (material, flags))) = rayon::join(
@@ -1433,12 +1478,12 @@ fn lower_attributes(
                 || (joined(&runs, |run| &run.material), joined(&runs, |run| &run.flags)),
             ),
         );
-        Ok::<_, anyhow::Error>(Some(TriangleRows { indices, uvs, material, flags, normals, exact: true }))
-    }).transpose()?.flatten();
+        Ok::<_, anyhow::Error>(TriangleRows { indices, uvs, material, flags, normals, exact: true })
+    }).transpose()?;
     let TriangleRows { indices, uvs, material: tri_material, flags: tri_flags, normals: corner_normal_values, .. } =
         match parallel {
             Some(rows) => rows,
-            None => pack(0..face_count, triangle_capacity)?,
+            None => pack(0..face_count, triangle_capacity, true)?,
         };
 
     let normals = if corner_normals {

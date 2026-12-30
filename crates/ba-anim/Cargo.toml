@@ -15,4 +15,5 @@ flate2.workspace = true
 glam = "0.30"
 image.workspace = true
 libm = "0.2"
+rayon = "1.12"
 serde.workspace = true

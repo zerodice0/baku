@@ -33,9 +33,20 @@ use std::sync::Arc;
 pub(super) struct CachedDynMesh {
     pub base_mesh: Arc<BlendMesh>,
     pub prepared_shapes: Option<shapes::PreparedShapes>,
-    pub deform_topo: Option<geometry::DeformTopologyCache>,
+    /// Triangles of the smooth base mesh `topo` is built for.
+    base_indices: Option<graph::MeshArray<[u32; 3]>>,
+    topo: std::sync::OnceLock<Option<geometry::DeformTopologyCache>>,
     pub default_color: Option<String>,
     pub base_indices_hash: H,
+}
+
+impl CachedDynMesh {
+    /// Built by the first frame that deforms the mesh: opening a file needs none.
+    fn deform_topo(&self) -> Option<&geometry::DeformTopologyCache> {
+        self.topo.get_or_init(|| {
+            geometry::DeformTopologyCache::build(&self.base_mesh, self.base_indices.clone()?)
+        }).as_ref()
+    }
 }
 
 #[derive(Clone)]
@@ -886,26 +897,19 @@ impl DependencyPlan {
                 let active = raw.string("active_color_attribute");
                 (!active.is_empty()).then(|| active.to_owned())
             });
-            let (deform_topo, base_indices_hash) = if let Some(base_scene_mesh) =
+            let (base_indices, base_indices_hash) = if let Some(base_scene_mesh) =
                 scene.meshes.get(&geom_id)
             {
                 let ih = canonical_indices_hash(&base_scene_mesh.indices);
-                let topo = if base_scene_mesh.corner_normals {
-                    None
-                } else {
-                    geometry::DeformTopologyCache::build(
-                        &base_mesh,
-                        base_scene_mesh.indices.clone(),
-                    )
-                };
-                (topo, ih)
+                ((!base_scene_mesh.corner_normals).then(|| base_scene_mesh.indices.clone()), ih)
             } else {
                 (None, graph::NULL)
             };
             Some((data, CachedDynMesh {
                 base_mesh,
                 prepared_shapes,
-                deform_topo,
+                base_indices,
+                topo: Default::default(),
                 default_color,
                 base_indices_hash,
             }))
@@ -2126,7 +2130,7 @@ pub(super) fn lower_frame_incremental(
             if let Some((id, positions, Some(delta))) = plain_skin
                 && !any_generated_axis && !pointiness_geom_ids.contains(&id)
                 && let Some(cached_dm) = plan.dyn_mesh_cache.get(&mesh_old)
-                && let Some(deform_topo) = cached_dm.deform_topo.as_ref()
+                && let Some(deform_topo) = cached_dm.deform_topo()
                 && let Some(previous) = &previous_skin
                 && previous.indices == cached_dm.base_indices_hash
                 && previous.vertices as usize == positions.len()
@@ -2158,7 +2162,7 @@ pub(super) fn lower_frame_incremental(
             if (all_no_mods || plain_skin.is_some())
                 && !any_generated_axis
                 && let Some(cached_dm) = plan.dyn_mesh_cache.get(&mesh_old)
-                && let Some(deform_topo) = cached_dm.deform_topo.as_ref()
+                && let Some(deform_topo) = cached_dm.deform_topo()
                 && let Some(deformed_positions) = if let Some((_, positions, _)) = plain_skin {
                     previous_skin.as_ref()
                         .filter(|mesh| mesh.indices == cached_dm.base_indices_hash)

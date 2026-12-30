@@ -18,6 +18,7 @@ use ba_blend::{
     shape::{ShapeKeys, shape_keys},
 };
 use glam::{Mat4, Quat, Vec3};
+use rayon::prelude::*;
 use std::borrow::Cow;
 use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
@@ -157,9 +158,8 @@ pub struct Skin {
 }
 
 fn indices(src: &[i32]) -> Result<Vec<u32>> {
-    src.iter()
-        .map(|&x| u32::try_from(x).context("negative mesh index"))
-        .collect()
+    ensure!(src.iter().all(|&x| x >= 0), "negative mesh index");
+    Ok(src.iter().map(|&x| x as u32).collect())
 }
 
 /// Legacy files store the vertex group names on the Object (`Object.defbase`);
@@ -249,8 +249,7 @@ fn bone_weights(
                 .filter(|&i| pose.armature().bones[i].flag & (1 << 12) == 0)
         })
         .collect();
-    let mut weights = Vec::with_capacity(count);
-    for vertex in source {
+    let remap = |vertex: &Vec<(u32, f32)>| {
         let mut mapped = Vec::new();
         for &(group, w) in vertex {
             ensure!(w.is_finite() && w >= 0.0, "invalid vertex weight");
@@ -261,8 +260,13 @@ fn bone_weights(
                 mapped.push((i as u32, w));
             }
         }
-        weights.push(mapped);
-    }
+        Ok(mapped)
+    };
+    let mut weights = if source.len() >= 1 << 16 {
+        source.par_iter().map(remap).collect::<Result<Vec<_>>>()?
+    } else {
+        source.iter().map(remap).collect::<Result<Vec<_>>>()?
+    };
     weights.resize_with(count, Vec::new);
     Ok(weights)
 }
