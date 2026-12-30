@@ -11,6 +11,7 @@ use std::collections::BTreeMap;
 use std::mem::offset_of;
 use std::sync::{Arc, LazyLock};
 
+use cranelift_codegen::Context;
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::types::{F64, I8, I32, I64};
 use cranelift_codegen::ir::{
@@ -19,12 +20,12 @@ use cranelift_codegen::ir::{
 use cranelift_codegen::isa::{CallConv, OwnedTargetIsa};
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
-use cranelift_module::{Linkage, Module as _};
+use cranelift_module::{FuncId, Module as _};
 use rustc_hash::FxHashMap;
 
 use super::analysis::{self, Info};
 use super::helpers;
-use super::unit::{Back, Cell, Code, Doubt, Exit, FrameAt, Jit, LEFT, RETRY};
+use super::unit::{Back, Cell, Doubt, Exit, FrameAt, Jit, LEFT, RETRY};
 use crate::builtins::bytes::Elem;
 use crate::bytecode::FuncProto;
 use crate::object::{Kind, Obj};
@@ -334,13 +335,14 @@ pub(super) struct Comp<'a> {
 /// A function longer than this is compiled a loop at a time.
 const LARGE: usize = 500;
 
-/// Compiles the unit of `cell`, whose frame's locals are at `base`: its code, and how many slots it writes.
+/// Compiles the unit of `cell`, whose frame's locals are at `base`, up to what `work` does: the function, what it is
+/// declared as, and how many slots it writes.
 pub(super) unsafe fn compile(
     vm: &mut Vm,
-    ci: usize,
     cell: &Cell,
+    ci: usize,
     base: *const Slot,
-) -> Option<(Code, u32)> {
+) -> Option<(Context, FuncId, u32)> {
     let sizes = [
         Size {
             ops: 12_000,
@@ -364,7 +366,7 @@ unsafe fn attempt(
     cell: &Cell,
     base: *const Slot,
     size: Size,
-) -> Option<(Code, u32)> {
+) -> Option<(Context, FuncId, u32)> {
     let lay = layout()?;
     vm.jit.module()?;
     let mut taken = vm.jit.module.take()?;
@@ -421,19 +423,11 @@ unsafe fn attempt(
         ok.then_some(need)
     };
     let made = need.and_then(|need| {
-        let n = vm.jit.units + vm.jit.exits.len();
         let id = module
-            .declare_function(&format!("u{ci}_{n}"), Linkage::Local, &ctx.func.signature)
+            .declare_anonymous_function(&ctx.func.signature)
             .ok()?;
-        let made = module.define_function(id, &mut ctx);
-        debug_assert!(made.is_ok(), "{made:?}");
-        made.ok()?;
-        module.finalize_definitions().ok()?;
-        let p = module.get_finalized_function(id);
-        // The code follows `unit_signature`, which is `Code`'s.
-        let code = unsafe { std::mem::transmute::<*const u8, Code>(p) };
         vm.jit.exits.append(&mut exits);
-        Some((code, need as u32))
+        Some((ctx, id, need as u32))
     });
     vm.jit.module = Some(taken);
     made
