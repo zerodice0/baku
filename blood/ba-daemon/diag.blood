@@ -1,6 +1,6 @@
 namespace ba_daemon
 
-// Lightweight RSS diagnostics heartbeat and shutdown perf-ring flush
+// Activity-triggered RSS diagnostics and shutdown perf-ring flush
 // matching `crates/ba-daemon/src/lib.rs` (lines 748-776 and 982-1010).
 //
 // Zero JSON in Blood: `diag_write` sends the packed LE `RT_WRITE_DIAG` payload
@@ -40,35 +40,43 @@ pub fn diag_write(
     let _ = ba_bridge.Bridge.eng_runtime(ba_bridge.RT_WRITE_DIAG, payload)
 }
 
-/// Background RSS heartbeat thread (`THREAD_DIAG`).
-/// Polls `ctx.diag_stop` every 100 ms; every 10th tick (1 s), samples RSS,
-/// updates `ctx.peak_rss`, and writes a non-clean-exit diagnostics record.
+priv const DIAG_IDLE: u64 = 0
+priv const DIAG_STOP: u64 = 1
+priv const DIAG_SAMPLE: u64 = 2
+
+pub fn diag_request_sample(ctx: DaemonCtx) needs { Os } {
+    if Os.atomic_cas(ctx.diag_state, DIAG_IDLE, DIAG_SAMPLE) == 1 {
+        Os.control_wake()
+    }
+}
+
+pub fn diag_stop_thread(ctx: DaemonCtx) needs { Os } {
+    Os.atomic_store(ctx.diag_state, DIAG_STOP)
+    Os.control_wake()
+}
+
+/// Wait for either the signal handler's wake or an activity sample requested by the actor.
 pub fn diag_heartbeat_thread() needs { Os, ba_bridge.Bridge, std.sys.Stdio } {
     let ctx = ctx_load()
     let meta = ctx_get_meta(ctx)
     let pid = Os.getpid()
-    let ticks: u32 = 0u32
-    let last = os_rss_bytes()
-    while Os.atomic_load(ctx.diag_stop) == 0u64 {
-        Os.sleep_ms(100u64)
+    loop {
+        if Os.control_wait() != 0 {
+            lc_request_actor_stop(ctx)
+            break
+        }
+        if Os.atomic_load(ctx.diag_state) == DIAG_STOP {
+            break
+        }
         if Os.signal_received() != 0i32 {
             lc_request_actor_stop(ctx)
             break
         }
-        ticks = ticks + 1u32
-        if ticks < 10u32 {
-            continue
+        if Os.atomic_cas(ctx.diag_state, DIAG_SAMPLE, DIAG_IDLE) == 1 {
+            let rss = os_rss_bytes()
+            let peak = ctx_update_peak_rss(ctx, rss)
+            diag_write(meta.runtime_root, meta.session_id, pid, rss, peak, false)
         }
-        ticks = 0u32
-        let cur = os_rss_bytes()
-        if cur > 0u64 {
-            last = cur
-        }
-        let peak_now = ctx_update_peak_rss(ctx)
-        if last > peak_now {
-            peak_now = last
-        }
-        diag_write(meta.runtime_root, meta.session_id, pid, last, peak_now, false)
     }
 }
 

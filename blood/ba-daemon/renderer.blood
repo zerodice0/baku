@@ -24,6 +24,7 @@ const REND_REAP_GRACE_NS: u64 = 4000000000
 const REND_TERM_GRACE_NS: u64 = 200000000
 const REND_KILL_WAIT_NS: u64 = 5000000000
 const REND_REAP_POLL_MS: u64 = 5
+const REND_ACTIVE_POLL_NS: u64 = 200000000
 const REND_IO_TIMEOUT_MS: i32 = 60000
 const REND_IDLE_WRITE_TIMEOUT_MS: i32 = 5000
 const REND_I32_MAX_U32: u32 = 2147483647
@@ -128,6 +129,20 @@ priv fn rend_load_state(h: RendHandles) -> RendState needs { Os } {
 priv fn rend_save_state(h: RendHandles, st: RendState) needs { Os } {
     let packed = rend_encode_state(st)
     let _ = Os.box_set(h.state_box, packed)
+    let deadline = 0u64
+    if st.pid > 0i64 || !st.unreaped_pids.is_empty() {
+        deadline = std.perf.now_ns() + REND_ACTIVE_POLL_NS
+        if st.pid > 0i64 && st.is_idle && st.idle_timeout_ns > 0u64
+            && deadline > st.last_used_ns && deadline - st.last_used_ns > st.idle_timeout_ns {
+            deadline = st.last_used_ns + st.idle_timeout_ns
+        }
+    }
+    let previous = Os.global_get(GSLOT_RENDERER_DEADLINE)
+    Os.global_set(GSLOT_RENDERER_DEADLINE, deadline)
+    if deadline != 0u64 && (previous == 0u64 || deadline < previous)
+        && Os.global_get(GSLOT_CTX_BOX) != 0u64 {
+        ctx_wake_actor(ctx_load())
+    }
 }
 
 priv fn rend_set_err(msg: str) needs { Os } {

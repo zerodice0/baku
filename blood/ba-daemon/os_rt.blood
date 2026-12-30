@@ -138,6 +138,8 @@ pub extern service Os {
     fn is_regular_file(path: [u8]) -> i32 = "ba_os_is_regular_file";
     fn install_signals() -> i32 = "ba_os_install_signals";
     fn signal_received() -> i32 = "ba_os_signal_received";
+    fn control_wait() -> i32 = "ba_os_control_wait";
+    fn control_wake() = "ba_os_control_wake";
     fn close_inherited_fds() = "ba_os_close_inherited_fds";
     fn flush_stdout() = "ba_os_flush_stdout";
     fn dlopen_nodelete(path: [u8]) -> u64 = "ba_os_dlopen_nodelete";

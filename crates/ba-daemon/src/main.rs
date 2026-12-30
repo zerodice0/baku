@@ -260,11 +260,14 @@ fn main() {
     );
     let shader_cache = ba_supervisor::ShaderCache::resolve(&config, &opts.runtime_root);
     let size = config.shader_cache_size;
-    let failure = trim_shader_cache(&shader_cache, size).err();
-    let persistent = size > 0 && failure.is_none();
+    let mut persistent = false;
     ba_daemon::configure_idle_parking_allocator(park_on_idle);
     let served = ba_daemon::serve_with_gpu_mode(opts, park_on_idle, in_process_gpu, |scratch| {
         point_temp_at(scratch);
+        // The daemon has created its private runtime root. Do not let cache
+        // setup create it implicitly using the caller's umask.
+        let failure = trim_shader_cache(&shader_cache, size).err();
+        persistent = size > 0 && failure.is_none();
         configure_cache(&shader_cache, size, failure, scratch);
     });
     if persistent && let Err(error) = trim_shader_cache(&shader_cache, size) {

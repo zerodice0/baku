@@ -464,6 +464,11 @@ pub(crate) struct Running {
     pub since: Instant,
 }
 
+pub(crate) fn cancel_running_work(shared: &Shared) {
+    cmd_jobs::stop_all();
+    shared.queue.cancel_running();
+}
+
 /// The answer to a request a stopping daemon will not run.
 pub(crate) fn stopping_error() -> CommandError {
     CommandError::new(
@@ -1652,8 +1657,7 @@ fn control_plane(
                 "session.shutdown requested by {caller} (session={})",
                 shared.session_id
             ));
-            cmd_jobs::stop_all();
-            shared.queue.cancel_running();
+            cancel_running_work(shared);
             let _ = tx.send(ActorMsg::Wake);
             Ok(json!({"bye": true, "session_id": shared.session_id, "pid": std::process::id()}))
         }
@@ -2484,7 +2488,7 @@ mod tests {
         }
 
         // Pure-Blood admission routes anim.keys.list as a standard scene-plane
-        // command. The fork's other session calls still require the Rust daemon.
+        // command, distinct from the fork's one-shot session RPCs.
         let admit_raw = |req: &Request| {
             let bytes = serde_json::to_vec(req).unwrap();
             crate::engine_ops::eng_proto(crate::engine_ops::PROTO_LEGACY_ADMIT, &bytes).unwrap()
@@ -2518,12 +2522,9 @@ mod tests {
         ] {
             assert!(ba_protocol::watch::session_call(cmd));
             let reply = admit_raw(&Request::new(cmd, params));
-            assert_eq!(reply.rc, 1, "expected the Rust transport requirement for {cmd}");
-            let resp: Response = serde_json::from_slice(&reply.out).unwrap();
-            assert!(!resp.ok);
-            let error = resp.error.unwrap();
-            assert_eq!(error.code, ErrorCode::InvalidState, "{cmd}");
-            assert!(error.message.contains("requires the Rust daemon"), "{error:?}");
+            assert_eq!(reply.rc, 0, "expected one-shot session admission for {cmd}");
+            assert_eq!(reply.out[4], 6, "expected session RPC work kind for {cmd}");
+            assert!(reply.out.windows(b"session_rpc".len()).any(|w| w == b"session_rpc"), "{cmd}");
         }
     }
 }

@@ -38,6 +38,9 @@ priv struct ActorState {
     pub upgrade_reply_chan: u64,
     pub log_info: bool,
     pub xr_mirror_active: bool,
+    pub local_renderer_active: bool,
+    pub reclaim_heap_ns: u64,
+    pub reclaim_caches_ns: u64,
     pub plugins: PluginCache,
 }
 
@@ -319,6 +322,9 @@ priv fn actor_eng_tick(ctx: DaemonCtx, eng: u64, mut st: ActorState) needs { Os,
     let .Some(xr_mirror_active) = r.read_bool() else { return }
 
     st.xr_mirror_active = xr_mirror_active
+    if r.read_bool() is .Some(v) { st.local_renderer_active = v }
+    if r.read_u64() is .Some(v) { st.reclaim_heap_ns = v }
+    if r.read_u64() is .Some(v) { st.reclaim_caches_ns = v }
     Os.atomic_store(ctx.producer_gen, producer_gen)
     ctx_update_runtime_flags(ctx, has_idle, idle_secs, farm_enabled, tasks_enabled)
     actor_apply_base_flags(ctx, mut st, flags, false)
@@ -1105,12 +1111,61 @@ priv fn actor_should_idle_shutdown(ctx: DaemonCtx, opts: DaemonOptions) -> bool 
     if secs == 0u64 || !actor_is_idle(ctx) {
         return false
     }
-    let limit_ns = if secs > ACTOR_U64_MAX / ACTOR_NS_PER_SEC {
-        ACTOR_U64_MAX
-    } else {
-        secs * ACTOR_NS_PER_SEC
+    ctx_idle_elapsed_ns(ctx) >= actor_seconds_to_ns(secs)
+}
+
+priv fn actor_seconds_to_ns(secs: u64) -> u64 {
+    if secs > ACTOR_U64_MAX / ACTOR_NS_PER_SEC { ACTOR_U64_MAX }
+    else { secs * ACTOR_NS_PER_SEC }
+}
+
+priv fn actor_remaining_ns(limit: u64, elapsed: u64) -> u64 {
+    if elapsed >= limit { 0u64 } else { limit - elapsed }
+}
+
+priv fn actor_earlier(a: u64, b: u64) -> u64 {
+    if a <= b { a } else { b }
+}
+
+/// Match Rust `Actor::next_wake`: -1 blocks; zero means work is already due.
+/// Inbox producers enqueue before waking. The final in-flight request or UI
+/// subscriber, config watcher and signal thread also wake this same inbox.
+priv fn actor_wait_ms(ctx: DaemonCtx, opts: DaemonOptions, st: ActorState) -> i64 needs { Os } {
+    if !observe_is_empty() || ctx_is_shutdown(ctx) || ctx_is_stopping(ctx) || Os.signal_received() != 0i32 {
+        return 0i64
     }
-    ctx_idle_elapsed_ns(ctx) >= limit_ns
+    let wait = ACTOR_U64_MAX
+    if st.xr_mirror_active {
+        wait = 16000000u64
+    } else if st.local_renderer_active {
+        wait = 200000000u64
+    }
+    let renderer_deadline = Os.global_get(GSLOT_RENDERER_DEADLINE)
+    if renderer_deadline != 0u64 {
+        wait = actor_earlier(wait, actor_remaining_ns(renderer_deadline, std.perf.now_ns()))
+    }
+    if actor_is_idle(ctx) {
+        let elapsed = ctx_idle_elapsed_ns(ctx)
+        let idle_ns = actor_seconds_to_ns(actor_idle_limit_secs(ctx, opts))
+        if idle_ns != 0u64 {
+            wait = actor_earlier(wait, actor_remaining_ns(idle_ns, elapsed))
+        }
+        if ctx_unclaimed_remaining_ns(ctx) is .Some(lease) {
+            let since_work = actor_remaining_ns(ctx.lease_ns, elapsed)
+            let rem = if lease > since_work { lease } else { since_work }
+            wait = actor_earlier(wait, rem)
+        }
+        if st.reclaim_heap_ns != 0u64 {
+            wait = actor_earlier(wait, actor_remaining_ns(st.reclaim_heap_ns, elapsed))
+        }
+        if st.reclaim_caches_ns != 0u64 {
+            wait = actor_earlier(wait, actor_remaining_ns(st.reclaim_caches_ns, elapsed))
+        }
+    }
+    if wait == ACTOR_U64_MAX { return -1i64 }
+    // Round up to avoid a busy loop just before a fractional millisecond deadline.
+    let ms = wait / 1000000u64
+    (if wait % 1000000u64 == 0u64 { ms } else { ms + 1u64 }).to_i64()
 }
 
 priv fn actor_unclaimed_expired(ctx: DaemonCtx) -> bool needs { Os } {
@@ -1147,6 +1202,9 @@ pub fn actor_run(
         upgrade_reply_chan: 0u64,
         log_info: actor_log_info_enabled(opts),
         xr_mirror_active: false,
+        local_renderer_active: false,
+        reclaim_heap_ns: 0u64,
+        reclaim_caches_ns: 0u64,
         plugins: PluginCache.new(),
     }
 
@@ -1160,20 +1218,16 @@ pub fn actor_run(
     let handoff: u64 = 0u64
     let reason = "shutdown"
     let close_err = ""
+    let last_diag = std.perf.now_ns()
 
+    actor_eng_tick(ctx, eng, mut st)
     loop {
-        let wait_ms: i64 = if !observe_is_empty() { 0i64 }
-            else if st.xr_mirror_active { 16i64 }
-            else { 200i64 }
-        let ticked = false
+        let wait_ms = actor_wait_ms(ctx, opts, st)
         match os_chan_recv_timeout(ctx.actor_chan, wait_ms) {
             .Msg { tag, id, aux, data } => {
                 actor_handle_msg(ctx, eng, opts, mut st, tag, id, aux, data)
             },
-            .Empty => {
-                actor_eng_tick(ctx, eng, mut st)
-                ticked = true
-            },
+            .Empty => {},
             .Closed => {
                 reason = "all clients closed"
                 break
@@ -1220,11 +1274,14 @@ pub fn actor_run(
             break
         }
 
-        if !ticked {
-            actor_eng_tick(ctx, eng, mut st)
-        }
-
+        actor_eng_tick(ctx, eng, mut st)
         actor_serve_one_observer(ctx, eng)
+
+        let last_work = Os.atomic_load(ctx.last_work_ns)
+        if last_work > last_diag && last_work - last_diag >= ACTOR_NS_PER_SEC {
+            last_diag = last_work
+            diag_request_sample(ctx)
+        }
 
         if actor_unclaimed_expired(ctx) && ctx_begin_unclaimed_exit(ctx) {
             reason = "unclaimed: its start lease ended before its first operation"
