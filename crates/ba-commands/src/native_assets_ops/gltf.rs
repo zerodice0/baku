@@ -151,7 +151,7 @@ fn resource(uri: &str, load: &dyn Fn(&str) -> Result<Vec<u8>, String>) -> Result
 /// The attribute accessors this reader decodes must have the types glTF gives
 /// them: the accessor iterators assume it.
 pub(super) fn check_primitives(json: &Value) -> Result<(), String> {
-    let accessors = json["accessors"].as_array().cloned().unwrap_or_default();
+    let accessors = json["accessors"].as_array().map_or(&[][..], Vec::as_slice);
     let shape = |index: &Value, kinds: &[&str], components: &[u64], what: &str| {
         let Some(index) = index.as_u64() else {
             return Ok(());
@@ -194,7 +194,7 @@ pub(super) fn check_primitives(json: &Value) -> Result<(), String> {
 /// Every accessor must lie inside its view, and every view inside its buffer:
 /// the document validator checks indices, not byte ranges.
 pub(super) fn check_ranges(json: &Value, buffers: &[&[u8]]) -> Result<(), String> {
-    let list = |key: &str| json[key].as_array().cloned().unwrap_or_default();
+    let list = |key: &str| json[key].as_array().map_or(&[][..], Vec::as_slice);
     let number = |value: &Value| value.as_u64().unwrap_or(0);
     let views = list("bufferViews");
     for (index, view) in views.iter().enumerate() {
@@ -206,19 +206,20 @@ pub(super) fn check_ranges(json: &Value, buffers: &[&[u8]]) -> Result<(), String
             return Err(format!("bufferView {index} lies outside its buffer"));
         }
     }
-    let fits = |view: &Value, offset: u64, count: u64, size: u64, what: String| {
+    let fits = |view: &Value, offset: u64, count: u64, size: u64, index: usize, part: &str| {
+        let what = || format!("accessor {index}{part}");
         let view = view
             .as_u64()
             .and_then(|v| views.get(v as usize))
-            .ok_or_else(|| format!("{what} names a missing bufferView"))?;
+            .ok_or_else(|| format!("{} names a missing bufferView", what()))?;
         // The accessor iterators assume at least one element, each a whole stride.
         if count == 0 {
-            return Err(format!("{what} has no elements"));
+            return Err(format!("{} has no elements", what()));
         }
         let stride = match number(&view["byteStride"]) {
             0 => size,
             stride if stride < size => {
-                return Err(format!("{what} has a byteStride smaller than its elements"));
+                return Err(format!("{} has a byteStride smaller than its elements", what()));
             }
             stride => stride,
         };
@@ -227,7 +228,7 @@ pub(super) fn check_ranges(json: &Value, buffers: &[&[u8]]) -> Result<(), String
             .and_then(|span| span.checked_add(size))
             .and_then(|span| span.checked_add(offset));
         if needed.is_none_or(|needed| needed > number(&view["byteLength"])) {
-            return Err(format!("{what} lies outside its bufferView"));
+            return Err(format!("{} lies outside its bufferView", what()));
         }
         Ok(())
     };
@@ -253,7 +254,8 @@ pub(super) fn check_ranges(json: &Value, buffers: &[&[u8]]) -> Result<(), String
                 number(&accessor["byteOffset"]),
                 count,
                 size,
-                format!("accessor {index}"),
+                index,
+                "",
             )?;
         }
         if count == 0 {
@@ -272,14 +274,16 @@ pub(super) fn check_ranges(json: &Value, buffers: &[&[u8]]) -> Result<(), String
                 number(&sparse["indices"]["byteOffset"]),
                 n,
                 component(number(&sparse["indices"]["componentType"])),
-                format!("accessor {index} sparse indices"),
+                index,
+                " sparse indices",
             )?;
             fits(
                 &sparse["values"]["bufferView"],
                 number(&sparse["values"]["byteOffset"]),
                 n,
                 size,
-                format!("accessor {index} sparse values"),
+                index,
+                " sparse values",
             )?;
         }
     }
@@ -392,7 +396,7 @@ fn decode(
         &buffers.iter().map(Cow::as_ref).collect::<Vec<_>>(),
     )?;
     let root: gltf::json::Root =
-        serde_json::from_value(json.clone()).map_err(|e| format!("invalid glTF: {e}"))?;
+        serde::Deserialize::deserialize(&json).map_err(|e: serde_json::Error| format!("invalid glTF: {e}"))?;
     let validated = std::panic::catch_unwind(|| gltf::Document::from_json(root));
     let document = validated
         .map_err(|_| "invalid glTF: the document does not validate".to_string())?
@@ -1267,6 +1271,11 @@ fn decode(
                 }
             }
             any_uvs |= uvs.is_some();
+            mesh.face_offsets.reserve(triangles.len() + 1);
+            mesh.face_slots.reserve(triangles.len());
+            mesh.corners.reserve(triangles.len() * 3);
+            mesh.normals.reserve(triangles.len() * 3);
+            mesh.uvs.reserve(triangles.len() * 3);
             for &triangle in triangles.iter() {
                 if normals.is_none() {
                     unlit.push(mesh.face_count());
