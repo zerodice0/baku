@@ -2705,6 +2705,33 @@ impl NativeEngine {
         self.paths_collection_tree_objects(key, master_value)
     }
 
+    /// Whether `object` is among the scene's `objects`, without listing them.
+    pub fn scene_has_object(&self, scene: Handle, object: Handle) -> Result<bool> {
+        let value = self.value(scene)?;
+        if self.value(object)?.ty() != "Object" {
+            return Ok(false);
+        }
+        let master = value.ptr("master_collection");
+        if master == 0 {
+            return Ok(true);
+        }
+        let mut seen = HashSet::new();
+        let mut stack = vec![(scene.owner(), value, master)];
+        while let Some((owner, parent, old)) = stack.pop() {
+            if old == 0 || !seen.insert(old) {
+                continue;
+            }
+            let Some(collection) = parent.get(old) else { continue; };
+            let key = if parent.has_local_block(old) { Key::data(owner, old) } else { Key::id(old) };
+            let data = self.doc.collection_data(key, collection);
+            if !data.object_links(object.old()).is_empty() {
+                return Ok(true);
+            }
+            stack.extend(data.children.iter().map(|&(_, child)| (key.owner, collection, child)));
+        }
+        Ok(false)
+    }
+
     fn paths_collection_tree_objects(&self, key: Key, root: Value<'_>) -> Result<Vec<Handle>> {
         let data = self.doc.collection_data(key, root);
         if data.children.is_empty() && data.duplicate_links == 0 {
@@ -3021,6 +3048,38 @@ mod tests {
         assert!(engine.collection_items(collection, "objects")?.is_empty());
         assert_eq!(engine.collection_items(scene, "view_layers")?.len(), 1);
         assert_eq!(engine.resolve("C.view_layer")?, engine.view_layer()?);
+        Ok(())
+    }
+
+    #[test]
+    fn scene_membership_follows_nested_collections() -> Result<()> {
+        let mut engine = NativeEngine::new()?;
+        let scene = engine.active_scene()?;
+        let [outer, inner, apart] = ["Outer", "Inner", "Apart"]
+            .map(|name| engine.create(Kind::Collection, name).unwrap());
+        engine.link_child(scene, outer)?;
+        engine.link_child(outer, inner)?;
+        let direct = engine.create_object("Direct", None)?;
+        let nested = engine.create_unlinked_object("Nested", None)?;
+        let outside = engine.create_unlinked_object("Outside", None)?;
+        let loose = engine.create_unlinked_object("Loose", None)?;
+        engine.link_object(inner, nested)?;
+        engine.link_object(apart, outside)?;
+        let check = |engine: &NativeEngine| -> Result<()> {
+            let listed = engine.collection_items(scene, "objects")?;
+            for object in [direct, nested, outside, loose] {
+                assert_eq!(engine.scene_has_object(scene, object)?, listed.contains(&object));
+            }
+            Ok(())
+        };
+        check(&engine)?;
+        assert!(engine.scene_has_object(scene, nested)?);
+        assert!(!engine.scene_has_object(scene, outside)?);
+        engine.unlink_child(outer, inner)?;
+        engine.link_child(scene, apart)?;
+        check(&engine)?;
+        assert!(!engine.scene_has_object(scene, nested)?);
+        assert!(engine.scene_has_object(scene, outside)?);
         Ok(())
     }
 

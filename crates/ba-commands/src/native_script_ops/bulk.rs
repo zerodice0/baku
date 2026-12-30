@@ -326,8 +326,8 @@ fn mesh_read(run: &mut Run<'_>, args: &[HostValue]) -> Call<HostValue> {
     let in_scene = run
         .engine
         .active_scene()
-        .and_then(|scene| run.engine.collection_items(scene, "objects"))
-        .is_ok_and(|objects| objects.contains(&handle));
+        .and_then(|scene| run.engine.scene_has_object(scene, handle))
+        .unwrap_or(false);
     let modified = evaluated
         && in_scene
         && (shaped || !run.engine.modifiers(handle).map_err(failed)?.is_empty());
