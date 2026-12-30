@@ -498,10 +498,13 @@ fn a_packed_linked_object_survives_without_its_source_library() {
             return D.libraries.length;
         "#
         ));
-        assert!(
-            s.save(&epoch(&root, "external"))
-                .unwrap_err()
-                .contains("linked")
+        let external = epoch(&root, "external");
+        let meta = s.save(&external).unwrap();
+        s.ok("session.reset", json!({}));
+        s.restore(&external, &meta).unwrap();
+        assert_eq!(
+            s.run("const o=D.objects.get('Hero'); return [o.library.packed_file, o.data.vertices.length];"),
+            json!([null, 8])
         );
         s.ok("session.save", json!({"path":root.join("shot.blend")}));
         let packed=s.run("bpy.ops.file.make_paths_relative(); bpy.ops.file.pack_libraries(); return D.libraries[0].packed_file.size;");

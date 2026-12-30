@@ -151,9 +151,6 @@ fn save_into(
         let image = engine.value(image).map_err(|error| error.message)?;
         return Err(format!("checkpoint: image '{}' has unsaved pixels and cannot be parked", image.id_name()));
     }
-    if let Some(library) = engine.document().ids("LI").find(|library| library.ptr("packedfile") == 0) {
-        return Err(format!("checkpoint: linked library '{}' must be packed before parking", library.id_name()));
-    }
     if let Some(why) = super::snapshot::undigestible(engine.document()) {
         return Err(format!("checkpoint: {why}"));
     }
