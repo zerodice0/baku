@@ -160,6 +160,10 @@ impl<T: Clone> DerefMut for MeshArray<T> {
 }
 
 impl<T> MeshArray<T> {
+    pub(crate) fn unique_mut(&mut self) -> Option<&mut [T]> {
+        self.0.as_mut().and_then(Arc::get_mut).map(Vec::as_mut_slice)
+    }
+
     pub fn as_slice(&self) -> &[T] {
         self
     }

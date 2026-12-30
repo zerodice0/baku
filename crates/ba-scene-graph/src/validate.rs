@@ -4,13 +4,50 @@ use crate::{
     wire::{self, Codec, Entry},
     *,
 };
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use rayon::prelude::*;
+use std::{borrow::Cow, collections::{BTreeSet, HashMap, HashSet}, sync::Arc};
 
 type Block<'a> = (Entry, Option<&'a [u8]>, Option<&'a Slab>);
 type Blocks<'a> = HashMap<H, Block<'a>>;
 
+#[derive(Clone, Copy)]
+enum Source<'a, 'b> {
+    Blocks(&'b Blocks<'a>),
+    Pending(&'a HashMap<H, Arc<Slab>>),
+}
+
+impl<'a> Source<'a, '_> {
+    fn get(self, hash: &H) -> Option<Block<'a>> {
+        match self {
+            Self::Blocks(blocks) => blocks.get(hash).copied(),
+            Self::Pending(slabs) => slabs.get(hash).map(|s| (s.entry, None, Some(s.as_ref()))),
+        }
+    }
+
+    fn bounds(self) -> Result<(usize, u64), Error> {
+        fn check(len: usize, sizes: impl Iterator<Item = u64>) -> Result<(usize, u64), Error> {
+            if len > wire::MAX_ENTRIES { return Err(Error::Size); }
+            let total = sizes.into_iter().try_fold(0u64, |total, bytes| {
+                total.checked_add(bytes).filter(|&n| n <= wire::MAX_BYTES).ok_or(Error::Size)
+            })?;
+            Ok((len, total))
+        }
+        match self {
+            Self::Blocks(blocks) => check(blocks.len(), blocks.values().map(|(e, _, _)| e.byte_len)),
+            Self::Pending(slabs) => check(slabs.len(), slabs.values().map(|s| s.entry.byte_len)),
+        }
+    }
+}
+
 fn block_bytes(block: Block<'_>) -> &[u8] {
     block.1.unwrap_or_else(|| block.2.expect("in-process slab backing").bytes())
+}
+
+fn summary(block: Block<'_>, measure: impl FnOnce(&[u8]) -> u32) -> u32 {
+    match block.2 {
+        Some(slab) => slab.summary(measure),
+        None => measure(block_bytes(block)),
+    }
 }
 
 /// Borrowed view: no payload allocation and no self-referential pointers.
@@ -48,7 +85,7 @@ impl<'a> Validated<'a> {
         if large.iter().any(|job| !job.2) {
             return Err(Error::Digest);
         }
-        let (live, _) = check(root, &blocks, None, None, None, false)?;
+        let (live, _) = check(root, Source::Blocks(&blocks), None, None, None, false, false)?;
         require(live.len() == blocks.len(), "orphan slab")?;
         Ok(Self {
             revision,
@@ -72,7 +109,18 @@ pub(crate) fn reachable<'a>(
     slabs: impl Iterator<Item = &'a Slab>,
 ) -> Result<(HashSet<H>, Option<EntityEdges>), Error> {
     let blocks = slab_blocks(slabs);
-    check(root, &blocks, None, None, None, true)
+    check(root, Source::Blocks(&blocks), None, None, None, true, false)
+}
+
+pub(crate) fn reachable_pending(
+    root: H,
+    slabs: &HashMap<H, Arc<Slab>>,
+) -> Result<(HashSet<H>, Option<EntityEdges>), Error> {
+    let source = Source::Pending(slabs);
+    check(root, source, None, None, None, true, true)
+        // The workers inspect independent rows. Only the serial walk can
+        // decide which error takes precedence across dependent graph regions.
+        .or_else(|_| check(root, source, None, None, None, true, false))
 }
 
 #[derive(Clone, Debug, Default)]
@@ -82,9 +130,103 @@ pub(crate) struct EntityEdges {
     pub fixed_entities: im::HashSet<Id>,
     pub geometry_users: im::HashMap<Id, u32>,
     pub has_slot_overrides: bool,
-    pub mesh_slabs: im::HashMap<H, u32>,
+    pub mesh_slabs: MeshCounts,
     pub fixed_streams: im::HashSet<H>,
     pub asset_reads: im::HashSet<H>,
+}
+
+const MESH_SHARDS: usize = 64;
+
+#[derive(Clone, Debug)]
+pub(crate) enum MeshCounts {
+    Small(im::HashMap<H, u32>),
+    Sharded(Arc<[im::HashMap<H, u32>]>),
+}
+
+impl Default for MeshCounts {
+    fn default() -> Self { Self::Small(im::HashMap::new()) }
+}
+
+impl MeshCounts {
+    fn shard(h: &H) -> usize { usize::from(h[0]) % MESH_SHARDS }
+
+    fn new(counts: HashMap<H, u32>, parallel: bool) -> Self {
+        if !parallel || counts.len() < 4096 {
+            return Self::Small(counts.into_iter().collect());
+        }
+        let mut shards: [Vec<(H, u32)>; MESH_SHARDS] = std::array::from_fn(|_| Vec::new());
+        for (h, count) in counts { shards[Self::shard(&h)].push((h, count)); }
+        let tables: Vec<_> = shards.into_par_iter().map(|shard| shard.into_iter().collect()).collect();
+        Self::Sharded(tables.into())
+    }
+
+    fn table_mut(&mut self, h: &H) -> &mut im::HashMap<H, u32> {
+        match self {
+            Self::Small(table) => table,
+            Self::Sharded(shards) => &mut Arc::make_mut(shards)[Self::shard(h)],
+        }
+    }
+
+    pub(crate) fn contains_key(&self, h: &H) -> bool {
+        match self {
+            Self::Small(table) => table.contains_key(h),
+            Self::Sharded(shards) => shards[Self::shard(h)].contains_key(h),
+        }
+    }
+
+    pub(crate) fn get_mut(&mut self, h: &H) -> Option<&mut u32> { self.table_mut(h).get_mut(h) }
+    pub(crate) fn remove(&mut self, h: &H) { self.table_mut(h).remove(h); }
+    pub(crate) fn add(&mut self, h: H) { *self.table_mut(&h).entry(h).or_insert(0) += 1; }
+}
+
+#[derive(Default)]
+struct EdgeBuilder {
+    names: HashMap<H, u32>,
+    fixed_names: HashSet<H>,
+    fixed_entities: HashSet<Id>,
+    geometry_users: HashMap<Id, u32>,
+    has_slot_overrides: bool,
+    mesh_slabs: HashMap<H, u32>,
+    fixed_streams: HashSet<H>,
+    asset_reads: HashSet<H>,
+}
+
+impl EdgeBuilder {
+    fn merge(&mut self, other: Self) {
+        fn counts<K: Eq + std::hash::Hash>(dst: &mut HashMap<K, u32>, src: HashMap<K, u32>) {
+            for (key, count) in src { *dst.entry(key).or_insert(0) += count; }
+        }
+        counts(&mut self.names, other.names);
+        counts(&mut self.geometry_users, other.geometry_users);
+        counts(&mut self.mesh_slabs, other.mesh_slabs);
+        self.fixed_names.extend(other.fixed_names);
+        self.fixed_entities.extend(other.fixed_entities);
+        self.fixed_streams.extend(other.fixed_streams);
+        self.asset_reads.extend(other.asset_reads);
+        self.has_slot_overrides |= other.has_slot_overrides;
+    }
+
+    fn finish(self, parallel: bool) -> EntityEdges {
+        let parallel = parallel && (self.mesh_slabs.len() >= 512 || self.names.len() >= 512);
+        let mesh = || MeshCounts::new(self.mesh_slabs, parallel);
+        let entities = || EntityEdges {
+            names: self.names.into_iter().collect(),
+            fixed_names: self.fixed_names.into_iter().collect(),
+            fixed_entities: self.fixed_entities.into_iter().collect(),
+            geometry_users: self.geometry_users.into_iter().collect(),
+            has_slot_overrides: self.has_slot_overrides,
+            fixed_streams: self.fixed_streams.into_iter().collect(),
+            asset_reads: self.asset_reads.into_iter().collect(),
+            ..EntityEdges::default()
+        };
+        let (mesh_slabs, mut edges) = if parallel {
+            rayon::join(mesh, entities)
+        } else {
+            (mesh(), entities())
+        };
+        edges.mesh_slabs = mesh_slabs;
+        edges
+    }
 }
 
 #[derive(Default)]
@@ -133,7 +275,7 @@ pub(crate) fn light_fields(l: &Light) -> Result<(), Error> {
 pub(crate) fn reachable_incremental<'a>(
     root: H,
     slabs: impl Iterator<Item = &'a Slab>,
-    trusted_slabs: &im::OrdMap<H, std::sync::Arc<crate::Slab>>,
+    trusted_slabs: &crate::slab::index::Slabs,
     trusted_meshes: &HashSet<H>,
     trusted_topo: &TrustedMeshTopo,
 ) -> Result<(HashSet<H>, Option<EntityEdges>), Error> {
@@ -149,11 +291,12 @@ pub(crate) fn reachable_incremental<'a>(
     }));
     check(
         root,
-        &blocks,
+        Source::Blocks(&blocks),
         Some(&fresh),
         Some(trusted_meshes),
         Some(trusted_topo),
         true,
+        false,
     )
 }
 
@@ -170,7 +313,7 @@ fn max_word(bytes: &[u8]) -> u32 {
 }
 
 struct Walk<'b, 'a> {
-    blocks: &'b Blocks<'a>,
+    blocks: Source<'a, 'b>,
     /// Slabs absent from the validated base. `None` checks every slab.
     fresh: Option<&'b HashSet<H>>,
     trusted_meshes: Option<&'b HashSet<H>>,
@@ -178,16 +321,16 @@ struct Walk<'b, 'a> {
     live: HashSet<H>,
     // Bound work amplification when tiny records alias a large table.
     budget: u64,
-    materials: Directory,
+    materials: Cow<'b, Directory>,
     assets: HashSet<H>,
-    meshes: HashMap<Id, usize>,
-    entity_edges: Option<EntityEdges>,
+    meshes: Cow<'b, HashMap<Id, usize>>,
+    entity_edges: Option<EdgeBuilder>,
     in_mesh: bool,
 }
 
 impl<'a> Walk<'_, 'a> {
     fn checked(&mut self, h: H, kind: u16) -> Result<Block<'a>, Error> {
-        let block = *self.blocks.get(&h).ok_or(Error::Reference)?;
+        let block = self.blocks.get(&h).ok_or(Error::Reference)?;
         let e = block.0;
         if e.kind != kind {
             return Err(Error::Reference);
@@ -209,7 +352,7 @@ impl<'a> Walk<'_, 'a> {
                     13 if matches!(e.format, 5..=8 | 10) => {
                         // Entry::check guarantees a multiple of four bytes.
                         // A reduction (rather than a branch per word) vectorizes.
-                        let invalid = self.summary(h, |b| {
+                        let invalid = summary(block, |b| {
                             u32::from(b.as_chunks::<4>().0.iter().fold(false, |bad, &word| {
                                 let bits = u32::from_le_bytes(word);
                                 bad | !f32::from_bits(bits).is_finite() | (bits == 0x8000_0000)
@@ -226,13 +369,6 @@ impl<'a> Walk<'_, 'a> {
     }
     fn block(&mut self, h: H, kind: u16) -> Result<&'a [u8], Error> {
         self.checked(h, kind).map(block_bytes)
-    }
-    fn summary(&self, h: H, measure: impl FnOnce(&[u8]) -> u32) -> u32 {
-        let block = self.blocks[&h];
-        match block.2 {
-            Some(slab) => slab.summary(measure),
-            None => measure(block_bytes(block)),
-        }
     }
     fn raw_meta(&mut self, h: H, format: u16, count: Option<u64>) -> Result<Block<'a>, Error> {
         let block = self.checked(h, 13)?;
@@ -367,6 +503,10 @@ impl<'a> Walk<'_, 'a> {
     }
     fn mesh(&mut self, h: H) -> Result<usize, Error> {
         let m = MeshRecord::decode(self.block(h, 4)?)?;
+        self.mesh_fields(h, &m)
+    }
+
+    fn mesh_fields(&mut self, h: H, m: &MeshRecord) -> Result<usize, Error> {
         let trusted = self
             .trusted_meshes
             .is_some_and(|trusted| trusted.contains(&h));
@@ -396,7 +536,7 @@ impl<'a> Walk<'_, 'a> {
             return Err(Error::Size);
         }
         self.raw_meta(m.positions, 7, Some(v))?;
-        let indices = self.raw(m.indices, 9, Some(t))?;
+        let indices = self.raw_meta(m.indices, 9, Some(t))?;
         let indices_trusted = trusted
             || self.trusted_topo.is_some_and(|tt| {
                 tt.indices_min_verts
@@ -405,7 +545,7 @@ impl<'a> Walk<'_, 'a> {
             });
         if !indices_trusted {
             require(
-                indices.is_empty() || self.summary(m.indices, max_word) < m.vertices,
+                indices.0.count == 0 || summary(indices, max_word) < m.vertices,
                 "vertex index",
             )?;
         }
@@ -418,8 +558,8 @@ impl<'a> Walk<'_, 'a> {
             self.raw(m.uv, 6, Some(t * 3))?;
         }
         let slots = self.slots(m.slots)?;
-        let materials = self.raw(m.tri_material, 3, Some(t))?;
-        self.raw(m.tri_flags, 1, Some(t))?;
+        let materials = self.raw_meta(m.tri_material, 3, Some(t))?;
+        let flags = self.raw_meta(m.tri_flags, 1, Some(t))?;
         let mats_trusted = trusted
             || self.trusted_topo.is_some_and(|tt| {
                 tt.materials_min_slots
@@ -428,7 +568,7 @@ impl<'a> Walk<'_, 'a> {
             });
         if !mats_trusted {
             require(
-                materials.is_empty() || (self.summary(m.tri_material, max_word) as usize) < slots,
+                materials.0.count == 0 || (summary(materials, max_word) as usize) < slots,
                 "material index",
             )?;
         }
@@ -438,7 +578,7 @@ impl<'a> Walk<'_, 'a> {
                 .is_some_and(|tt| tt.tri_flags.contains(&m.tri_flags));
         if !flags_trusted {
             require(
-                self.summary(m.tri_flags, |b| u32::from(b.iter().copied().max().unwrap_or(0))) < 16,
+                summary(flags, |b| u32::from(b.iter().copied().max().unwrap_or(0))) < 16,
                 "triangle flags",
             )?;
         }
@@ -446,54 +586,129 @@ impl<'a> Walk<'_, 'a> {
         self.motion(m.deform, Some(v))?;
         Ok(slots)
     }
-    fn entities(&mut self, h: H) -> Result<BTreeMap<Id, Id>, Error> {
-        let pages = PageDirectory::decode(self.block(h, 17)?)?;
-        let mut parents = BTreeMap::new();
-        for (key, h) in pages.into_iter().enumerate() {
-            if h == NULL {
-                continue;
+    fn entity_parent(&mut self, key: usize, id: Id, hash: H) -> Result<Id, Error> {
+        let e = Entity::decode(self.block(hash, 3)?)?;
+        require(id == e.id && usize::from(id[0]) == key, "entity key")?;
+        if self.fresh.is_none_or(|fresh| fresh.contains(&hash)) {
+            entity_fields(&e)?;
+        }
+        if e.geometry != [0; 16] {
+            let slots = *self.meshes.get(&e.geometry).ok_or(Error::Reference)?;
+            if let Some(edges) = &mut self.entity_edges {
+                *edges.geometry_users.entry(e.geometry).or_insert(0) += 1;
+                edges.has_slot_overrides |= e.override_slots != NULL;
             }
-            let page = self.directory(h)?;
-            require(!page.is_empty(), "empty page")?;
-            for (id, hash) in page {
-                let e = Entity::decode(self.block(hash, 3)?)?;
-                require(id == e.id && usize::from(id[0]) == key, "entity key")?;
-                if self.fresh.is_none_or(|fresh| fresh.contains(&hash)) {
-                    entity_fields(&e)?;
+            if e.override_slots != NULL {
+                require(self.slots(e.override_slots)? == slots, "override count")?;
+            }
+        } else {
+            require(e.override_slots == NULL, "override without geometry")?;
+        }
+        if e.name != NULL {
+            self.single_string(e.name)?;
+            if let Some(edges) = &mut self.entity_edges {
+                *edges.names.entry(e.name).or_insert(0) += 1;
+            }
+        }
+        if e.parent != [0; 16] && let Some(edges) = &mut self.entity_edges {
+            edges.fixed_entities.insert(e.parent);
+        }
+        self.motion(e.motion, None)?;
+        self.attrs(e.attrs, None)?;
+        Ok(e.parent)
+    }
+
+    fn fork(&self) -> Walk<'_, 'a> {
+        Walk {
+            blocks: self.blocks, fresh: self.fresh, trusted_meshes: self.trusted_meshes,
+            trusted_topo: self.trusted_topo, materials: Cow::Borrowed(&self.materials),
+            meshes: Cow::Borrowed(&self.meshes), assets: HashSet::new(),
+            live: HashSet::new(), budget: self.budget,
+            entity_edges: self.entity_edges.as_ref().map(|_| EdgeBuilder::default()),
+            in_mesh: self.in_mesh,
+        }
+    }
+
+    fn merge(&mut self, live: HashSet<H>, edges: Option<EdgeBuilder>) {
+        self.live.extend(live);
+        if let (Some(ours), Some(theirs)) = (&mut self.entity_edges, edges) {
+            ours.merge(theirs);
+        }
+    }
+
+    fn geometry(&mut self, hash: H, parallel: bool) -> Result<(), Error> {
+        let rows = directory_rows(self.block(hash, 2)?)?;
+        self.in_mesh = true;
+        if parallel && rows.len() >= ROWS_PER_CHUNK {
+            let batches = rows.par_chunks(ROWS_PER_CHUNK).map(|rows| {
+                let mut worker = self.fork();
+                let mut slots = Vec::with_capacity(rows.len());
+                for row in rows { slots.push(worker.mesh(row_hash(row))?); }
+                Ok::<_, Error>((slots, worker.live, worker.entity_edges))
+            }).collect::<Vec<_>>();
+            self.meshes.to_mut().reserve(rows.len());
+            for (rows, batch) in rows.chunks(ROWS_PER_CHUNK).zip(batches) {
+                let (slots, live, edges) = batch?;
+                self.meshes.to_mut().extend(rows.iter().map(row_id).zip(slots));
+                self.merge(live, edges);
+            }
+        } else {
+            for row in rows {
+                let slots = self.mesh(row_hash(row))?;
+                self.meshes.to_mut().insert(row_id(row), slots);
+            }
+        }
+        self.in_mesh = false;
+        Ok(())
+    }
+
+    fn entities(&mut self, h: H, parallel: bool) -> Result<Vec<(Id, Id)>, Error> {
+        let pages = PageDirectory::decode(self.block(h, 17)?)?;
+        let mut parents = Vec::new();
+        let mut batches = Vec::new();
+        for (key, h) in pages.into_iter().enumerate() {
+            if h == NULL { continue; }
+            let rows = directory_rows(self.block(h, 2)?)?;
+            require(!rows.is_empty(), "empty page")?;
+            if parallel {
+                batches.extend(rows.chunks(ROWS_PER_CHUNK).map(|chunk| (key, chunk)));
+            } else {
+                for row in rows {
+                    let id = row_id(row);
+                    parents.push((id, self.entity_parent(key, id, row_hash(row))?));
                 }
-                if e.geometry != [0; 16] {
-                    let slots = *self.meshes.get(&e.geometry).ok_or(Error::Reference)?;
-                    if let Some(edges) = &mut self.entity_edges {
-                        *edges.geometry_users.entry(e.geometry).or_insert(0) += 1;
-                        edges.has_slot_overrides |= e.override_slots != NULL;
-                    }
-                    if e.override_slots != NULL {
-                        require(self.slots(e.override_slots)? == slots, "override count")?;
-                    }
-                } else {
-                    require(e.override_slots == NULL, "override without geometry")?;
+            }
+        }
+        let count: usize = batches.iter().map(|(_, rows)| rows.len()).sum();
+        parents.reserve(count);
+        if count >= ROWS_PER_CHUNK && batches.len() > 1 {
+            let checked = batches.par_iter().map(|&(key, rows)| {
+                let mut worker = self.fork();
+                let mut parents = Vec::with_capacity(rows.len());
+                for row in rows {
+                    let id = row_id(row);
+                    parents.push((id, worker.entity_parent(key, id, row_hash(row))?));
                 }
-                if e.name != NULL {
-                    self.single_string(e.name)?;
-                    if let Some(edges) = &mut self.entity_edges {
-                        *edges.names.entry(e.name).or_insert(0) += 1;
-                    }
+                Ok::<_, Error>((parents, worker.live, worker.entity_edges))
+            }).collect::<Vec<_>>();
+            for batch in checked {
+                let (rows, live, edges) = batch?;
+                parents.extend(rows);
+                self.merge(live, edges);
+            }
+        } else {
+            for (key, rows) in batches {
+                for row in rows {
+                    let id = row_id(row);
+                    parents.push((id, self.entity_parent(key, id, row_hash(row))?));
                 }
-                if e.parent != [0; 16] && let Some(edges) = &mut self.entity_edges {
-                    edges.fixed_entities.insert(e.parent);
-                }
-                self.motion(e.motion, None)?;
-                self.attrs(e.attrs, None)?;
-                parents.insert(id, e.parent);
             }
         }
         // 0 = unvisited, 1 = visiting, 2 = done.
         let mut colors = HashMap::<Id, u8>::new();
-        for (&id, &parent) in &parents {
-            if parent == [0; 16] || colors.get(&id) == Some(&2) {
-                continue;
-            }
-            let mut chain = Vec::new();
+        let mut chain = Vec::new();
+        for &(id, parent) in &parents {
+            if parent == [0; 16] || colors.get(&id) == Some(&2) { continue; }
             let mut current = id;
             loop {
                 match colors.get(&current).copied().unwrap_or(0) {
@@ -503,25 +718,22 @@ impl<'a> Walk<'_, 'a> {
                 }
                 colors.insert(current, 1);
                 chain.push(current);
-                current = *parents.get(&current).ok_or(Error::Reference)?;
-                if current == [0; 16] {
-                    break;
-                }
+                current = parents[parent_index(&parents, &current).ok_or(Error::Reference)?].1;
+                if current == [0; 16] { break; }
             }
-            for node in chain {
-                colors.insert(node, 2);
-            }
+            for node in chain.drain(..) { colors.insert(node, 2); }
         }
         Ok(parents)
     }
-    fn settings(&mut self, root: &Root, parents: &BTreeMap<Id, Id>) -> Result<(), Error> {
+
+    fn settings(&mut self, root: &Root, parents: &[(Id, Id)]) -> Result<(), Error> {
         let cameras = self.directory(root.cameras)?;
         for &h in cameras.values() {
             let c = Camera::decode(self.block(h, 7)?)?;
             if let Some(edges) = &mut self.entity_edges {
                 edges.fixed_entities.insert(c.entity);
             }
-            require(parents.contains_key(&c.entity), "camera")?;
+            require(parent_index(parents, &c.entity).is_some(), "camera")?;
             camera_fields(&c)?;
         }
         for &h in self.directory(root.lights)?.values() {
@@ -529,7 +741,7 @@ impl<'a> Walk<'_, 'a> {
             if let Some(edges) = &mut self.entity_edges {
                 edges.fixed_entities.insert(l.entity);
             }
-            require(parents.contains_key(&l.entity), "light")?;
+            require(parent_index(parents, &l.entity).is_some(), "light")?;
             light_fields(&l)?;
             if l.shader != NULL {
                 self.graph(l.shader)?;
@@ -595,6 +807,32 @@ impl<'a> Walk<'_, 'a> {
     }
 }
 
+const ROWS_PER_CHUNK: usize = 512;
+
+fn row_id(row: &[u8; 48]) -> Id { row[..16].try_into().unwrap() }
+fn row_hash(row: &[u8; 48]) -> H { row[16..].try_into().unwrap() }
+fn parent_index(parents: &[(Id, Id)], id: &Id) -> Option<usize> {
+    parents.binary_search_by(|(key, _)| key.cmp(id)).ok()
+}
+
+fn directory_rows(bytes: &[u8]) -> Result<&[[u8; 48]], Error> {
+    if bytes.len() / 48 > wire::MAX_ENTRIES { return Err(Error::Size); }
+    let (rows, tail) = bytes.as_chunks::<48>();
+    let mut prev = [0; 16];
+    for row in rows {
+        let id = row_id(row);
+        require(id > prev, "directory order/null ID")?;
+        prev = id;
+    }
+    if !tail.is_empty() {
+        let mut tail = tail;
+        let id = Id::read(&mut tail)?;
+        require(id > prev, "directory order/null ID")?;
+        H::read(&mut tail)?;
+    }
+    Ok(rows)
+}
+
 fn directory(mut c: &[u8]) -> Result<Directory, Error> {
     if c.len() / 48 > wire::MAX_ENTRIES {
         return Err(Error::Size);
@@ -650,33 +888,25 @@ pub(crate) fn entity_fields(e: &Entity) -> Result<(), Error> {
 
 fn check(
     root: H,
-    blocks: &Blocks<'_>,
+    blocks: Source<'_, '_>,
     fresh: Option<&HashSet<H>>,
     trusted_meshes: Option<&HashSet<H>>,
     trusted_topo: Option<&TrustedMeshTopo>,
     index_entities: bool,
+    parallel: bool,
 ) -> Result<(HashSet<H>, Option<EntityEdges>), Error> {
-    if blocks.len() > wire::MAX_ENTRIES {
-        return Err(Error::Size);
-    }
-    let mut total = 0u64;
-    for (e, _, _) in blocks.values() {
-        total = total
-            .checked_add(e.byte_len)
-            .filter(|&n| n <= wire::MAX_BYTES)
-            .ok_or(Error::Size)?;
-    }
+    let (len, total) = blocks.bounds()?;
     let mut v = Walk {
         blocks,
         fresh,
         trusted_meshes,
         trusted_topo,
-        live: HashSet::with_capacity(blocks.len()),
+        live: HashSet::with_capacity(len),
         budget: total * 64,
-        materials: Directory::new(),
+        materials: Cow::Owned(Directory::new()),
         assets: HashSet::new(),
-        meshes: HashMap::new(),
-        entity_edges: index_entities.then(EntityEdges::default),
+        meshes: Cow::Owned(HashMap::new()),
+        entity_edges: index_entities.then(EdgeBuilder::default),
         in_mesh: false,
     };
     let root = Root::decode(v.block(root, 1)?)?;
@@ -693,19 +923,14 @@ fn check(
         v.raw(h, 1, None)?;
         v.assets.insert(h);
     }
-    v.materials = v.directory(root.materials)?;
+    v.materials = Cow::Owned(v.directory(root.materials)?);
     for h in v.materials.values().copied().collect::<BTreeSet<_>>() {
         v.graph(h)?;
     }
-    v.in_mesh = true;
-    for (id, h) in v.directory(root.geometry)? {
-        let slots = v.mesh(h)?;
-        v.meshes.insert(id, slots);
-    }
-    v.in_mesh = false;
-    let parents = v.entities(root.pages)?;
+    v.geometry(root.geometry, parallel)?;
+    let parents = v.entities(root.pages, parallel)?;
     v.settings(&root, &parents)?;
-    Ok((v.live, v.entity_edges))
+    Ok((v.live, v.entity_edges.map(|edges| edges.finish(parallel))))
 }
 
 /// Edges of a mesh without nested attribute or deformation slabs. The same
@@ -735,10 +960,11 @@ pub(crate) fn check_flat_mesh(
         slots.insert(*row, hash);
     }
     let mut walk = Walk {
-        blocks: &blocks, fresh: Some(&fresh), trusted_meshes: None, trusted_topo: None,
-        live: HashSet::new(), budget: wire::MAX_BYTES * 64, materials: slots,
-        assets: HashSet::new(), meshes: HashMap::new(), entity_edges: None, in_mesh: false,
+        blocks: Source::Blocks(&blocks), fresh: Some(&fresh), trusted_meshes: None, trusted_topo: None,
+        live: HashSet::new(), budget: wire::MAX_BYTES * 64, materials: Cow::Owned(slots),
+        assets: HashSet::new(), meshes: Cow::Owned(HashMap::new()), entity_edges: None, in_mesh: false,
     };
-    walk.mesh(hash)?;
+    walk.checked(hash, 4)?;
+    walk.mesh_fields(hash, record)?;
     Ok(())
 }

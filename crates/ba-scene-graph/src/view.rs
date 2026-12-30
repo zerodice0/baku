@@ -30,12 +30,6 @@ macro_rules! accessors {
             pub fn root_record(&self) -> Root {
                 Root::decode(self.bytes(self.root()).unwrap()).unwrap()
             }
-            fn entity_bytes(&self, id: Id) -> Option<&[u8]> {
-                let pages = self.bytes(Root::pages_from_bytes(self.bytes(self.root())?)?)?;
-                let i = usize::from(id[0]) * 32;
-                let dir = self.bytes(pages.get(i..i + 32)?.try_into().ok()?)?;
-                self.bytes(slab::lookup(dir, id)?)
-            }
             pub fn entity(&self, id: Id) -> Option<Entity> {
                 Entity::decode(self.entity_bytes(id)?).ok()
             }
@@ -95,7 +89,25 @@ accessors!(Snapshot);
 accessors!(Validated<'_>);
 accessors!(ReadLease);
 
+macro_rules! paged_wire {
+    ($view:ty) => {
+        impl $view {
+            fn entity_bytes(&self, id: Id) -> Option<&[u8]> {
+                let pages = self.bytes(Root::pages_from_bytes(self.bytes(self.root())?)?)?;
+                let i = usize::from(id[0]) * 32;
+                let dir = self.bytes(pages.get(i..i + 32)?.try_into().ok()?)?;
+                self.bytes(slab::lookup(dir, id)?)
+            }
+        }
+    };
+}
+paged_wire!(Validated<'_>);
+paged_wire!(ReadLease);
+
 impl Snapshot {
+    fn entity_bytes(&self, id: Id) -> Option<&[u8]> {
+        self.bytes(slab::lookup(self.entity_page(id[0])?, id)?)
+    }
     pub fn attributes(&self, hash: H) -> impl Iterator<Item = Attribute> + '_ {
         self.bytes(hash).into_iter().flat_map(|bytes| bytes.chunks_exact(80))
             .filter_map(|row| Attribute::decode(row).ok())

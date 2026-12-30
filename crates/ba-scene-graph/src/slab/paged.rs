@@ -15,35 +15,43 @@ pub(super) struct HashTree {
 
 impl HashTree {
     pub(super) fn dense(entry: Entry, bytes: &[u8]) -> Arc<Self> {
-        Self::build(entry, 0..wire::SLAB_HASH_PREFIX_LEN + bytes.len(), &|start, dst| {
-            dst.copy_from_slice(&bytes[start..start + dst.len()]);
-        })
+        Self::build(entry, 0..wire::SLAB_HASH_PREFIX_LEN + bytes.len(), bytes)
     }
 
-    fn build(entry: Entry, span: Range<usize>, read: &(impl Fn(usize, &mut [u8]) + Sync)) -> Arc<Self> {
-        if span.len() <= PAGE { return Self::leaf(entry, span, read); }
+    fn build(entry: Entry, span: Range<usize>, bytes: &[u8]) -> Arc<Self> {
+        if span.len() <= PAGE {
+            let data = span.start.saturating_sub(wire::SLAB_HASH_PREFIX_LEN)
+                ..span.end - wire::SLAB_HASH_PREFIX_LEN;
+            return Self::leaf_bytes(entry, span.start, &bytes[data]);
+        }
         let split = span.start + left_subtree_len(span.len() as u64) as usize;
         let left = span.start..split;
         let right = split..span.end;
         let (a, b) = if span.len() >= crate::PARALLEL_BYTES {
-            rayon::join(|| Self::build(entry, left, read), || Self::build(entry, right, read))
+            rayon::join(|| Self::build(entry, left, bytes), || Self::build(entry, right, bytes))
         } else {
-            (Self::build(entry, left, read), Self::build(entry, right, read))
+            (Self::build(entry, left, bytes), Self::build(entry, right, bytes))
         };
         Self::parent(a, b)
     }
 
     fn leaf(entry: Entry, span: Range<usize>, read: &impl Fn(usize, &mut [u8])) -> Arc<Self> {
-        let (mut hasher, header) = if span.start == 0 {
-            (wire::slab_hasher(entry.kind, entry.format, entry.stride, entry.count, entry.byte_len), wire::SLAB_HASH_PREFIX_LEN)
+        let start = span.start.saturating_sub(wire::SLAB_HASH_PREFIX_LEN);
+        let end = span.end - wire::SLAB_HASH_PREFIX_LEN;
+        let mut scratch = [0; PAGE];
+        let bytes = &mut scratch[..end - start];
+        read(start, bytes);
+        Self::leaf_bytes(entry, span.start, bytes)
+    }
+
+    fn leaf_bytes(entry: Entry, offset: usize, bytes: &[u8]) -> Arc<Self> {
+        let mut hasher = if offset == 0 {
+            wire::slab_hasher(entry.kind, entry.format, entry.stride, entry.count, entry.byte_len)
         } else {
             let mut h = blake3::Hasher::new();
-            h.set_input_offset(span.start as u64);
-            (h, 0)
+            h.set_input_offset(offset as u64);
+            h
         };
-        let mut scratch = [0; PAGE];
-        let bytes = &mut scratch[..span.len() - header];
-        read(span.start.saturating_sub(wire::SLAB_HASH_PREFIX_LEN), bytes);
         let cv = hasher.update(bytes).finalize_non_root();
         Arc::new(Self { cv, children: None })
     }
