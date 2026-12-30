@@ -8,9 +8,9 @@
 mod health;
 mod targets;
 
-use super::inspect::{scene_facts, scene_samples};
+use super::inspect::{scene_record, scene_samples};
 use crate::native_core_ops::{NativeCommandContext, NativeRegistry, support::shim};
-use ba_blend::Value as Record;
+use ba_blend::{Value as Record, scene::ObjectType};
 use ba_core::dom::NativeEngine;
 use ba_protocol::CommandError;
 use serde_json::{Value, json};
@@ -216,22 +216,13 @@ fn handle_validate(
     // Opt-in geometric targets first: a bad target is refused before any other work.
     let enabled = enabled(engine);
     let (targets, target_issues) = targets::evaluate(engine, &enabled, params)?;
-    let inspect = scene_facts(engine)?;
+    let scene = scene_record(engine)?;
+    let file = engine.document();
     let facts = engine.scene_validate_facts().map_err(shim)?;
     let mut issues: Vec<Value> = Vec::new();
-
-    let objects: Vec<&Value> = inspect["objects"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .collect();
-    let kind_of = |name: &str| {
-        objects
-            .iter()
-            .find(|row| row["name"] == name)
-            .and_then(|row| row["type"].as_str())
-    };
-    match inspect["camera"].as_str() {
+    let camera = file.get(scene.ptr("camera")).map(|id| id.id_name()).filter(|name| !name.is_empty());
+    let kind = |object: Record<'_>| ObjectType::from_raw(object.int("type") as i16).as_str();
+    match camera {
         None => push_issue(
             &mut issues,
             "error",
@@ -240,7 +231,7 @@ fn handle_validate(
             "Scene has no active camera; rendering will fail".to_string(),
         ),
         Some(camera) => {
-            let kind = kind_of(camera);
+            let kind = file.ids("OB").find(|object| object.id_name() == camera).map(kind);
             if kind != Some("CAMERA") {
                 push_issue(
                     &mut issues,
@@ -266,9 +257,9 @@ fn handle_validate(
     };
     let zero_energy = listed("zero_energy_lights");
     let empty_meshes = listed("empty_meshes");
-    for row in &objects {
-        let name = row["name"].as_str().unwrap_or("");
-        let kind = row["type"].as_str().unwrap_or("");
+    for object in file.ids("OB").take_while(|_| !zero_energy.is_empty() || !empty_meshes.is_empty()) {
+        let name = object.id_name();
+        let kind = kind(object);
         if kind == "LIGHT" && zero_energy.contains(name) {
             push_issue(
                 &mut issues,
@@ -292,11 +283,8 @@ fn handle_validate(
     health::push_issues(engine, &enabled, &mut issues);
     issues.extend(target_issues);
 
-    let resolution: Vec<i64> = inspect["resolution"]
-        .as_array()
-        .map(|values| values.iter().filter_map(Value::as_i64).collect())
-        .unwrap_or_default();
-    if resolution.len() == 3 && resolution.iter().any(|v| *v <= 0) {
+    let resolution = [scene.int("r.xsch"), scene.int("r.ysch"), scene.int("r.size")];
+    if resolution.iter().any(|v| *v <= 0) {
         push_issue(
             &mut issues,
             "error",
@@ -334,8 +322,8 @@ fn handle_validate(
         "error_count": error_count,
         "warning_count": warning_count,
         "info_count": issues.len() - error_count - warning_count,
-        "issues": issues,
     });
+    out["issues"] = Value::Array(issues);
     policy.receipt(&mut out);
     if params.get("targets").is_some() {
         out["targets"] = Value::Array(targets);

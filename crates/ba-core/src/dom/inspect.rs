@@ -1591,46 +1591,55 @@ fn object_detail_value(
 fn validate_facts_value(engine: &NativeEngine) -> Result<Json> {
     let scene = scene_value(engine)?;
     let file = engine.document();
-    let snapshot = engine.snapshot();
-    let snap_map = snapshot_entities_map(file, Some(scene), &snapshot);
+    let snapshot = std::cell::OnceCell::new();
+    let snap_map = std::cell::OnceCell::new();
     let camera_old = scene.ptr("camera");
     let camera_ok = camera_old != 0 && file.object(camera_old).is_some_and(|o| o.kind == "CAMERA");
     let mut zero_lights = Vec::new();
     let mut empty_meshes = Vec::new();
     let mut mesh_empty = HashMap::new();
     let mut dark = HashMap::new();
-    for object in file.objects() {
-        if object.data == 0 {
+    for object in file.ids("OB") {
+        let kind = ObjectType::from_raw(object.int("type") as i16);
+        let data = object.ptr("data");
+        if data == 0 {
             continue;
         }
-        if object.kind == "LIGHT"
-            && *dark.entry(object.data).or_insert_with(|| {
-                file.light(object.data).is_some_and(|light| light.energy <= 0.0)
-            })
-        {
-            zero_lights.push(Json::String(object.name.clone()));
-        }
-        if object.kind == "MESH" {
-            let empty = *mesh_empty.entry(object.data).or_insert_with(|| {
-                file.mesh(object.data).is_ok_and(|mesh| mesh.positions.is_empty())
-            });
-            if !empty {
-                continue;
+        match kind {
+            ObjectType::Light => {
+                if *dark.entry(data).or_insert_with(|| {
+                    file.light(data).is_some_and(|light| light.energy <= 0.0)
+                }) {
+                    zero_lights.push(Json::String(object.id_name().to_owned()));
+                }
             }
-            let has_nodes = object
-                .modifiers
-                .iter()
-                .any(|m| m.kind == "NODES" && (m.show_viewport || m.show_render));
-            let mut has_eval = false;
-            if has_nodes
-                && let Some(entity) = snap_map.get(&object.old)
-                && let Some(view) = snapshot.mesh_view(entity.geometry)
-            {
-                has_eval = !view.positions.is_empty();
+            ObjectType::Mesh => {
+                let empty = *mesh_empty.entry(data).or_insert_with(|| {
+                    // A positive declared vertex count either agrees with the decoded
+                    // position column, or mesh extraction fails. Neither is an empty mesh.
+                    let Some(mesh) = file.get(data) else { return false };
+                    let count = mesh.field("verts_num").or_else(|| mesh.field("totvert"));
+                    !count.is_some_and(|count| count.int("") > 0)
+                        && file.mesh(data).is_ok_and(|mesh| mesh.positions.is_empty())
+                });
+                if !empty {
+                    continue;
+                }
+                let has_nodes = file.object(object.old()).is_some_and(|object| {
+                    object.modifiers.iter().any(|m| m.kind == "NODES" && (m.show_viewport || m.show_render))
+                });
+                let has_eval = has_nodes && {
+                    let snapshot = snapshot.get_or_init(|| engine.snapshot());
+                    snap_map.get_or_init(|| snapshot_entities_map(file, Some(scene), snapshot))
+                        .get(&object.old())
+                        .and_then(|entity| snapshot.mesh_view(entity.geometry))
+                        .is_some_and(|view| !view.positions.is_empty())
+                };
+                if !has_eval {
+                    empty_meshes.push(Json::String(object.id_name().to_owned()));
+                }
             }
-            if !has_eval {
-                empty_meshes.push(Json::String(object.name.clone()));
-            }
+            _ => {}
         }
     }
     Ok(json!({

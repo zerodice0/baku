@@ -9,6 +9,7 @@
 //! as a user generally keeps its target too. Weak override item references do not.
 
 use ba_blend::{Blend, Block, BlockDelta, Dna, Endian};
+use rayon::prelude::*;
 use std::{collections::{HashMap, HashSet}, io::{self, Write}};
 
 const ID_FLAG_FAKEUSER: i64 = 1 << 9;
@@ -24,23 +25,21 @@ struct Pointer {
     array: bool,
 }
 
-/// The pointers of each SDNA struct, nested structs included.
-struct Layouts<'a> {
-    dna: &'a Dna,
-    known: Vec<Option<Box<[Pointer]>>>,
-}
-
-impl Layouts<'_> {
-    fn of(&mut self, sdna: usize) -> &[Pointer] {
-        let Some(slot) = self.known.get_mut(sdna) else { return &[] };
+/// The pointers of each SDNA struct used by the stream, nested structs included.
+fn layouts(dna: &Dna, blocks: &[Block]) -> Vec<Option<Vec<Pointer>>> {
+    let mut known: Vec<Option<Vec<Pointer>>> = (0..dna.structures().len()).map(|_| None).collect();
+    let mut within = Vec::new();
+    for block in blocks.iter().filter(|block| block.sdna != 0) {
+        let Some(slot) = known.get_mut(block.sdna) else { continue };
         slot.get_or_insert_with(|| {
             let mut pointers = Vec::new();
             // A struct holds no more pointers than it has bytes, whatever its schema claims.
-            let limit = self.dna.structure(sdna).map_or(0, |structure| structure.size);
-            flatten(self.dna, sdna, 0, &mut Vec::new(), limit, &mut pointers);
-            pointers.into_boxed_slice()
-        })
+            let limit = dna.structure(block.sdna).map_or(0, |structure| structure.size);
+            flatten(dna, block.sdna, 0, &mut within, limit, &mut pointers);
+            pointers
+        });
     }
+    known
 }
 
 fn flatten(
@@ -143,7 +142,7 @@ fn targets(
     file: &Blend<'_>,
     group: &Group,
     ids: &HashMap<u64, usize>,
-    layouts: &mut Layouts<'_>,
+    layouts: &[Option<Vec<Pointer>>],
     arrays: &mut HashSet<u64>,
 ) -> HashMap<u64, usize> {
     let header = file.header();
@@ -168,10 +167,9 @@ fn targets(
         if structure.size == 0 || structure.name == "ID" {
             continue;
         }
-        let layout = layouts.of(block.sdna);
-        if layout.is_empty() {
+        let Some(layout) = layouts.get(block.sdna).and_then(Option::as_deref).filter(|v| !v.is_empty()) else {
             continue;
-        }
+        };
         for element in file.block_payload_at(index).unwrap_or_default()
             .chunks_exact(structure.size).take(block.count)
         {
@@ -522,15 +520,19 @@ pub(super) fn write_plan(file: &Blend<'_>, session_users: impl Fn(u64) -> usize)
             Some((group, datablock(file, head)?))
         })
         .collect();
-    let mut layouts = Layouts {
-        dna: file.dna(),
-        known: (0..file.dna().structures().len()).map(|_| None).collect(),
+    let layouts = layouts(file.dna(), blocks);
+    // Do not wake the worker pool for a scan that fits in one task.
+    const GROUPS_PER_TASK: usize = 8192;
+    let targets: Vec<_> = if groups.len() >= 2 * GROUPS_PER_TASK {
+        groups.par_iter().with_min_len(GROUPS_PER_TASK)
+            .map_init(HashSet::new, |arrays, group| targets(file, group, &ids, &layouts, arrays))
+            .collect()
+    } else {
+        let mut arrays = HashSet::new();
+        groups.iter()
+            .map(|group| targets(file, group, &ids, &layouts, &mut arrays))
+            .collect()
     };
-    let mut arrays = HashSet::new();
-    let targets: Vec<HashMap<u64, usize>> = groups
-        .iter()
-        .map(|group| targets(file, group, &ids, &mut layouts, &mut arrays))
-        .collect();
     let written = decide(blocks, &groups, &ids, &info, &targets, &session_users);
 
     let endian = file.header().endian;

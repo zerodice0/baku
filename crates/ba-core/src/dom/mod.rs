@@ -4490,7 +4490,7 @@ impl NativeEngine {
         // Relative textures and libraries follow the document. A location
         // that lacks them keeps the last evaluated graph, as a save-as does.
         if moved
-            && crate::blend_bridge::path_dependent(self.document())
+            && crate::blend_bridge::relocation_path_dependent(self.document())
             && let Ok(mut doc) = Document::parse_input(
                 None,
                 self.doc.path.clone(),

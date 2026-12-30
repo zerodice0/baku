@@ -45,12 +45,17 @@ fn le32(bytes: &[u8], at: usize) -> Option<usize> {
 
 /// A .glb's JSON and binary chunks, or a .gltf's JSON.
 pub fn container(bytes: &[u8]) -> Result<Container, String> {
+    let (json, bin) = container_view(bytes)?;
+    Ok(Container { json, bin: bin.map(<[u8]>::to_vec) })
+}
+
+fn container_view(bytes: &[u8]) -> Result<(Value, Option<&[u8]>), String> {
     if !bytes.starts_with(b"glTF") {
         let json = serde_json::from_slice(bytes).map_err(|e| format!("invalid glTF JSON: {e}"))?;
-        return Ok(Container { json, bin: None });
+        return Ok((json, None));
     }
     let (json, bin) = glb_index(Cursor::new(bytes), bytes.len() as u64)?;
-    Ok(Container { json, bin: bin.map(|range| bytes[range].to_vec()) })
+    Ok((json, bin.map(|range| &bytes[range])))
 }
 
 pub(super) fn read_bin(mut file: &std::fs::File, range: Range<usize>) -> Result<Vec<u8>, String> {
@@ -284,11 +289,11 @@ pub(super) fn check_ranges(json: &Value, buffers: &[&[u8]]) -> Result<(), String
 /// The checks a reader needs before it iterates accessors: byte ranges
 /// against the binary chunk, attribute types, and mesh indices in range.
 pub fn precheck(bytes: &[u8]) -> Result<(), String> {
-    let Container { json, bin } = container(bytes)?;
+    let (json, bin) = container_view(bytes)?;
     // A loader hands the binary chunk to whatever the file calls a buffer.
-    if let Some(bin) = &bin {
+    if let Some(bin) = bin {
         let buffers = json["buffers"].as_array().map_or(0, Vec::len);
-        check_ranges(&json, &vec![bin.as_slice(); buffers])?;
+        check_ranges(&json, &vec![bin; buffers])?;
     }
     check_primitives(&json)?;
     // An index a reader would truncate into range is no index.
@@ -341,7 +346,7 @@ fn decode(
     load: &dyn Fn(&str) -> Result<Vec<u8>, String>,
     fps: f32,
 ) -> Result<Model, String> {
-    let Container { mut json, bin } = container(bytes)?;
+    let (mut json, bin) = container_view(bytes)?;
     let mut model = Model::default();
     let used: Vec<String> = json["extensionsUsed"]
         .as_array()
@@ -369,7 +374,7 @@ fn decode(
     }
     // Expand Draco, Meshopt, KHR_mesh_quantization and strip KHR_animation_pointer channels
     // before handing the document to `gltf::Document::from_json`.
-    let (buffers, pointer_channels) = gltf_decode::expand(&mut json, bin, load)?;
+    let (buffers, pointer_channels) = gltf_decode::expand(&mut json, bin.map(Cow::Borrowed), load)?;
     if !pointer_channels.is_empty() {
         model.warnings.push(format!(
             "{} KHR_animation_pointer channel(s) are not imported",
@@ -384,7 +389,7 @@ fn decode(
     check_primitives(&json)?;
     check_ranges(
         &json,
-        &buffers.iter().map(Vec::as_slice).collect::<Vec<_>>(),
+        &buffers.iter().map(Cow::as_ref).collect::<Vec<_>>(),
     )?;
     let root: gltf::json::Root =
         serde_json::from_value(json.clone()).map_err(|e| format!("invalid glTF: {e}"))?;
@@ -1025,14 +1030,15 @@ fn decode(
             .unwrap_or_default();
         let mut morph_deltas: Vec<Vec<[f32; 3]>> = vec![Vec::new(); morph_count];
         for (prim_idx, primitive) in source.primitives().enumerate() {
-            let reader = primitive.reader(|buffer| buffers.get(buffer.index()).map(Vec::as_slice));
+            let reader = primitive.reader(|buffer| buffers.get(buffer.index()).map(Cow::as_ref));
             let Some(positions) = reader.read_positions() else {
                 continue;
             };
             // A mesh indexes its vertices in 32 bits.
             let too_many = || format!("mesh '{}' has more vertices than it can index", mesh.name);
             let base = u32::try_from(mesh.positions.len()).map_err(|_| too_many())?;
-            let mut positions: Vec<[f32; 3]> = positions.collect();
+            mesh.positions.extend(positions);
+            let positions = &mut mesh.positions[base as usize..];
             let vert_count = positions.len();
             let mut normals: Option<Vec<[f32; 3]>> = reader.read_normals().map(Iterator::collect);
             let mut vertex_blends: Vec<Mat4> = Vec::new();
@@ -1151,7 +1157,6 @@ fn decode(
                 }
             }
 
-            mesh.positions.extend(positions);
             let count = u32::try_from(mesh.positions.len()).map_err(|_| too_many())? - base;
             let uvs: Option<Vec<[f32; 2]>> = reader
                 .read_tex_coords(0)
@@ -1186,9 +1191,9 @@ fn decode(
                     mesh.name
                 ));
             }
-            let triangles: Vec<[u32; 3]> = match primitive.mode() {
-                gltf::mesh::Mode::Triangles => indices.as_chunks::<3>().0.to_vec(),
-                gltf::mesh::Mode::TriangleStrip => indices
+            let triangles: Cow<[[u32; 3]]> = match primitive.mode() {
+                gltf::mesh::Mode::Triangles => Cow::Borrowed(indices.as_chunks::<3>().0),
+                gltf::mesh::Mode::TriangleStrip => Cow::Owned(indices
                     .windows(3)
                     .enumerate()
                     .map(|(i, t)| {
@@ -1198,19 +1203,19 @@ fn decode(
                             [t[1], t[0], t[2]]
                         }
                     })
-                    .collect(),
-                gltf::mesh::Mode::TriangleFan => indices
+                    .collect()),
+                gltf::mesh::Mode::TriangleFan => Cow::Owned(indices
                     .windows(2)
                     .skip(1)
                     .map(|t| [indices[0], t[0], t[1]])
-                    .collect(),
+                    .collect()),
                 gltf::mesh::Mode::Lines => {
                     for pair in indices.as_chunks::<2>().0 {
                         if pair[0] != pair[1] {
                             mesh.edges.push([pair[0] + base, pair[1] + base]);
                         }
                     }
-                    Vec::new()
+                    Cow::Borrowed(&[])
                 }
                 gltf::mesh::Mode::LineStrip => {
                     for pair in indices.windows(2) {
@@ -1218,7 +1223,7 @@ fn decode(
                             mesh.edges.push([pair[0] + base, pair[1] + base]);
                         }
                     }
-                    Vec::new()
+                    Cow::Borrowed(&[])
                 }
                 gltf::mesh::Mode::LineLoop => {
                     for pair in indices.windows(2) {
@@ -1230,11 +1235,11 @@ fn decode(
                         mesh.edges
                             .push([indices[indices.len() - 1] + base, indices[0] + base]);
                     }
-                    Vec::new()
+                    Cow::Borrowed(&[])
                 }
                 gltf::mesh::Mode::Points => {
                     loose += 1;
-                    Vec::new()
+                    Cow::Borrowed(&[])
                 }
             };
             let slot = mesh.slots.len() as u32;
@@ -1262,7 +1267,7 @@ fn decode(
                 }
             }
             any_uvs |= uvs.is_some();
-            for triangle in triangles {
+            for &triangle in triangles.iter() {
                 if normals.is_none() {
                     unlit.push(mesh.face_count());
                 }
@@ -1406,6 +1411,12 @@ fn decode(
             model.meshes.push(mesh);
         }
     }
+    let mut bake_nodes = BakeNodes {
+        order: &order,
+        parents: &parents,
+        local: &local,
+        rest: None,
+    };
     for animation in document.animations() {
         #[cfg(feature = "script")]
         if crate::native_script_ops::budget_expired() {
@@ -1422,9 +1433,7 @@ fn decode(
             &skin_nodes,
             &import_parents,
             &morphed_nodes,
-            &order,
-            &parents,
-            &local,
+            &mut bake_nodes,
             fps,
             &mut model,
         )?;
@@ -1739,7 +1748,7 @@ fn joint_basis(parent: Option<usize>, up: Mat4) -> Mat4 {
 /// binds when the parent bind is also known. Pose locals retain source scale.
 fn read_skin(
     skin: &gltf::Skin<'_>,
-    buffers: &[Vec<u8>],
+    buffers: &[Cow<'_, [u8]>],
     nodes: &[gltf::Node<'_>],
     local: &[Mat4],
     parents: &[Option<usize>],
@@ -1787,7 +1796,7 @@ fn read_skin(
     let bone_parents: Vec<_> = bones.iter()
         .map(|&n| parents[n].and_then(|p| slots.get(&p).copied()))
         .collect();
-    let reader = skin.reader(|buffer| buffers.get(buffer.index()).map(Vec::as_slice));
+    let reader = skin.reader(|buffer| buffers.get(buffer.index()).map(Cow::as_ref));
     let inverse = reader.read_inverse_bind_matrices().map(|matrices| {
         matrices.map(|m| Mat4::from_cols_array_2d(&m)).collect::<Vec<_>>()
     });
@@ -1928,7 +1937,7 @@ impl Curve {
 
 fn read_accessor_floats(
     acc: &gltf::Accessor<'_>,
-    buffers: &[Vec<u8>],
+    buffers: &[Cow<'_, [u8]>],
     width: usize,
 ) -> Option<Vec<f32>> {
     let view = acc.view()?;
@@ -1984,7 +1993,7 @@ fn read_accessor_floats(
 fn read_gpu_instances(
     node_json: &Value,
     root: &Value,
-    buffers: &[Vec<u8>],
+    buffers: &[Cow<'_, [u8]>],
 ) -> Result<Vec<Mat4>, String> {
     let Some(attrs) = node_json["extensions"]["EXT_mesh_gpu_instancing"]["attributes"].as_object()
     else {
@@ -2136,20 +2145,27 @@ impl MorphCurve {
     }
 }
 
+type Trs = ([f32; 3], [f32; 4], [f32; 3]);
+
+struct BakeNodes<'a> {
+    order: &'a [usize],
+    parents: &'a [Option<usize>],
+    local: &'a [Mat4],
+    rest: Option<(Vec<Trs>, Vec<Mat4>)>,
+}
+
 /// Bake the animation into each placed object's world transform, skin joint poses,
 /// and morph target weights at whole frames. A frame is its number of frame times after time zero.
 #[allow(clippy::too_many_arguments)]
 fn bake(
     document: &gltf::Document,
     animation: &gltf::Animation<'_>,
-    buffers: &[Vec<u8>],
+    buffers: &[Cow<'_, [u8]>],
     placed: &[(usize, Target)],
     skin_nodes: &[SkinNodes],
     import_parents: &BTreeMap<usize, usize>,
     morphed_nodes: &[(usize, usize)],
-    order: &[usize],
-    parents: &[Option<usize>],
-    local_matrices: &[Mat4],
+    nodes: &mut BakeNodes<'_>,
     fps: f32,
     model: &mut Model,
 ) -> Result<(), String> {
@@ -2164,7 +2180,7 @@ fn bake(
     let mut curves = Vec::new();
     let mut morph_curves = Vec::new();
     for channel in animation.channels() {
-        let reader = channel.reader(|buffer| buffers.get(buffer.index()).map(Vec::as_slice));
+        let reader = channel.reader(|buffer| buffers.get(buffer.index()).map(Cow::as_ref));
         let bad = || format!("{label}: channel {} has no readable keys", channel.index());
         let times: Vec<f32> = reader.read_inputs().ok_or_else(bad)?.collect();
         let interpolation = channel.sampler().interpolation();
@@ -2261,23 +2277,33 @@ fn bake(
     let time_at = |frame: f32| steps.get(&frame.to_bits()).copied().unwrap_or(frame / fps);
     let first_frame = frames[0].floor() as i32;
     if !curves.is_empty() {
-        let nodes: Vec<gltf::Node<'_>> = document.nodes().collect();
-        let mut keyed = vec![false; nodes.len()];
+        let BakeNodes {order, parents, local: local_matrices, rest} = nodes;
+        let mut keyed = vec![false; local_matrices.len()];
         for curve in &curves {
             keyed[curve.node] = true;
         }
         let mut moving = keyed.clone();
-        for &node in order {
+        let mut moving_order = Vec::new();
+        for &node in *order {
             moving[node] |= parents[node].is_some_and(|parent| moving[parent]);
+            if moving[node] {
+                moving_order.push(node);
+            }
         }
-        let rest: Vec<_> = nodes
-            .iter()
-            .map(|node| node.transform().decomposed())
-            .collect();
+        let (rest, fixed_world) = rest.get_or_insert_with(|| {
+            let rest = document.nodes().map(|node| node.transform().decomposed()).collect();
+            let mut world = vec![Mat4::IDENTITY; local_matrices.len()];
+            for &node in *order {
+                let matrix = local_matrices[node];
+                world[node] = parents[node].map_or(matrix, |parent| world[parent] * matrix);
+            }
+            (rest, world)
+        });
         let up = y_up_to_z_up();
-        let mut motions: Vec<Motion> = placed
+        let inverse_up = up.transpose();
+        let moving_targets: Vec<_> = placed.iter().copied().filter(|(node, _)| moving[*node]).collect();
+        let mut motions: Vec<Motion> = moving_targets
             .iter()
-            .filter(|(node, _)| moving[*node])
             .map(|(_, target)| Motion {
                 animation: index,
                 target: *target,
@@ -2331,16 +2357,19 @@ fn bake(
                 transforms: Vec::new(),
             })
             .collect();
-        let mut world = vec![Mat4::IDENTITY; nodes.len()];
+        let mut world = fixed_world.clone();
         let mut sampled = local_matrices.to_vec();
         let mut local = rest.clone();
+        let keyed_order: Vec<_> = moving_order.iter().copied().filter(|&node| keyed[node]).collect();
         for (_sample, &frame) in frames.iter().enumerate() {
             #[cfg(feature = "script")]
             if _sample % 16 == 0 && crate::native_script_ops::budget_expired() {
                 return Err("import timed out (timeout_ms budget exceeded)".into());
             }
             let time = time_at(frame);
-            local.copy_from_slice(&rest);
+            for &node in &keyed_order {
+                local[node] = rest[node];
+            }
             for curve in &curves {
                 let value = curve.sample(time);
                 let (translation, rotation, scale) = &mut local[curve.node];
@@ -2351,7 +2380,7 @@ fn bake(
                     Property::MorphTargetWeights => {}
                 }
             }
-            for &node in order {
+            for &node in &moving_order {
                 if keyed[node] {
                     let (translation, rotation, scale) = local[node];
                     sampled[node] = Mat4::from_scale_rotation_translation(
@@ -2363,22 +2392,19 @@ fn bake(
                 let matrix = sampled[node];
                 world[node] = parents[node].map_or(matrix, |parent| world[parent] * matrix);
             }
-            let mut motion = motions.iter_mut();
-            for (node, target) in placed.iter().filter(|(node, _)| moving[*node]) {
+            for ((node, target), motion) in moving_targets.iter().zip(&mut motions) {
                 let world = world[*node];
                 if !world.is_finite() {
                     return Err(format!("{label}: node {node} has a non-finite transform"));
                 }
                 let transform = match target {
-                    Target::Mesh(_) => up * world * up.transpose(),
+                    Target::Mesh(_) => up * world * inverse_up,
                     Target::Camera(_) | Target::Light(_) => up * world,
                 };
-                if let Some(motion) = motion.next() {
-                    motion.transforms.push(rows(transform));
-                }
+                motion.transforms.push(rows(transform));
             }
             for (node, _, motion) in armature_motions.iter_mut().chain(&mut parent_motions) {
-                motion.transforms.push(rows(up * sampled[*node] * up.transpose()));
+                motion.transforms.push(rows(up * sampled[*node] * inverse_up));
             }
             for (motion, &(node, skin, joint)) in bone_motions.iter_mut().zip(&moving_joints) {
                 let local = joint_basis(model.skins[skin].joints[joint].parent, up) * sampled[node];

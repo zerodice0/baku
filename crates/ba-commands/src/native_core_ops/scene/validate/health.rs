@@ -9,10 +9,9 @@
 use super::super::inspect::drivers::{self, Broken, Paths};
 use super::{Enabled, push_issue, tree_holds};
 use ba_blend::material::NodeTree;
-use ba_blend::scene::Object;
+use ba_blend::scene::{ObjectType, Visibility};
 use ba_blend::{Blend, Value as Record};
 use ba_core::dom::NativeEngine;
-use ba_scene_graph::Entity;
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -197,20 +196,19 @@ impl Part {
 
 /// Relations between object parts: `edges[from]` lists what depends on `from`, and why.
 #[derive(Default)]
-struct Relations {
-    nodes: Vec<(String, Part)>,
+struct Relations<'a> {
+    nodes: Vec<(&'a str, Part)>,
     index: HashMap<(u64, Part), usize>,
     edges: Vec<Vec<(usize, String)>>,
-    names: HashMap<u64, String>,
-    kinds: HashMap<u64, String>,
+    objects: HashMap<u64, (&'a str, ObjectType)>,
 }
 
-impl Relations {
+impl Relations<'_> {
     fn node(&mut self, object: u64, part: Part) -> Option<usize> {
         if let Some(index) = self.index.get(&(object, part)) {
             return Some(*index);
         }
-        let name = self.names.get(&object)?.clone();
+        let &(name, _) = self.objects.get(&object)?;
         self.nodes.push((name, part));
         self.edges.push(Vec::new());
         self.index.insert((object, part), self.nodes.len() - 1);
@@ -227,10 +225,7 @@ impl Relations {
     /// What reading `target` means: its bone when one is named on an armature, else its
     /// transform.
     fn target(&self, target: u64, bone: &str) -> (u64, Part) {
-        let rig = self
-            .kinds
-            .get(&target)
-            .is_some_and(|kind| kind == "ARMATURE");
+        let rig = self.objects.get(&target).is_some_and(|(_, kind)| *kind == ObjectType::Armature);
         if rig && !bone.is_empty() {
             (target, Part::Pose)
         } else {
@@ -267,23 +262,21 @@ fn is_transform_path(path: &str) -> bool {
     )
 }
 
-fn relations(file: &Blend<'_>) -> Relations {
-    let objects: Vec<Object> = file.objects().collect();
+fn relations<'a>(file: &'a Blend<'a>) -> Relations<'a> {
     let mut graph = Relations {
-        names: objects.iter().map(|o| (o.old, o.name.clone())).collect(),
-        kinds: objects.iter().map(|o| (o.old, o.kind.clone())).collect(),
+        objects: file.ids("OB").map(|object| {
+            (object.old(), (object.id_name(), ObjectType::from_raw(object.int("type") as i16)))
+        }).collect(),
         ..Default::default()
     };
-    for object in &objects {
-        let Some(raw) = file.get(object.old) else {
-            continue;
-        };
-        let me = object.old;
+    for raw in file.ids("OB") {
+        let me = raw.old();
         let transform = (me, Part::Transform);
-        if object.kind == "ARMATURE" {
+        if ObjectType::from_raw(raw.int("type") as i16) == ObjectType::Armature {
             graph.add(transform, (me, Part::Pose), "Object Transform");
         }
-        if let Some(parent) = object.parent {
+        let parent = raw.ptr("parent");
+        if parent != 0 {
             match raw.int("partype") & 15 {
                 5 | 6 => {
                     graph.add((parent, Part::Geometry), transform, "Vertex Parent");
@@ -314,12 +307,12 @@ fn relations(file: &Blend<'_>) -> Relations {
             let name = modifier.string("modifier.name");
             for field in MODIFIER_OBJECTS {
                 let other = modifier.ptr(field);
-                if other == 0 || other == me || !graph.names.contains_key(&other) {
+                let Some(&(_, kind)) = graph.objects.get(&other).filter(|_| other != 0 && other != me) else {
                     continue;
-                }
+                };
                 let geometry = (me, Part::Geometry);
                 graph.add((other, Part::Transform), geometry, name);
-                if graph.kinds.get(&other).is_some_and(|k| k == "ARMATURE") {
+                if kind == ObjectType::Armature {
                     graph.add((other, Part::Pose), geometry, name);
                 } else {
                     graph.add((other, Part::Geometry), geometry, name);
@@ -351,7 +344,7 @@ fn relations(file: &Blend<'_>) -> Relations {
 
 /// One loop per group of parts that depend on each other in a circle: the parts in order and
 /// the relation that closes the circle.
-fn loops(graph: &Relations) -> Vec<(Vec<usize>, String)> {
+fn loops(graph: &Relations<'_>) -> Vec<(Vec<usize>, String)> {
     const NEW: u8 = 0;
     const OPEN: u8 = 1;
     const DONE: u8 = 2;
@@ -398,7 +391,7 @@ fn push_cycles(file: &Blend<'_>, issues: &mut Vec<Value>) {
     for (parts, relation) in loops(&graph) {
         let mut ids: Vec<&str> = Vec::new();
         for part in &parts {
-            let name = graph.nodes[*part].0.as_str();
+            let name = graph.nodes[*part].0;
             if !ids.contains(&name) {
                 ids.push(name);
             }
@@ -560,32 +553,24 @@ fn nodes_set_material(trees: &mut HashMap<u64, bool>, object: Record<'_>) -> boo
 /// they render with the engine's default material.
 fn push_no_material(engine: &NativeEngine, enabled: &Enabled, issues: &mut Vec<Value>) {
     let file = engine.document();
-    // What the scene evaluates to, with the triangle count of each object.
-    let evaluated: HashMap<String, usize> = engine
-        .evaluated_meshes()
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|mesh| mesh.flags & Entity::AUTHORED_HIDDEN == 0)
-        .map(|mesh| (mesh.name, mesh.triangles.len()))
-        .collect();
+    let evaluated = engine.visible_mesh_surfaces();
     let mut trees = HashMap::new();
-    for object in file.objects() {
+    for object in file.ids("OB") {
         let surface = matches!(
-            object.kind.as_str(),
-            "MESH" | "CURVE" | "SURFACE" | "FONT" | "META" | "CURVES" | "POINTCLOUD"
+            ObjectType::from_raw(object.int("type") as i16),
+            ObjectType::Mesh | ObjectType::Curve | ObjectType::Surface | ObjectType::Font
+                | ObjectType::Metaball | ObjectType::Curves | ObjectType::PointCloud
         );
+        let name = object.id_name();
         if !surface
-            || object.hide_render
-            || !enabled.render.contains(&object.old)
-            || evaluated.get(&object.name).is_none_or(|faces| *faces == 0)
-            || object.material_slots.iter().any(|slot| slot.material != 0)
-            || file
-                .get(object.old)
-                .is_some_and(|raw| nodes_set_material(&mut trees, raw))
+            || !enabled.render.contains(&object.old())
+            || !evaluated.get(name).copied().unwrap_or(false)
+            || Visibility::from_object(object).hide_render
+            || file.object_material_slots(object).iter().any(|slot| slot.material != 0)
+            || nodes_set_material(&mut trees, object)
         {
             continue;
         }
-        let name = &object.name;
         push_issue(
             issues,
             "info",

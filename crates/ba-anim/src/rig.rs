@@ -462,7 +462,7 @@ impl Skin {
         let sources = WeightSources::from_deformflag(flags);
         ensure!(sources.groups || sources.envelope, "armature uses neither vertex groups nor envelopes");
         let data = resolve(object.follow("data").context("missing skinned mesh")?)?;
-        let mesh = data.file().mesh(data.old())?;
+        let mesh = data.file().mesh_for_edit(data.old())?;
         let mask = crate::armature::modifier_mask(
             &mesh,
             modifier.string("defgrp_name"),
