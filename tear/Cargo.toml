@@ -79,3 +79,5 @@ ufbx = "0.11.7"
 # iroh-blobs with the stale-complete-entry repair fix: see third_party/iroh-blobs-0.105.0/README.baku.md.
 [patch.crates-io]
 iroh-blobs = { path = "../third_party/iroh-blobs-0.105.0" }
+# psychoscript as the product builds it: see third_party/psychoscript-0.10.1/README.baku.md.
+psychoscript = { path = "../third_party/psychoscript-0.10.1" }

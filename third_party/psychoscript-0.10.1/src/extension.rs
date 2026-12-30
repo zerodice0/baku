@@ -242,6 +242,7 @@ fn install_exports(vm: &mut Vm, id: Id) -> Result<(), Diagnostic> {
             Err(e) => return Err(crate::run::diagnose(vm, &e, "")),
         };
         vm.global_map.insert(key, value);
+        vm.jit.stale = true;
         for (slot, &name) in vm.globals.iter_mut().zip(vm.global_names.iter()) {
             if name == key {
                 *slot = value;

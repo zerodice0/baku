@@ -1211,6 +1211,7 @@ impl LiveSession {
     /// conversion replay or native JSON walk.
     pub fn trim_idle(&mut self) {
         let vm = self.vm_mut();
+        vm.jit_reset();
         vm.gc_trim_idle();
         vm.reclaim_dead_shapes();
     }

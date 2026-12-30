@@ -1380,6 +1380,7 @@ pub(crate) fn decode(bytes: &[u8]) -> R<CompiledModule> {
                 length,
                 is_module_entry,
                 implicit,
+                hot: Default::default(),
             }),
             name,
             nparams,

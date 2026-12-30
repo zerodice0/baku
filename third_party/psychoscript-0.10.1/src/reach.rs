@@ -74,6 +74,9 @@ pub fn roots_non_code(vm: &Vm, visit: &mut impl FnMut(Ref)) {
         t.frame(f);
     }
     t.vals(vm.globals.iter());
+    for id in vm.jit.pins() {
+        t.id(id);
+    }
     if let Some(s) = &vm.session {
         t.vals(s.exports.iter());
     }

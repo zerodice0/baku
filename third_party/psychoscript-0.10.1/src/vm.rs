@@ -73,7 +73,7 @@ enum ElemOffWrite {
     },
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Handler {
     pub(crate) pc: u32,
     pub(crate) sp: u32,
@@ -328,7 +328,7 @@ pub struct Vm {
     pub start: Instant,
     /// Steps left before `budget_out`: the nearer of the reference's fuel and this VM's own check of the clock and of
     /// suspend requests, both kept in `host.meter`.
-    budget: i32,
+    pub(crate) budget: i32,
     pub fatal: Option<(DiagnosticKind, String)>,
     /// Where an object or string limit stop in `fatal` happened: the innermost program frame's site when it was raised.
     /// (The reference has neither limit; its memory limit stop, which Rust matches, has no location.)
@@ -458,6 +458,8 @@ pub struct Vm {
     pub(crate) boot_consts_len: u32,
     /// Per-VM hidden-class (`Shape`) table for `Props::Shaped*` objects and O(1) slot-index ICs.
     pub(crate) shapes: crate::shape::ShapeTable,
+    /// The code compiled for the program's hot functions (`jit`).
+    pub(crate) jit: crate::jit::Jit,
     /// With labels on (`Runtime::labels`), their state (see `label_vm.rs`); `None` otherwise. Last, with the cold
     /// fields.
     #[cfg(feature = "labels")]
@@ -700,6 +702,7 @@ impl Vm {
             boot_protos_len: 0,
             boot_consts_len: 0,
             shapes: crate::shape::ShapeTable::default(),
+            jit: crate::jit::Jit::default(),
             #[cfg(feature = "labels")]
             labels,
         }
@@ -725,6 +728,7 @@ impl Vm {
             }
         }
         let gc_cycles = self.gc_cycles();
+        self.jit.stale = true;
         self.shapes.sweep_dead(&live, gc_cycles);
     }
 
@@ -750,6 +754,7 @@ impl Vm {
         self.protos = program.protos;
         self.boot_protos_len = 0;
         self.boot_consts_len = 0;
+        self.jit.stale = true;
         self.globals = program
             .globals
             .iter()
@@ -816,6 +821,7 @@ impl Vm {
     /// Points the boot image's first `count` global slots at what their names hold now that the runtime's host
     /// globals are installed: one the boot modules left unset, or one a host global overrides.
     pub(crate) fn sync_boot_globals(&mut self, count: usize) {
+        self.jit.stale = true;
         for i in 0..count.min(self.globals.len()) {
             let a = self.global_names[i];
             let stale = matches!(self.globals[i], Value::Uninit)
@@ -828,6 +834,7 @@ impl Vm {
 
     /// Resolves the global slots from `from` on: the appended program's own, after its bindings and host globals.
     pub(crate) fn resolve_global_slots(&mut self, from: usize) {
+        self.jit.stale = true;
         for i in from..self.globals.len() {
             let a = self.global_names[i];
             self.globals[i] = self.global_map.get(&a).copied().unwrap_or(Value::Uninit);
@@ -1305,7 +1312,7 @@ impl Vm {
     /// to `Some`, so the caller unwinds through `throw!` and records the exact instruction site without clobbering an
     /// earlier flushed site.
     #[inline]
-    fn alloc_checked(&mut self, obj: Obj) -> Id {
+    pub(crate) fn alloc_checked(&mut self, obj: Obj) -> Id {
         if self.heap.len() >= self.gc.obj_limit {
             let was_fatal = self.fatal.is_some();
             if let Some(id) = self.gc_alloc() {
@@ -1321,7 +1328,7 @@ impl Vm {
     }
 
     #[inline(always)]
-    fn new_cell(&mut self) -> u64 {
+    pub(crate) fn new_cell(&mut self) -> u64 {
         if self.cells.len() >= self.gc.cell_limit {
             return self.gc_new_cell();
         }
@@ -1437,7 +1444,7 @@ impl Vm {
 
     // Kept out of the dispatch loop, signaling a freshly raised `object_limit` via `Id::MAX`.
     #[inline(never)]
-    fn new_object_op(&mut self) -> Id {
+    pub(crate) fn new_object_op(&mut self) -> Id {
         let proto = self.realm.object_proto;
         self.alloc_checked(Obj::new(Some(proto), Kind::Ordinary))
     }
@@ -1713,12 +1720,12 @@ impl Vm {
     }
 
     #[inline(never)]
-    fn str_eq(&self, a: StrId, b: StrId) -> bool {
+    pub(crate) fn str_eq(&self, a: StrId, b: StrId) -> bool {
         self.atoms.get(a) == self.atoms.get(b)
     }
 
     #[inline(never)]
-    fn array_append_slot(&mut self, id: Id, i: usize, vs: Slot) -> bool {
+    pub(crate) fn array_append_slot(&mut self, id: Id, i: usize, vs: Slot) -> bool {
         if i >= self.gc.max_array_len as usize || self.accessors_on_chain(id) {
             return false;
         }
@@ -1996,7 +2003,7 @@ impl Vm {
     /// A native call from bytecode costs fifty, unless the built-in is one the reference writes in its bytecode
     /// prelude, which spent that bytecode's fuel itself (see `builtins/fuel.rs`).
     #[inline]
-    fn native_spent(&mut self) {
+    pub(crate) fn native_spent(&mut self) {
         if !std::mem::take(&mut self.host.meter.bytecode) {
             self.spend(NATIVE_FUEL);
         }
@@ -2808,7 +2815,7 @@ impl Vm {
     /// callback-heavy calls reuse them without atomic refcount churn (`Full` GC and `trim_idle()`
     /// drop all spare frames).
     #[inline(always)]
-    fn retire_frame(&mut self, mut frame: Box<Frame>) {
+    pub(crate) fn retire_frame(&mut self, mut frame: Box<Frame>) {
         if self.spare_frames.len() < MAX_SPARE_FRAMES {
             if !frame.extra.is_empty() {
                 frame.extra = Box::default();
@@ -4864,7 +4871,7 @@ impl Vm {
 
     /// Whether a found own property of `o` named `key` is what [[Get]] reads, and a missing one means its prototype's.
     #[inline]
-    fn ic_plain(&self, o: &Obj, key: Atom) -> bool {
+    pub(crate) fn ic_plain(&self, o: &Obj, key: Atom) -> bool {
         match &o.kind {
             Kind::Ordinary => true,
             Kind::Array(_) => {
@@ -5050,7 +5057,7 @@ impl Vm {
 
     /// Defines an own enumerable data property directly from a packed [`Slot`] (`Op::DefineField`).
     #[inline(never)]
-    fn define_slot(&mut self, id: Id, key: Atom, val: Slot) {
+    pub(crate) fn define_slot(&mut self, id: Id, key: Atom, val: Slot) {
         self.heap.mark_contained_slot(val);
         let o = &mut self.heap[id as usize];
         if matches!(o.kind, Kind::Ordinary) {
@@ -5438,6 +5445,16 @@ impl Vm {
         let mut func: Option<Arc<FuncProto>> = None;
         let mut other: Option<Arc<FuncProto>> = None;
         'outer: loop {
+            // Goes on in compiled code, where there is some for the frame at this instruction (`jit`).
+            macro_rules! enter_jit {
+                ($fi:expr, $func:expr, $pc:expr, $resumable:expr) => {
+                    match self.jit_enter($fi, $func, $pc, $resumable) {
+                        crate::jit::Entered::Stay => {}
+                        crate::jit::Entered::Again => continue 'outer,
+                        crate::jit::Entered::Return(v) => return Ok(Exit::Return(v)),
+                    }
+                };
+            }
             let fi = self.frames.len() - 1;
             if let FrameKind::Native(op, sub) = self.frames[fi].kind {
                 // A native frame runs its step function, not code: where it is to continue is its `pc`.
@@ -5469,6 +5486,13 @@ impl Vm {
             let Some(func) = func.as_deref() else {
                 unreachable!();
             };
+            if self.jit.on
+                && !std::mem::take(&mut self.jit.skip)
+                && self.frames[fi].pc == 0
+                && func.meta.hot.warm(crate::jit::CALL)
+            {
+                enter_jit!(fi, func, 0, resumable);
+            }
             let code: &[Op] = &func.code;
             let base = self.frames[fi].base;
             let mut pc = self.frames[fi].pc;
@@ -7215,6 +7239,9 @@ impl Vm {
                             self.stack[base + idx] = Slot::num(next);
                             if next < lv.f() {
                                 pc = target as usize;
+                                if self.jit.on && func.meta.hot.warm(1) {
+                                    enter_jit!(fi, func, pc, resumable);
+                                }
                             }
                         } else {
                             self.frames[fi].pc = pc;
@@ -7243,6 +7270,9 @@ impl Vm {
                             self.stack[base + idx] = Slot::num(next);
                             if next <= lv.f() {
                                 pc = target as usize;
+                                if self.jit.on && func.meta.hot.warm(1) {
+                                    enter_jit!(fi, func, pc, resumable);
+                                }
                             }
                         } else {
                             self.frames[fi].pc = pc;
@@ -7262,6 +7292,9 @@ impl Vm {
                                 self.frames[fi].pc = t as usize;
                                 self.suspended = true;
                                 return Ok(Exit::Suspend);
+                            }
+                            if self.jit.on && func.meta.hot.warm(1) {
+                                enter_jit!(fi, func, t as usize, resumable);
                             }
                         }
                         pc = t as usize;
@@ -7371,6 +7404,9 @@ impl Vm {
                                     self.frames[fi].pc = t as usize;
                                     self.suspended = true;
                                     return Ok(Exit::Suspend);
+                                }
+                                if self.jit.on && func.meta.hot.warm(1) {
+                                    enter_jit!(fi, func, t as usize, resumable);
                                 }
                             }
                             pc = t as usize;
@@ -8817,7 +8853,7 @@ fn compare(op: Arith, x: f64, y: f64) -> bool {
 /// avoiding `llvm.fptoui.sat.i64.f64` and unsigned `u64 -> f64` conversion); indices `>= 2^31`
 /// fall through to the slow path.
 #[inline(always)]
-fn fast_index(x: f64) -> Option<usize> {
+pub(crate) fn fast_index(x: f64) -> Option<usize> {
     if (0.0..2_147_483_648.0).contains(&x) {
         let i = x as i32;
         if i as f64 == x {

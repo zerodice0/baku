@@ -220,37 +220,38 @@ impl BootProps {
 /// - `Dict`: thin 8 B `Box<DictProps>` fallback for deleted, reconfigured, accessor, or
 ///   polymorphic/large-dictionary objects.
 #[derive(Clone, Default)]
+#[repr(u8)] // Compiled code reads the tag and fields (`jit`).
 pub enum Props {
     #[default]
     Empty,
     Inline1 {
-        value: Slot,
-        key: Atom,
         flags: u8,
+        key: Atom,
+        value: Slot,
     },
     Shaped2 {
-        values: Box<[Slot; 2]>,
         shape: crate::shape::ShapeId,
+        values: Box<[Slot; 2]>,
     },
     Shaped4 {
-        values: Box<[Slot; 4]>,
         shape: crate::shape::ShapeId,
+        values: Box<[Slot; 4]>,
     },
     Shaped8 {
-        values: Box<[Slot; 8]>,
         shape: crate::shape::ShapeId,
+        values: Box<[Slot; 8]>,
     },
     Shaped16 {
-        values: Box<[Slot; 16]>,
         shape: crate::shape::ShapeId,
+        values: Box<[Slot; 16]>,
     },
     Shaped32 {
-        values: Box<[Slot; 32]>,
         shape: crate::shape::ShapeId,
+        values: Box<[Slot; 32]>,
     },
     Shaped64 {
-        values: Box<[Slot; 64]>,
         shape: crate::shape::ShapeId,
+        values: Box<[Slot; 64]>,
     },
     Shared(&'static DictProps),
     Boot(Arc<BootProps>),
@@ -2296,6 +2297,7 @@ impl FastMath {
     }
 }
 
+#[repr(u8)] // Compiled code reads the tag and some of the fields (`jit`).
 pub enum Kind {
     Ordinary,
     Array(Vec<Slot>),
@@ -2534,7 +2536,7 @@ pub const NO_PROTO: u32 = u32::MAX;
 pub struct Obj {
     pub kind: Kind,
     pub props: Props,
-    proto: u32,
+    pub(crate) proto: u32,
     /// The native `JSON.stringify` walk that last visited it (`Vm::json_walk`).
     pub visit: u32,
     pub flags: u8,

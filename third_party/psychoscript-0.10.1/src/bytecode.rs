@@ -956,6 +956,7 @@ pub struct ProtoMeta {
     /// A class's implicit constructor, which the program didn't write: its frame never shows in a stack, as in the
     /// reference.
     pub implicit: bool,
+    pub(crate) hot: crate::jit::Hot,
 }
 
 impl ProtoMeta {

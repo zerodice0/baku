@@ -124,7 +124,7 @@ draco-core = { version = "=2.5.1", default-features = false, features = ["encode
 draco-gltf = { version = "=0.11.1", default-features = false, features = ["draco-encode"] }
 # Without default features: their serde_json preserve_order would change every crate's JSON maps,
 # and the ICU locale data stays out.
-psychoscript = { version = "=0.10.1", default-features = false, optional = true }
+psychoscript = { version = "=0.10.1", default-features = false, features = ["jit"], optional = true }
 # script.run's ES modules (static and dynamic import, live bindings).
 psychoscript-std = { version = "=0.8.0", default-features = false, features = ["modules"], optional = true }
 

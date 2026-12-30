@@ -2135,7 +2135,7 @@ fn m_hypot(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
 
 /// `Math.hypot` as JavaScriptCore computes it: libm for two values, a scaled sum for three, and a running scaled
 /// fused sum beyond.
-fn hypot(xs: &[f64]) -> f64 {
+pub(crate) fn hypot(xs: &[f64]) -> f64 {
     if xs.iter().any(|x| x.is_infinite()) {
         return f64::INFINITY;
     }
