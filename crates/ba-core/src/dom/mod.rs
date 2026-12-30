@@ -4422,13 +4422,19 @@ impl NativeEngine {
     pub fn file_open_copy(&mut self, path: impl AsRef<Path>) -> Result<i32> {
         self.file_open_copy_with_home(path, None)
     }
+    /// Read back what [`Self::file_save_exact`] wrote. Unlike [`Self::file_open_copy`], linked
+    /// libraries stay as the copy holds them instead of being read again from disk.
+    pub fn file_open_exact(&mut self, path: impl AsRef<Path>) -> Result<i32> {
+        let (blend, original) = read_blend(path.as_ref())?;
+        self.open_copy_blend(blend, original, None, false)
+    }
     pub fn file_open_copy_with_home(
         &mut self,
         path: impl AsRef<Path>,
         document_path: Option<&Path>,
     ) -> Result<i32> {
         let (blend, original) = read_blend(path.as_ref())?;
-        self.open_copy_blend(blend, original, document_path)
+        self.open_copy_blend(blend, original, document_path, true)
     }
 
     fn open_copy_blend(
@@ -4436,6 +4442,7 @@ impl NativeEngine {
         mut blend: Blend<'static>,
         mut original: Option<Arc<Vec<u8>>>,
         document_path: Option<&Path>,
+        reload_libraries: bool,
     ) -> Result<i32> {
         // Prefer the authoring session's live document path (for resolving //
         // relative caches/textures when a .blend was moved between directories
@@ -4452,7 +4459,9 @@ impl NativeEngine {
         if blend.clean_file_paths()? {
             original = None;
         }
-        open_linked_libraries(&mut blend, &mut original, &home)?;
+        if reload_libraries {
+            open_linked_libraries(&mut blend, &mut original, &home)?;
+        }
         if ids::repair_image_stereo_formats(&mut blend)? {
             original = None;
         }

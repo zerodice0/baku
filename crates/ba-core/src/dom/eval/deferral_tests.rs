@@ -461,7 +461,7 @@ fn trial(seed: u32) -> Result<()> {
             trace.push((edit, value));
             let result = match edit {
                 Undo | Redo => e.editor_undo_step(matches!(edit, Redo)).map(|changed| assert!(changed)),
-                Restore => e.open_copy_blend(saved.clone_shared(), None, None).and_then(|_| e.editor_undo_push()),
+                Restore => e.open_copy_blend(saved.clone_shared(), None, None, true).and_then(|_| e.editor_undo_push()),
                 Reclaim => {
                     e.reclaim_idle_caches();
                     Ok(())
@@ -663,7 +663,7 @@ fn seeded_mixed_graph_matches_cold_evaluation() -> Result<()> {
                 let _ = e.doc.id_users(e.find(Kind::Object, "Cube")?.old());
                 let result = match edit {
                     Undo | Redo => e.editor_undo_step(matches!(edit, Redo)).map(|changed| assert!(changed)),
-                    Restore => e.open_copy_blend(saved.clone_shared(), None, None).and_then(|_| e.editor_undo_push()),
+                    Restore => e.open_copy_blend(saved.clone_shared(), None, None, true).and_then(|_| e.editor_undo_push()),
                     _ => (|| {
                         let checkpoint = e.checkpoint();
                         e.defer_edit_no_flush(|e| apply(e, edit, value))?;
