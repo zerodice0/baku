@@ -3091,6 +3091,7 @@ fn cleanup_blood_shutdown(state: &BloodRegState, hooks: &BloodHooks) {
     }
 }
 
+#[derive(Clone, Copy)]
 struct BloodHooks {
     enter: Option<BloodThreadEnterFn>,
     leave: Option<BloodThreadLeaveFn>,
@@ -3195,11 +3196,7 @@ impl BloodHooks {
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 type NativeLibrary = Arc<Library>;
-
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-type NativeLibrary = Library;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn open_native_library(path: &Path) -> Result<NativeLibrary, String> {
@@ -3250,7 +3247,9 @@ fn open_native_library(path: &Path) -> Result<NativeLibrary, String> {
 }
 
 pub struct LoadedNativeExt {
-    _lib: NativeLibrary,
+    lib: NativeLibrary,
+    init: BaExtInitBloodFn,
+    lookup: Option<BaHostLookupFn>,
     ext_ctx: *mut c_void,
     shutdown: Option<BloodShutdownFn>,
     ops: Vec<BloodRegOp>,
@@ -3287,7 +3286,7 @@ fn resolve_assets_dir(package_root: Option<&Path>, canonical: &Path, root: &Path
 }
 
 // SAFETY: Extensions own an opaque `ext_ctx` and all descriptor pointers live for the
-// lifetime of `_lib`. Calls serialize through the registry `RwLock` or extension's own sync.
+// lifetime of `lib`. Calls serialize through the registry `RwLock` or extension's own sync.
 unsafe impl Send for LoadedNativeExt {}
 unsafe impl Sync for LoadedNativeExt {}
 
@@ -3361,7 +3360,7 @@ impl LoadedNativeExt {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         let opened = open_native_library(&canonical);
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-        let opened = unsafe { Library::new(&canonical) }.map_err(|e| e.to_string());
+        let opened = unsafe { Library::new(&canonical) }.map(Arc::new).map_err(|e| e.to_string());
         let lib = opened.map_err(|message| NativeExtError::LoadLibrary {
             path: canonical.clone(),
             message,
@@ -3466,7 +3465,9 @@ impl LoadedNativeExt {
         let setups = state.actors.iter().map(|a| a.setup).collect();
         let library_calls = state.libraries.iter().map(|l| (l.list, l.apply)).collect();
         Ok(Self {
-            _lib: lib,
+            lib,
+            init: init_fn,
+            lookup: actual_lookup,
             ext_ctx: state.ext_ctx,
             shutdown: state.shutdown,
             ops: state.ops,
@@ -4106,6 +4107,47 @@ impl NativeExtRegistry {
             (Arc::clone(&g.exts[ext_id]), *idx)
         };
         ext.blend_state(idx, a, b, t)
+    }
+
+    /// Create a private evaluator workspace for a batch of independent samples.
+    /// The caller opts in only for extensions supporting multiple contexts.
+    /// Keep the original library loaded, even across a concurrent registry change.
+    pub fn evaluator_instance(&self, eval_id: &str) -> NativeExtResult<(LoadedNativeExt, usize)> {
+        let ext = {
+            let g = self.inner.read().unwrap_or_else(|e| e.into_inner());
+            let (id, _) = g
+                .evaluators
+                .get(eval_id)
+                .ok_or_else(|| NativeExtError::NotFound {
+                    kind: "evaluator",
+                    name: eval_id.to_owned(),
+                })?;
+            Arc::clone(&g.exts[id])
+        };
+        // SAFETY: same library, initialization entry and host table as the
+        // registered instance. The returned owner shuts down its own context.
+        let instance = unsafe {
+            LoadedNativeExt::load_blood_v2(
+                Arc::clone(&ext.lib),
+                ext.info.library_path.clone().into(),
+                ext.info.root_dir.clone(),
+                ext.assets_dir.clone(),
+                ext.blood_package.clone(),
+                ext.hooks,
+                ext.init,
+                ext.lookup,
+            )?
+        };
+        let index = instance
+            .info
+            .evaluators
+            .iter()
+            .position(|e| e.eval_id == eval_id)
+            .ok_or_else(|| NativeExtError::NotFound {
+                kind: "evaluator",
+                name: eval_id.to_owned(),
+            })?;
+        Ok((instance, index))
     }
 
     pub fn eval(

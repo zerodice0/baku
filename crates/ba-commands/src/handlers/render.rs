@@ -4241,11 +4241,12 @@ fn overlay_active(ctx: &CommandContext<'_>) -> bool {
     })
 }
 
-/// Solve and flush every requested frame of any live Blood `s.snow(...)` source
-/// into its `.bsnow` cache directory and ensure `BASIMSRC` plus its fake-user
-/// materials are recorded on the active scene before rendering, dispatching to
-/// the GPU replica worker, or packing for the farm.
-pub(crate) fn ensure_live_snow_frames(
+/// Solve and flush every requested frame of any live Blood `s.snow(...)` or
+/// `s.liquid(...)` source into its `.bsnow`/`BFLUID01` cache directory and ensure
+/// `BASIMSRC` plus its fake-user materials are recorded on the active scene
+/// before rendering, dispatching to the GPU replica worker, or packing for the
+/// farm.
+pub(crate) fn ensure_live_sim_frames(
     ctx: &mut CommandContext<'_>,
     frames: &[i32],
 ) -> Result<(), CommandError> {
@@ -4254,7 +4255,7 @@ pub(crate) fn ensure_live_snow_frames(
             .state
             .blood_scene
             .as_ref()
-            .is_some_and(|bs| bs.overlay.has_snow())
+            .is_some_and(|bs| bs.overlay.has_snow() || bs.overlay.has_liquids())
     {
         return Ok(());
     }
@@ -4262,16 +4263,33 @@ pub(crate) fn ensure_live_snow_frames(
         return Ok(());
     };
     let changed =
-        ba_ffi::engine_ensure_snow_frames(ctx.engine, &mut bs.overlay, frames).map_err(|err| {
+        ba_ffi::engine_ensure_sim_frames(ctx.engine, &mut bs.overlay, frames).map_err(|err| {
             CommandError::new(
                 ErrorCode::BlenderError,
-                format!("Could not solve/cache Blood snow frames: {err}"),
+                format!("Could not solve/cache Blood simulation frames: {err}"),
             )
         })?;
     if changed {
         ctx.engine.flush_deferred().map_err(render_err)?;
     }
     Ok(())
+}
+
+/// Refuse a render that plays the saved document over several frames when a live
+/// Blood source could only stand still in it.
+pub(crate) fn refuse_unplayable_sims(ctx: &CommandContext<'_>) -> Result<(), CommandError> {
+    let what = match ctx.state.blood_scene.as_ref().map(|bs| &bs.overlay) {
+        Some(overlay) if overlay.has_garments() => "garments and cloths",
+        Some(overlay) if overlay.has_uncacheable_sims() => "rain, smoke or replayed fluid",
+        _ => return Ok(()),
+    };
+    Err(CommandError::new(
+        ErrorCode::InvalidState,
+        format!(
+            "render.sequence and farm renders cannot see the {what} of the session's Blood script"
+        ),
+    )
+    .with_hint("Render on this machine with ba run --frames, or s.render_sequence in the script."))
 }
 
 fn requested_sheet_frames(eng: &NativeEngine, params: &Value) -> Result<Vec<i32>, CommandError> {
@@ -4502,7 +4520,7 @@ fn handle_frame_inner(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
     #[cfg_attr(not(feature = "farm"), allow(unused_mut))]
     let mut rendered_here = true;
     stage_overlay(ctx, frame)?;
-    ensure_live_snow_frames(ctx, &[frame])?;
+    ensure_live_sim_frames(ctx, &[frame])?;
     ensure_cycles_default_device(ctx, engine)?;
     let engine_source = if preview.is_some() {
         format!("preset {preset}")
@@ -5293,7 +5311,7 @@ fn handle_contact_sheet_scene(
         Some(sr) => sr.missing_frames.clone(),
         None => frames.clone(),
     };
-    ensure_live_snow_frames(ctx, &render_frames)?;
+    ensure_live_sim_frames(ctx, &render_frames)?;
     let plan = plan_tiles(&render_frames);
     let tile_dir = TempDir(unique_path(&ctx.state.scratch_dir, "ba-contact"));
     std::fs::create_dir_all(tile_dir.path()).map_err(|e| {
@@ -7555,7 +7573,8 @@ fn preflight_farm_sequence_inner(
         check_range("samples", samples, 1, SAMPLES_MAX)?;
     }
     let _engine_override = apply_sequence_engine_override(ctx.engine, params)?;
-    ensure_live_snow_frames(ctx, &frames)?;
+    refuse_unplayable_sims(ctx)?;
+    ensure_live_sim_frames(ctx, &frames)?;
     persist_live_sim_sources(ctx)?;
     let (guard, selected_device) = if !ctx.engine.gpu_enabled() && crate::render_executor::enabled()
     {
@@ -8231,13 +8250,7 @@ fn render_sequence(
     if ctx.state.active_remote_scene(ctx.engine).is_some() {
         return render_sequence_inner(ctx, params, console, true).map(|(v, _)| v);
     }
-    if (ctx.state.blood_scene.as_ref()).is_some_and(|bs| bs.overlay.has_garments()) {
-        return Err(CommandError::new(
-            ErrorCode::InvalidState,
-            "render.sequence cannot see the garments and cloths of the session's Blood script",
-        )
-        .with_hint("Render with ba run --frames, or s.render_sequence in the script."));
-    }
+    refuse_unplayable_sims(ctx)?;
     let checkpoint = ctx.engine.checkpoint();
     let prev_overlay = ctx
         .state
@@ -9191,7 +9204,7 @@ fn render_sequence_inner(
     }
     // Sequences default to the scene's own engine and Simplify; engine, samples and size may be overridden.
     let _engine_override = apply_sequence_engine_override(ctx.engine, params)?;
-    ensure_live_snow_frames(ctx, &frames)?;
+    ensure_live_sim_frames(ctx, &frames)?;
     #[cfg(feature = "farm")]
     persist_live_sim_sources(ctx)?;
     ensure_cycles_default_device(ctx, None)?;
@@ -10151,23 +10164,28 @@ fn dispatch_render(
             {
                 frame_files(ctx, p, preview)?;
             }
-            if ctx.state.blood_scene.as_ref().is_some_and(|bs| bs.overlay.has_snow()) {
+            if ctx
+                .state
+                .blood_scene
+                .as_ref()
+                .is_some_and(|bs| bs.overlay.has_snow() || bs.overlay.has_liquids())
+            {
                 match op {
                     Operation::Frame => {
                         let frame = get_i32(p, "frame")?.unwrap_or_else(|| current_frame(ctx.engine));
-                        ensure_live_snow_frames(ctx, &[frame])?;
+                        ensure_live_sim_frames(ctx, &[frame])?;
                     }
                     Operation::Sheet => {
                         let frames = requested_sheet_frames(ctx.engine, p)?;
-                        ensure_live_snow_frames(ctx, &frames)?;
+                        ensure_live_sim_frames(ctx, &frames)?;
                     }
                     Operation::Sequence => {
                         let (frames, _) = sequence_frames(ctx.engine, p)?;
-                        ensure_live_snow_frames(ctx, &frames)?;
+                        ensure_live_sim_frames(ctx, &frames)?;
                     }
                     Operation::Preview => {
                         let frame = current_frame(ctx.engine);
-                        ensure_live_snow_frames(ctx, &[frame])?;
+                        ensure_live_sim_frames(ctx, &[frame])?;
                     }
                     Operation::Bake | Operation::BakeImage => {}
                 }
