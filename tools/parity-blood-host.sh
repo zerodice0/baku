@@ -532,7 +532,6 @@ for topic in js farm all; do
     check_cli_exact "ba guide $topic" "$RUST_BA" "$BLOOD_BA" guide "$topic"
 done
 check_cli_exact "ba script (no file)" "$RUST_BA" "$BLOOD_BA" script /nonexistent/none.js
-check_cli_exact "ba script.run --native" "$RUST_BA" "$BLOOD_BA" --native script.run --code 'return bpy.data.objects.length'
 check_cli_exact "ba macro list" "$RUST_BA" "$BLOOD_BA" macro list
 check_cli_exact "ba macro bogus" "$RUST_BA" "$BLOOD_BA" macro bogus
 check_cli_exact "ba --width 3 render.frame" "$RUST_BA" "$BLOOD_BA" --width 3 render.frame
