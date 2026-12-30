@@ -79,16 +79,17 @@ case "$(uname -s)" in
 esac
 
 target_dir="${CARGO_TARGET_DIR:-$repo_root/target}"
+[[ "$target_dir" == /* ]] || target_dir="$PWD/$target_dir"
 export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-8}"
 
 mkdir -p "$out_dir/bin" "$out_dir/lib" "$out_dir/bindings"
 out_dir="$(cd "$out_dir" && pwd)"
 
 if [[ "$skip_rust" -eq 0 ]]; then
-  echo "[build-blood-host] building ba-host-bridge (release, jobs=$CARGO_BUILD_JOBS)"
+  echo "[build-blood-host] building ba-host-bridge and ba-cli-bootstrap (release, jobs=$CARGO_BUILD_JOBS)"
   cargo_flags=(--release)
   [[ "${CARGO_LOCKED:-}" == true ]] && cargo_flags+=(--locked)
-  cargo build --manifest-path "$repo_root/Cargo.toml" "${cargo_flags[@]}" -p ba-host-bridge
+  cargo build --manifest-path "$repo_root/Cargo.toml" "${cargo_flags[@]}" -p ba-host-bridge -p ba-cli-bootstrap
 fi
 
 src_lib="$target_dir/release/$src_lib_name"
@@ -120,7 +121,9 @@ if [[ "$skip_blood" -eq 0 ]]; then
   fi
   [[ -x "$blood_bin" ]] || die "blood compiler is not executable: $blood_bin"
 
-  export LIBRARY_PATH="$out_dir/lib${LIBRARY_PATH:+:$LIBRARY_PATH}"
+  bootstrap="$target_dir/release/libba_cli_bootstrap.a"
+  [[ -f "$bootstrap" ]] || die "missing built archive: $bootstrap"
+  export LIBRARY_PATH="$target_dir/release:$out_dir/lib${LIBRARY_PATH:+:$LIBRARY_PATH}"
   blood_args=(--no-color build)
 
   echo "[build-blood-host] building blood/ba -> $out_dir/bin/ba"

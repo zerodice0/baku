@@ -105,6 +105,8 @@ pub fn settle() -> Result<(), String> {
 
 /// Capture cloud provider keys from the environment before dispatch.
 pub fn capture_cloud_keys() {
+    #[cfg(unix)]
+    ba_protocol::resident::init(output::cli_build());
     #[cfg(feature = "farm")]
     cloud::capture_keys();
 }
@@ -970,8 +972,7 @@ pub fn cli_coerce_program_run(globals: &Globals, tokens: &[String]) -> CoercePro
 /// No command exits with it.
 pub const NOT_HANDLED: i32 = -2;
 
-/// The roles that replace an ordinary invocation: this process serving other `ba` calls, or
-/// a call that such a warm process already answered. None means dispatch here.
+/// Internal worker roles. Blood's launcher tries the resident client before loading this library.
 fn process_role(argv: &[String]) -> Option<i32> {
     #[cfg(unix)]
     {
@@ -993,10 +994,6 @@ fn process_role(argv: &[String]) -> Option<i32> {
     {
         return Some(i32::from(native::warm::serve(Path::new(binary)).is_err()));
     }
-    #[cfg(unix)]
-    if !matches!(argv, [arg] if matches!(arg.as_str(), "-V" | "--version" | "version")) {
-        return resident::client(argv);
-    }
     None
 }
 
@@ -1008,6 +1005,10 @@ pub fn run_argv() -> i32 {
     // A bare version probe needs only the compiled-in release string.
     if matches!(argv.as_slice(), [arg] if matches!(arg.as_str(), "-V" | "--version" | "version")) {
         return version();
+    }
+    #[cfg(unix)]
+    if let Some(code) = ba_protocol::resident::run_client(&argv, output::cli_build(), false) {
+        return code;
     }
     dispatch(&argv)
 }
@@ -1054,15 +1055,7 @@ fn run_studio(globals: &Globals, args: &[String]) -> i32 {
 }
 
 fn version() -> i32 {
-    out::print_text(concat!(
-        "ba ",
-        env!("BA_BUILD_VERSION"),
-        " (",
-        env!("BA_BUILD_COMMIT"),
-        " ",
-        env!("BA_BUILD_DATE"),
-        ")\n"
-    ));
+    out::print_text(version_string());
     0
 }
 

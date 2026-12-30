@@ -61,18 +61,22 @@ impl Drop for CommandTemp {
 }
 
 #[cfg(unix)]
-pub(crate) use unix::{after_reply, client, reported_pid, scratch, serve, stdin};
+pub(crate) use unix::{after_reply, reported_pid, scratch, serve, stdin};
 
 #[cfg(unix)]
 mod unix {
     use super::{Path, REROUTE_EXIT, io};
-    use ba_protocol::{read_frame, resident as wire, transport, write_frame};
+    use ba_protocol::{
+        read_frame,
+        resident::{self as wire, replace_fd},
+        transport, write_frame,
+    };
     use std::{
         cell::{Cell, RefCell},
         fs::{self, File},
         io::{Read, Seek, Write},
         os::{
-            fd::{AsFd, AsRawFd},
+            fd::AsRawFd,
             unix::fs::{FileTypeExt, MetadataExt},
         },
         panic::catch_unwind,
@@ -132,68 +136,6 @@ mod unix {
                 })?;
             }
             Ok(n)
-        }
-    }
-
-    pub(crate) fn client(argv: &[String]) -> Option<i32> {
-        let (slot, exe, cwd) = wire::Slot::acquire_current(argv, crate::output::cli_build())?;
-        let client = match slot.connect() {
-            Ok(client) => client,
-            Err(error) => {
-                if matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused) {
-                    let _ = slot.start(&exe);
-                }
-                return None;
-            }
-        };
-        let mut replay = if argv.iter().any(|s| s == "-" || s.ends_with("=-")) {
-            Some(wire::capture_file().ok()?)
-        } else {
-            None
-        };
-        let (input, output, error) = (io::stdin(), io::stdout(), io::stderr());
-        match client.call(
-            argv, &cwd, [input.as_fd(), output.as_fd(), error.as_fd()], replay.as_ref().map(AsFd::as_fd),
-        ) {
-            Ok(Some(wire::Reply::Exit(code))) => Some(code),
-            Ok(None | Some(wire::Reply::Reroute { replay: false })) => None,
-            Ok(Some(wire::Reply::Reroute { replay: true })) => {
-                let restored = replay.as_mut().ok_or(io::ErrorKind::InvalidData.into()).and_then(|file| {
-                    file.rewind()?;
-                    replace_fd(file.as_raw_fd(), 0)
-                });
-                match restored {
-                    Ok(()) => None,
-                    Err(err) => Some(report_error(crate::error::CliError::connection(
-                        format!("cannot replay ba command stdin: {err}"),
-                    ))),
-                }
-            }
-            Ok(Some(_)) => Some(outcome_unknown("invalid resident reply; command outcome is unknown")),
-            Err(err) => Some(outcome_unknown(format!("resident disconnected; command outcome is unknown: {err}"))),
-        }
-    }
-
-    fn outcome_unknown(message: impl Into<String>) -> i32 {
-        report_error(crate::error::CliError::new(ba_mcp::client::CODE_OUTCOME_UNKNOWN, message)
-            .with_retryable(false))
-    }
-
-    fn report_error(err: crate::error::CliError) -> i32 {
-        crate::output::print_error(&err, false);
-        err.exit
-    }
-
-    fn replace_fd(from: i32, to: i32) -> io::Result<()> {
-        loop {
-            // SAFETY: callers pass only open descriptors owned by this request or /dev/null.
-            if unsafe { libc::dup2(from, to) } >= 0 {
-                return Ok(());
-            }
-            let err = io::Error::last_os_error();
-            if err.kind() != io::ErrorKind::Interrupted {
-                return Err(err);
-            }
         }
     }
 

@@ -660,6 +660,10 @@ case "$reported" in
   "ba $v "*) ;;
   *) die "ba --version says '$reported', not 'ba $v ...'" ;;
 esac
+# A bare version probe does not load the engine. Exercise the relocated loader
+# and its executable/library build identity check as well.
+env -i PATH=/usr/bin:/bin HOME="$moved/home" "$moved/$name/bin/ba" --help >/dev/null ||
+  die "the packed ba could not load its engine from $moved/$name"
 rc=0
 daemon_reported="$(env -i PATH=/usr/bin:/bin HOME="$moved/home" "$moved/$name/bin/ba-daemon" --help 2>&1)" || rc=$?
 if [ "$rc" -ne 0 ]; then

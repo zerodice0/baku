@@ -71,15 +71,15 @@ if ([string]::IsNullOrWhiteSpace($env:CARGO_BUILD_JOBS)) {
 }
 
 if (-not $SkipRust) {
-    Write-Output "[build-blood-host] building ba-host-bridge (release, jobs=$($env:CARGO_BUILD_JOBS))"
+    Write-Output "[build-blood-host] building ba-host-bridge and ba-cli-bootstrap (release, jobs=$($env:CARGO_BUILD_JOBS))"
     $cargoArgs = @('build', '--manifest-path', ([IO.Path]::Combine($repoRoot, 'Cargo.toml')), '--release')
     if ($env:CARGO_LOCKED -eq 'true') {
         $cargoArgs += '--locked'
     }
-    $cargoArgs += @('-p', 'ba-host-bridge')
+    $cargoArgs += @('-p', 'ba-host-bridge', '-p', 'ba-cli-bootstrap')
     & cargo @cargoArgs
     if ($LASTEXITCODE -ne 0) {
-        Stop-HostBuild "cargo build -p ba-host-bridge failed (exit $LASTEXITCODE)"
+        Stop-HostBuild "cargo build for the Blood host failed (exit $LASTEXITCODE)"
     }
 }
 
@@ -163,12 +163,19 @@ if (-not $SkipBlood) {
         Stop-HostBuild "blood compiler not found: $bloodBin"
     }
 
+    $releaseDir = [IO.Path]::Combine($targetDir, 'release')
+    $bootstrap = [IO.Path]::Combine($releaseDir, 'ba_cli_bootstrap.lib')
+    if (-not (Test-Path -LiteralPath $bootstrap -PathType Leaf)) {
+        Stop-HostBuild "missing built archive: $bootstrap"
+    }
+
     $bloodMode = if ($Dev) { '--dev' } else { '--release' }
     $savedLib = $env:LIB
     $savedLibraryPath = $env:LIBRARY_PATH
     try {
-        $env:LIB = if ($savedLib) { "$libDir;$savedLib" } else { $libDir }
-        $env:LIBRARY_PATH = if ($savedLibraryPath) { "$libDir;$savedLibraryPath" } else { $libDir }
+        $linkDirs = "$releaseDir;$libDir"
+        $env:LIB = if ($savedLib) { "$linkDirs;$savedLib" } else { $linkDirs }
+        $env:LIBRARY_PATH = if ($savedLibraryPath) { "$linkDirs;$savedLibraryPath" } else { $linkDirs }
 
         Push-Location -LiteralPath $repoRoot
         try {

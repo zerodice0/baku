@@ -415,6 +415,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "ba-cli-bootstrap"
+version = "0.7.5"
+dependencies = [
+ "ba-protocol",
+ "libloading 0.8.9",
+]
+
+[[package]]
 name = "ba-cloth-gpu"
 version = "0.7.5"
 dependencies = [
