@@ -9,10 +9,11 @@ use serde_json::{Value, json};
 use std::process::Command;
 
 const OUT: &str = "BAKU_TEST_SCRIPT_JIT_OUT";
-const SCRIPTS: [(&str, &str); 3] = [
+const SCRIPTS: [(&str, &str); 4] = [
     ("values", include_str!("fixtures/script_jit/values.js")),
     ("control", include_str!("fixtures/script_jit/control.js")),
     ("runtime_objects", include_str!("fixtures/script_jit/runtime_objects.js")),
+    ("scene_reads", include_str!("fixtures/script_jit/scene_reads.js")),
 ];
 
 fn run(code: &str) -> Value {

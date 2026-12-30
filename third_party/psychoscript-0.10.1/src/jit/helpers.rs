@@ -181,12 +181,19 @@ const ARITH: [Arith; 11] = [
     Arith::StrictNe,
 ];
 
+/// Whether reading `o` may call its host's hook, which is program code: the interpreter's to run, as the values of the
+/// compiled frame are not on the VM's stack.
+fn hooked(vm: &Vm, o: Slot) -> bool {
+    o.obj()
+        .is_some_and(|id| matches!(vm.heap[id as usize].kind, Kind::HostItems(_)))
+}
+
 /// `obj[key]` in general.
 pub(super) unsafe extern "C" fn get_elem(vm: *mut Vm, o: u64, k: u64, site: *mut Site) -> u64 {
     let vm = unsafe { &mut *vm };
     let (o, k) = (Slot(o), Slot(k));
     unsafe { vm.jit.met(site, o) };
-    if k.obj().is_some() || !(o.obj().is_some() || o.is_str()) {
+    if k.obj().is_some() || !(o.obj().is_some() || o.is_str()) || hooked(vm, o) {
         return RETRY;
     }
     if o.is_str() {
@@ -208,7 +215,10 @@ pub(super) unsafe extern "C" fn get_prop(vm: *mut Vm, o: u64, key: Atom, site: *
     unsafe { vm.jit.met(site, o) };
     if o.is_str() {
         vm.atoms.clear_builder(o.payload());
-    } else if o.obj().is_none() {
+    } else if o
+        .obj()
+        .is_none_or(|id| hooked(vm, o) && !vm.has_key(id, key))
+    {
         return RETRY;
     }
     match vm.op_read(&o.get(), key) {
