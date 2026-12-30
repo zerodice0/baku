@@ -1,0 +1,106 @@
+// Each case runs hot enough to be compiled; the results are compared with the interpreter's.
+const out = {};
+const rep = (name, f, n = 3000) => {
+  let last;
+  const log = [];
+  for (let i = 0; i < n; i++) {
+    try { last = f(i); } catch (e) { last = String(e && e.message); }
+    if (i % 487 === 0) log.push(last);
+  }
+  log.push(last);
+  out[name] = log.map((v) => (typeof v === "number" ? (Object.is(v, -0) ? "-0" : String(v)) : v === undefined ? "undef" : JSON.stringify(v)));
+};
+const add = (a, b) => a + b;
+const st = (e) => String(e && e.message) + "|" + String(e && e.stack).split("\n").slice(0, 6).join(";");
+const tr = (f) => (i) => { try { return f(i); } catch (e) { return st(e); } };
+// Errors: message and place.
+rep("err_undef", tr((i) => { const o = i % 97 ? { a: { b: i } } : {}; return o.a.b + 1; }));
+rep("err_null_elem", tr((i) => { const a = i % 97 ? [1, 2] : null; return a[i & 1]; }));
+rep("err_call", tr((i) => { const f = i % 97 ? (x) => x + 1 : 3; return f(i); }));
+const deep = (n) => (n === 0 ? nope(n) : deep(n - 1) + 1);
+const nope = (n) => { if (n === 0) throw new TypeError("deep"); return n; };
+rep("err_deep", tr((i) => deep(i % 9)));
+const inf = (n) => inf(n + 1) + 1;
+rep("err_overflow", tr((i) => inf(i)), 4);
+const down = (n) => (n <= 0 ? 0 : 1 + down(n - 1));
+rep("recurse", (i) => down(i % 300));
+rep("const_assign", tr((i) => { const k = i; if (i % 50 === 0) k = 3; return k; }));
+rep("tdz", tr((i) => { if (i % 60 === 0) { const g = () => late; const r = g(); const late = 1; return r; } return i; }));
+// Handlers.
+rep("try_in_loop", (i) => { let s = 0; for (let k = 0; k < 6; k++) { try { if ((k + i) % 5 === 0) throw k; s += k; } catch (e) { s += 100 * e; } finally { s += 1; } } return s; });
+rep("finally_ret", (i) => { const f = () => { try { if (i % 3) return "t" + i; throw i; } catch (e) { return "c" + e; } finally { glob2++; } }; return f() + glob2; });
+let glob2 = 0;
+rep("try_type_change", (i) => { let v = i; try { v = v + 1; if (i % 71 === 0) { v = "s" + v; null.x; } v = v * 2; } catch (e) { return v + "!"; } return v; });
+rep("nested_try", (i) => { let s = ""; try { try { if (i % 4 === 0) throw 1; s += "a"; } finally { s += "f"; } s += "b"; } catch (e) { s += "c" + e; } return s; });
+rep("throw_across", (i) => { const g = (x) => { if (x % 9 === 0) throw new RangeError("r" + x); return x; }; let n = 0; for (let k = i; k < i + 12; k++) { try { n += g(k); } catch (e) { n -= e.message.length; } } return n; });
+// Destructuring and iterators.
+let closed = 0;
+const iter = (n) => ({ [Symbol.iterator]() { let k = 0; return { next: () => (k < n ? { value: k++, done: false } : { value: undefined, done: true }), return() { closed++; return {}; } }; } });
+rep("destr_iter", (i) => { const [a, b] = iter(i % 4); return [a, b, closed].join(); });
+rep("destr_mixed", (i) => { const src = i % 13 === 0 ? new Map([[1, 2], [3, i]]) : i % 11 === 0 ? "xyz" : [i, i + 1, i + 2]; const [a, , c] = src; return String(a) + c; });
+rep("destr_throw", tr((i) => { const [a] = i % 41 === 0 ? null : [i]; return a; }));
+rep("destr_rest", (i) => { const [a, ...r] = [i, 1, 2, i]; return a + r.length + r[2]; });
+rep("destr_default", (i) => { const [a = 5, b = a] = i % 2 ? [] : [undefined, i]; return a + b; });
+rep("destr_swap", (i) => { let a = i, b = i * 2; [a, b] = [b, a]; return a - b; });
+rep("destr_nested", (i) => { const [[a, b], { c: [d] }] = [[i, 1], { c: [i * 2] }]; return a + b + d; });
+rep("destr_hole", (i) => { const [a, b] = [, i]; return String(a) + b; });
+rep("forof_mut", (i) => { const a = [1, 2, 3]; let s = 0; for (const v of a) { if (a.length < 6) a.push(v + i); s += v; } return s; });
+rep("forof_shrink", (i) => { const a = [1, 2, 3, 4, i]; let s = 0; for (const v of a) { a.pop(); s += v; } return s; });
+rep("forof_ret", (i) => { const f = (a) => { for (const [k, v] of a) if (k === i % 5) return v; return -1; }; return f([[0, 1], [1, i], [3, 9]]); });
+rep("forof_throw", tr((i) => { for (const v of iter(5)) if (v === i % 6) throw new Error("x" + v + closed); return closed; }));
+rep("entries", (i) => { let s = 0; for (const [k, v] of [5, 6, i].entries()) s += k * v; return s; });
+rep("map_iter", (i) => { const m = new Map([[1, i], [2, 3]]); let s = 0; for (const [k, v] of m) s += k * v; for (const v of m.values()) s += v; return s; });
+// What a place sees changes.
+const poly = [(x) => x + 1, (x) => x * 2, (x) => "p" + x, Math.abs, (x) => [x].length];
+rep("poly_call", (i) => { let s = 0; for (let k = 0; k < 7; k++) { const r = poly[(i >> 6) % 5](k); s = s + r; } return s; });
+rep("poly_shape", (i) => { const o = [{ x: i }, { y: 1, x: 2 }, { x: "s", z: 1 }, Object.create({ x: 7 }), [1]][(i >> 5) % 5]; return String(o.x); });
+rep("poly_elem", (i) => { const o = [[1, 2, 3], new Float32Array([1.5, 2, 3]), "abc", { 0: 9, 1: 8, 2: 7 }, new Uint8Array(1)][(i >> 5) % 5]; return String(o[i % 3]); });
+rep("poly_arith", (i) => { const v = [1, 1.5, undefined, null, true, "4", NaN][(i >> 4) % 7]; return [v + 1, v * 2, v - 1, v < 2, v == 1, -v, v | 0, v ? 1 : 0, typeof v].join(); });
+rep("proto_change", (i) => { class A { m() { return 1; } } const a = new A(); let s = a.m(); if (i % 100 === 0) A.prototype.m = () => 50; s += a.m(); return s; });
+const K = { f: (x) => x + 1 };
+rep("redefine", (i) => { if (i === 2000) K.f = (x) => x - 1; let s = 0; for (let k = 0; k < 5; k++) s += K.f(k); return s; });
+rep("math_patch", (i) => { const o = Math.sqrt; if (i === 2500) Math.sqrt = () => 42; const r = Math.sqrt(i); Math.sqrt = o; return r; });
+rep("arr_len_set", (i) => { const a = [1, 2, 3, 4]; a.length = i % 5; let s = 0; for (let k = 0; k < 4; k++) s += a[k] ?? 10; return s + a.length; });
+rep("arr_frozen", tr((i) => { const a = i % 53 ? [1, 2] : Object.freeze([1, 2]); a[0] = i; return a[0]; }));
+rep("arr_big_index", (i) => { const a = []; a[i % 40] = 1; a[4000000000] = 2; a[-1] = 3; a[1.5] = 4; return a.length + a[-1] + a[1.5]; });
+rep("typed_kinds", (i) => [Int8Array, Uint8Array, Uint8ClampedArray, Int16Array, Uint16Array, Int32Array, Uint32Array, Float32Array, Float64Array].map((C) => { const t = new C(3); t[0] = i * 1000.7; t[1] = -i; t[2] = "7"; return t[0] + t[1] + t[2]; }).join());
+rep("typed_sub", (i) => { const t = new Float64Array(8), u = t.subarray(2, 5); u[1] = i; u[4] = 5; return t[3] + (u[4] ?? 100); });
+rep("u32", (i) => { const a = new Uint32Array(1); a[0] = -i; return a[0] + 1; });
+rep("setter", (i) => { let k = 0; const o = { set v(x) { k += x; }, get v() { return k; } }; o.v = i; o.v = 2; return o.v; });
+rep("frozen_set", tr((i) => { const o = Object.freeze({ a: 1 }); if (i % 77 === 0) o.a = 2; return o.a; }));
+rep("delete", (i) => { const o = { a: 1, b: i, c: 3 }; if (i & 1) delete o.b; o.d = 4; return Object.keys(o).join() + o.b; });
+rep("proxy", (i) => { const p = new Proxy({}, { get: (t, k) => k + i }); return p.zz + p[3]; }, 1200);
+rep("bigint", (i) => { const x = i % 90 ? i : BigInt(i); return typeof x === "bigint" ? String(x + 1n) : x + 1; });
+rep("bigint_mix", tr((i) => (i % 90 ? i : BigInt(i)) + 1));
+rep("symbol_arith", tr((i) => (i % 90 ? i : Symbol("q")) * 2));
+rep("arguments", (i) => { function f() { return arguments.length + arguments[1]; } return f(i, 2, 3); });
+rep("args_few", (i) => { const f = (a, b, c) => String(a) + b + c; return f(i) + f(i, 1) + f(1, 2, 3, 4); });
+rep("this", (i) => { const o = { k: i, f() { return [1, 2].map((v) => v * this.k)[1]; } }; return o.f(); });
+rep("class", (i) => { class V { constructor(x) { this.x = x; } add(o) { return new V(this.x + o.x); } get d() { return this.x * 2; } static z() { return new V(0); } } return V.z().add(new V(i)).add(new V(1)).d; });
+rep("inherit", (i) => { class A { constructor() { this.a = i; } f() { return this.a; } } class B extends A { constructor() { super(); this.b = 1; } f() { return super.f() + this.b; } } return new B().f(); });
+rep("gen", (i) => { function* g(n) { for (let k = 0; k < n; k++) yield k * i; } let s = 0; for (const v of g(5)) s += v; return s; });
+rep("spread_call", (i) => Math.max(...[i, 5, 7]) + [...[1, 2], ...[i]].length);
+rep("closure_mut", (i) => { const fs = []; for (let k = 0; k < 4; k++) { let c = k; fs.push(() => (c += i)); } let s = 0; for (const f of fs) { f(); s += f(); } return s; });
+rep("counter", (() => { let n = 0, f = 0.5; const inc = () => { n++; f += 0.25; return n + f; }; return () => inc() + inc(); })());
+rep("switch", (i) => { switch (i % 6) { case 0: return "z"; case 1: case 2: return i; case 3: { let q = i; q++; return q; } default: return [i].length; } });
+rep("labels", (i) => { let s = 0; outer: for (let a = 0; a < 5; a++) for (let b = 0; b < 5; b++) { if (b === i % 5) continue outer; if (a === 3) break outer; s += a * b; } return s; });
+rep("do_while", (i) => { let n = i, s = 0; do { s += n & 1; n >>= 1; } while (n); return s; });
+rep("logic", (i) => [i % 2 && "a", i % 3 || null, (i % 4 ? null : undefined) ?? i, !(i % 5), !!i].join());
+rep("cmp", (i) => { const a = [i, "5", null, undefined, NaN, true, "a"], b = [5, 5, 0, null, NaN, 1, "b"]; let s = ""; for (let k = 0; k < 7; k++) s += +(a[k] < b[k]) + +(a[k] >= b[k]) + +(a[k] == b[k]) + +(a[k] === b[k]); return s; });
+rep("str_ops", (i) => { const s = "k" + i; return s[0] + s[s.length - 1] + s.charCodeAt(1) + s.slice(1, 2) + (s === "k5") + (s < "k5") + `${i}:${s}`; });
+rep("int_edges", (i) => { const big = 2147483647 - (i % 3), sm = -2147483648 + (i % 3); return [big + 1, sm - 1, -sm, big * big, big * sm, sm % -1, big << 1, big >>> 31, sm >> 31, (big + 1) | 0, ++([big][0]) ].join(); });
+rep("inc_types", (i) => { let a = i % 80 === 0 ? "7" : i, b = i % 90 === 0 ? undefined : i; a++; b--; return a + "," + b; });
+rep("num_keys", (i) => { const o = {}; for (let k = 0; k < 5; k++) o[k * 2] = k; o["1.5"] = i; return o[4] + o[1.5] + Object.keys(o).join(); });
+rep("in_inst", (i) => { const o = { a: 1 }; return ["a" in o, "b" in o, [] instanceof Array, 0 in [i]].join(); });
+rep("sort", (i) => { const a = []; for (let k = 0; k < 12; k++) a.push((k * 7919 + i) % 31); a.sort((x, y) => x - y); return a.join(); }, 1500);
+rep("sort_throw", tr((i) => [3, 1, 2].sort((a, b) => { if (i % 30 === 0) throw new Error("cmp"); return a - b; }).join()));
+rep("reduce_nested", (i) => [1, 2, 3].reduce((s, a) => s + [a, i].reduce((t, b) => t + b * a, 0), 0));
+rep("gc_pressure", (i) => { const keep = []; for (let k = 0; k < 40; k++) { const v = [k, { z: [k, i] }, "s" + k]; if (k % 9 === 0) keep.push(v); } return keep.reduce((s, v) => s + v[1].z[0] + v[2].length, 0); });
+rep("long_locals", (i) => { let a = i, b = a + 1, c = b * .5, d = c - a, e = d * d, f = e + 1, g = f / 3, h = g + a, k = h - b, l = k * c, m = l + d; for (let q = 0; q < 5; q++) { [a, b, c, d] = [b, c, d, a]; e += f * g; h -= k; m += l * q; } return a + b * 2 + c * 3 + d * 4 + e + h + m; });
+rep("json", (i) => JSON.stringify({ a: [i, 1.5, null], b: { c: "x" + i } }));
+rep("regex", (i) => ("a" + i + "b").replace(/\d+/, (m) => m * 2));
+const log = [];
+const p = (async () => { for (let k = 0; k < 2500; k++) { const v = await k; if (k % 600 === 0) log.push(v); } })();
+await p;
+out.async = log.join();
+return out;

@@ -3,6 +3,7 @@
 //! Coordinates are Blender's: right-handed, Z up, metres. Normals and UVs are
 //! per face corner, so a format's own seams survive; UV v points up.
 use glam::{DMat3, Mat4, Vec3};
+use rayon::prelude::*;
 use std::collections::BTreeMap;
 
 pub const IDENTITY: [f32; 12] = [1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0.];
@@ -993,8 +994,9 @@ impl Model {
                 material.name
             ));
         }
-        for mesh in &mut self.meshes {
-            let dropped = mesh.sanitize()?;
+        let dropped: Vec<_> = self.meshes.par_iter_mut().map(Mesh::sanitize).collect();
+        for (mesh, dropped) in self.meshes.iter().zip(dropped) {
+            let dropped = dropped?;
             if dropped > 0 {
                 self.warnings.push(format!(
                     "{}: dropped {dropped} face(s) with fewer than three distinct vertices",

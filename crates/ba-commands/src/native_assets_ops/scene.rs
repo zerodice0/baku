@@ -10,6 +10,7 @@ use ba_core::dom::{
 };
 use ba_protocol::{CommandError, ErrorCode};
 use glam::{EulerRot, Mat3, Mat4, Quat, Vec3};
+use rayon::prelude::*;
 use serde_json::{Value, json};
 use std::{borrow::Cow, collections::{BTreeMap, HashMap, HashSet}};
 
@@ -1161,7 +1162,8 @@ fn shading(mesh: &Mesh) -> (Vec<bool>, Vec<bool>) {
 
     let near = |a: Vec3, b: Vec3| a.dot(b) > 1.0 - 1e-4;
     let mut sharp_face = Vec::with_capacity(mesh.face_count());
-    let mut edges = HashMap::new();
+    // A closed triangle mesh has half as many edges as corners.
+    let mut edges = rustc_hash::FxHashMap::with_capacity_and_hasher(mesh.corners.len() / 2, Default::default());
     let mut sharp_edge = Vec::new();
     for face in mesh.faces() {
         let own = mesh.face_normal(face.clone());
@@ -1200,6 +1202,27 @@ fn shading(mesh: &Mesh) -> (Vec<bool>, Vec<bool>) {
         sharp_edge.clear();
     }
     (sharp_face, sharp_edge)
+}
+
+type Placement = ([f32; 3], [f32; 3], [f32; 3]);
+type Shading = (Vec<bool>, Vec<bool>);
+
+/// What installing a mesh works out from the mesh alone. The document is not
+/// involved, so [`build`] prepares every mesh before it writes the first.
+fn prepare(
+    mesh: &mut Mesh, merge_vertices: bool, point_normals: bool,
+) -> Result<(Placement, Option<Shading>), String> {
+    let placement = decompose(mesh.matrix()).unwrap_or_else(|| {
+        mesh.bake();
+        ([0.; 3], [0.; 3], [1.; 3])
+    });
+    if merge_vertices {
+        weld(mesh);
+        // Welding can fold a face onto one vertex.
+        mesh.sanitize()?;
+    }
+    let shading = (mesh.sharp_faces.is_none() && !point_normals).then(|| shading(mesh));
+    Ok((placement, shading))
 }
 
 /// A name an ID of this document can carry: no NUL, never empty, and no
@@ -2003,17 +2026,16 @@ pub fn build(
         }
         let before: HashSet<Handle> = engine.items(Kind::Action).into_iter().collect();
         let mut mesh_keys = Vec::with_capacity(model.meshes.len());
-        for (index, mut mesh) in std::mem::take(&mut model.meshes).into_iter().enumerate() {
-            let identity = ([0.; 3], [0.; 3], [1.; 3]);
-            let (location, rotation, scale) = decompose(mesh.matrix()).unwrap_or_else(|| {
-                mesh.bake();
-                identity
-            });
-            if options.merge_vertices {
-                weld(&mut mesh);
-                // Welding can fold a face onto one vertex.
-                mesh.sanitize().map_err(ShimError::value)?;
-            }
+        let point_normals = &model.obj.point_normals;
+        let prepared: Vec<_> = std::mem::take(&mut model.meshes).into_par_iter().enumerate()
+            .map(|(index, mut mesh)| {
+                let point_normals = point_normals.get(index).is_some_and(Option::is_some);
+                let prepared = prepare(&mut mesh, options.merge_vertices, point_normals);
+                (mesh, prepared)
+            })
+            .collect();
+        for (index, (mut mesh, prepared)) in prepared.into_iter().enumerate() {
+            let ((location, rotation, scale), shading) = prepared.map_err(ShimError::value)?;
             let name = id_name(engine, &mesh.name, "Mesh");
             let data = engine.create(Kind::Mesh, &name)?;
             let object = engine.create_object(&name, Some(data))?;
@@ -2045,8 +2067,7 @@ pub fn build(
             let blender_normals = mesh.sharp_faces.is_some();
             let (sharp_face, sharp_edge) = match mesh.sharp_faces.take() {
                 Some(sharp) => (sharp, Vec::new()),
-                None if point_normals.is_some() => (Vec::new(), Vec::new()),
-                None => shading(&mesh),
+                None => shading.unwrap_or_default(),
             };
             let material_indices = if mesh.face_slots.is_empty() || used.is_empty() {
                 Vec::new()

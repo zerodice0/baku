@@ -404,6 +404,9 @@ mod script_rollback_success;
 #[path = "script_rollback_unused_linked.rs"]
 mod script_rollback_unused_linked;
 #[cfg(feature = "script")]
+#[path = "script_jit.rs"]
+mod script_jit;
+#[cfg(feature = "script")]
 #[path = "script_run.rs"]
 mod script_run;
 #[cfg(not(feature = "script"))]
