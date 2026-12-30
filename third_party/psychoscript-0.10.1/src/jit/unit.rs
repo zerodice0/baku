@@ -442,10 +442,10 @@ impl Vm {
         if !self.jit.ready && !self.jit_setup() {
             return Entered::Stay;
         }
-        if self.jit.stale || self.jit.base_writes != self.heap.base_writes {
-            let wrote = self.jit.units != 0 && self.jit.base_writes != self.heap.base_writes;
+        if self.jit.stale || self.jit.base_writes != self.heap.base_writes() {
+            let wrote = self.jit.units != 0 && self.jit.base_writes != self.heap.base_writes();
             self.jit.clear();
-            self.jit.base_writes = self.heap.base_writes;
+            self.jit.base_writes = self.heap.base_writes();
             if wrote {
                 self.jit.drops += 1;
                 if self.jit.drops > 40 {
@@ -744,10 +744,14 @@ impl Vm {
 /// whose conversion could call the program: compiled code may call it.
 pub(super) fn pure_native(vm: &Vm, id: Id) -> bool {
     let std = &vm.realm;
+    let Kind::Native { name, .. } = vm.heap[id as usize].kind else {
+        return false;
+    };
     let on = |proto: Id, names: &[&str]| {
         names.iter().any(|n| {
             vm.atoms.lookup(n).is_some_and(|a| {
-                vm.heap[proto as usize]
+                a == name
+                    && vm.heap[proto as usize]
                     .props
                     .get(a, &vm.shapes)
                     .is_some_and(|v| matches!(v, Value::Obj(o) if o == id))

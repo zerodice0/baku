@@ -629,13 +629,30 @@ pub struct Heap {
     /// the chunks. Empty in a heap made from scratch, as the image's is.
     base: Base,
     len: usize,
-    /// Writes to the fresh runtime's objects, which compiled code assumes do not change (`jit`).
-    pub(crate) base_writes: u64,
+    /// What compiled code assumes of the fresh runtime's objects (`jit`), once it assumes something. One word, for
+    /// `vm::layout`.
+    assumptions: Option<Box<Assumptions>>,
     pub(crate) marking: bool,
     /// The run has made a `WeakMap` or `WeakSet`: marking looks for the tables it reaches and the keys values wait for,
     /// and a run with none pays nothing for them.
     pub(crate) weak: bool,
     marks: Marks,
+}
+
+struct Assumptions {
+    /// Writes to the objects that were `Assumed::Fixed`.
+    writes: u64,
+    /// Of each object.
+    of: Vec<Assumed>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Assumed {
+    Nothing,
+    /// Some code read a property of it as a constant.
+    Fixed,
+    /// It was written after that, and may be again.
+    Changes,
 }
 
 enum Base {
@@ -931,7 +948,7 @@ impl Heap {
             chunks: vec![Vec::with_capacity(n.min(HEAP_CHUNK))],
             base: Base::Own(Vec::new()),
             len: 0,
-            base_writes: 0,
+            assumptions: None,
             marking: false,
             weak: false,
             marks: Marks::default(),
@@ -1114,11 +1131,35 @@ impl Heap {
     fn slot_mut(&mut self, i: usize) -> &mut Obj {
         let base = self.base.get().len();
         if i < base {
-            self.base_writes += 1;
+            if let Some(a) = &mut self.assumptions
+                && a.of[i] == Assumed::Fixed
+            {
+                a.of[i] = Assumed::Changes;
+                a.writes += 1;
+            }
             return &mut self.own_base()[i];
         }
         let i = i - base;
         &mut self.chunks[i >> HEAP_CHUNK_BITS][i & HEAP_CHUNK_MASK]
+    }
+
+    /// Whether object `i`, one of the fresh runtime's, was written after code assumed it is not.
+    pub(crate) fn base_changes(&self, i: usize) -> bool {
+        self.assumptions.as_ref().is_some_and(|a| a.of[i] == Assumed::Changes)
+    }
+
+    /// Writes so far to the fresh runtime's objects that code assumed do not change.
+    #[inline(always)]
+    pub(crate) fn base_writes(&self) -> u64 {
+        self.assumptions.as_ref().map_or(0, |a| a.writes)
+    }
+
+    /// Has the next write to object `i`, one of the fresh runtime's, count in `base_writes`.
+    pub(crate) fn assume_base(&mut self, i: usize) {
+        let n = self.base_len();
+        let a = self.assumptions
+            .get_or_insert_with(|| Box::new(Assumptions { writes: 0, of: vec![Assumed::Nothing; n] }));
+        a.of[i] = Assumed::Fixed;
     }
 
     /// Gives the first chunk its full size, so that no object past the fresh runtime's moves from here on.
