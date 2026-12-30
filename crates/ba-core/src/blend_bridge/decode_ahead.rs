@@ -13,6 +13,8 @@ use std::sync::Arc;
 const WINDOW_BYTES: usize = 256 << 20;
 /// Less work than this does not pay for waking the pool.
 const MIN_BYTES: usize = 512 << 10;
+/// A window over this returns its freed pages to the system once the loop is done.
+const TRIM_BYTES: usize = 64 << 20;
 
 pub(super) enum Need {
     /// No user: the loop only checks that the mesh is readable.
@@ -67,6 +69,20 @@ pub(super) struct DecodeAhead<'a, 'b> {
     jobs: std::iter::Peekable<std::vec::IntoIter<(u64, Need, usize)>>,
     shared: HashMap<u64, Arc<Mesh>>,
     ready: HashMap<u64, Ready>,
+    trim: bool,
+}
+
+impl Drop for DecodeAhead<'_, '_> {
+    fn drop(&mut self) {
+        if self.trim {
+            self.shared.clear();
+            self.ready.clear();
+            // Each worker decoded in its own arena, which glibc otherwise keeps at its peak.
+            #[cfg(all(target_os = "linux", target_env = "gnu"))]
+            // SAFETY: releases only free pages.
+            unsafe { libc::malloc_trim(0) };
+        }
+    }
 }
 
 impl<'a, 'b> DecodeAhead<'a, 'b> {
@@ -84,7 +100,7 @@ impl<'a, 'b> DecodeAhead<'a, 'b> {
         if total < MIN_BYTES || jobs.len() < 2 {
             jobs.retain(|(old, ..)| shared.contains_key(old));
         }
-        Self { blend, cache, jobs: jobs.into_iter().peekable(), shared, ready: HashMap::new() }
+        Self { blend, cache, jobs: jobs.into_iter().peekable(), shared, ready: HashMap::new(), trim: false }
     }
 
     pub(super) fn take(&mut self, old: u64) -> Option<Ready> {
@@ -105,6 +121,7 @@ impl<'a, 'b> DecodeAhead<'a, 'b> {
             let shared = self.shared.remove(&old);
             window.push((old, need, shared));
         }
+        self.trim |= bytes >= TRIM_BYTES;
         let (blend, cache) = (self.blend, self.cache);
         let decode = |(old, need, shared): (u64, Need, Option<Arc<Mesh>>)| {
             let mesh = match (shared, &need, cache) {
