@@ -526,109 +526,121 @@ fn fan_normals_inner(
         if c == m.face_offsets[face] as usize { m.face_offsets[face + 1] as usize - 1 } else { c - 1 }
     };
     let point = |i: usize| m.positions[m.corner_verts[i] as usize];
-    let mut result = vec![[0.; 3]; count];
-    let mut fan = Vec::new();
+    // Walking the links is cheap and ordered; each fan's normal is independent.
+    let mut fans: Vec<u32> = Vec::with_capacity(count);
+    let mut ends = Vec::new();
     for open in [true, false] {
         for (start, &outside) in boundary.iter().enumerate() {
             if outside != open || link[start] == CUSTOM_NORMAL_SHARP {
                 continue;
             }
-            let center = point(start);
-            let direction = |i: usize| normalize(sub(point(i), center));
-            fan.clear();
+            let first = fans.len();
             let mut c = start;
-            let mut n = [0.; 3];
-            let mut sum = [0i64; 2];
             loop {
-                fan.push(c);
-                let angle = corner_angle(dot(direction(prev(c)), direction(next(c))));
-                let normal = face_normals[owner[c] as usize];
-                for k in 0..3 {
-                    n[k] += normal[k] * angle;
-                }
-                if let Some(pairs) = pairs {
-                    for (s, q) in sum.iter_mut().zip(pairs[c]) {
-                        *s += i64::from(q);
-                    }
-                }
+                fans.push(c as u32);
                 let other = std::mem::replace(&mut link[c], CUSTOM_NORMAL_SHARP);
                 if other == CUSTOM_NORMAL_NONE || other as usize == start {
                     break;
                 }
-                if other == CUSTOM_NORMAL_SHARP || fan.len() > count {
+                if other == CUSTOM_NORMAL_SHARP || fans.len() - first > count {
                     bail!("invalid corner fan");
                 }
                 c = other as usize;
             }
-            n = if fan.len() == 1 || dot(n, n) == 0. {
-                face_normals[owner[start] as usize]
-            } else {
-                normalize(n)
-            };
-            let has_custom_in = custom_in.is_some_and(|(_, ci)| fan.iter().any(|&i| ci[i].is_some()));
-            if sum == [0, 0] && !has_custom_in {
-                for &i in &fan {
-                    result[i] = n;
-                }
-                continue;
+            ends.push(fans.len());
+        }
+    }
+    let evaluate = |fan: &[u32]| {
+        let corners = || fan.iter().map(|&i| i as usize);
+        let (start, end) = (fan[0] as usize, fan[fan.len() - 1] as usize);
+        let open = boundary[start];
+        let center = point(start);
+        let direction = |i: usize| normalize(sub(point(i), center));
+        let mut n = [0.; 3];
+        let mut sum = [0i64; 2];
+        for c in corners() {
+            let angle = corner_angle(dot(direction(prev(c)), direction(next(c))));
+            let normal = face_normals[owner[c] as usize];
+            for k in 0..3 {
+                n[k] += normal[k] * angle;
             }
-            let first = direction(next(start));
-            let last = direction(prev(c));
-            let mut alpha = fan
-                .iter()
-                .map(|&i| corner_angle(dot(n, direction(next(i)))))
-                .sum::<f32>();
+            if let Some(pairs) = pairs {
+                for (s, q) in sum.iter_mut().zip(pairs[c]) {
+                    *s += i64::from(q);
+                }
+            }
+        }
+        n = if fan.len() == 1 || dot(n, n) == 0. {
+            face_normals[owner[start] as usize]
+        } else {
+            normalize(n)
+        };
+        let has_custom_in = custom_in.is_some_and(|(_, ci)| corners().any(|i| ci[i].is_some()));
+        if sum == [0, 0] && !has_custom_in {
+            return n;
+        }
+        let first = direction(next(start));
+        let last = direction(prev(end));
+        let mut alpha = corners()
+            .map(|i| corner_angle(dot(n, direction(next(i)))))
+            .sum::<f32>();
+        if open {
+            alpha += corner_angle(dot(n, last));
+        }
+        alpha /= (fan.len() + usize::from(open)) as f32;
+        if let Some((bmesh_normals, ci)) = custom_in {
+            // `bevel_harden_normals` encodes in the BMesh's spaces, which
+            // differ from the mesh's in rounding.
+            let edge = |i: usize| normalize_reciprocal(sub(point(i), center));
+            let mut bn = bmesh_normals[owner[start] as usize];
+            if fan.len() > 1 {
+                let mut total = [0.; 3];
+                for i in corners() {
+                    let angle = corner_angle(dot(edge(prev(i)), edge(next(i))));
+                    for k in 0..3 {
+                        total[k] += bmesh_normals[owner[i] as usize][k] * angle;
+                    }
+                }
+                if dot(total, total) != 0. {
+                    bn = normalize_reciprocal(total);
+                }
+            }
+            let (bfirst, blast) = (edge(next(start)), edge(prev(end)));
+            let mut balpha = corners().map(|i| corner_angle(dot(bn, edge(next(i))))).sum::<f32>();
             if open {
-                alpha += corner_angle(dot(n, last));
+                balpha += corner_angle(dot(bn, blast));
             }
-            alpha /= (fan.len() + usize::from(open)) as f32;
-            if let Some((bmesh_normals, ci)) = custom_in {
-                // `bevel_harden_normals` encodes in the BMesh's spaces, which
-                // differ from the mesh's in rounding.
-                let edge = |i: usize| normalize_reciprocal(sub(point(i), center));
-                let mut bn = bmesh_normals[owner[start] as usize];
-                if fan.len() > 1 {
-                    let mut total = [0.; 3];
-                    for &i in &fan {
-                        let angle = corner_angle(dot(edge(prev(i)), edge(next(i))));
-                        for k in 0..3 {
-                            total[k] += bmesh_normals[owner[i] as usize][k] * angle;
-                        }
-                    }
-                    if dot(total, total) != 0. {
-                        bn = normalize_reciprocal(total);
-                    }
-                }
-                let (bfirst, blast) = (edge(next(start)), edge(prev(c)));
-                let mut balpha = fan.iter().map(|&i| corner_angle(dot(bn, edge(next(i))))).sum::<f32>();
-                if open {
-                    balpha += corner_angle(dot(bn, blast));
-                }
-                balpha /= (fan.len() + usize::from(open)) as f32;
-                for &i in &fan {
-                    if let Some(cn) = ci[i] {
-                        let q = encode_corner_normal(bn, bfirst, blast, balpha, cn);
-                        let old = pairs.map_or([0, 0], |pairs| pairs[i]);
-                        sum[0] += i64::from(q[0]) - i64::from(old[0]);
-                        sum[1] += i64::from(q[1]) - i64::from(old[1]);
-                    }
-                }
-                if sum == [0, 0] {
-                    for &i in &fan {
-                        result[i] = n;
-                    }
-                    continue;
+            balpha /= (fan.len() + usize::from(open)) as f32;
+            for i in corners() {
+                if let Some(cn) = ci[i] {
+                    let q = encode_corner_normal(bn, bfirst, blast, balpha, cn);
+                    let old = pairs.map_or([0, 0], |pairs| pairs[i]);
+                    sum[0] += i64::from(q[0]) - i64::from(old[0]);
+                    sum[1] += i64::from(q[1]) - i64::from(old[1]);
                 }
             }
-            let value = decode_corner_normal(
-                n,
-                first,
-                last,
-                alpha,
-                sum.map(|x| (x / fan.len() as i64) as i16),
-            );
-            for &i in &fan {
-                result[i] = value;
+            if sum == [0, 0] {
+                return n;
+            }
+        }
+        decode_corner_normal(n, first, last, alpha, sum.map(|x| (x / fan.len() as i64) as i16))
+    };
+    let fan = |k: usize| &fans[if k == 0 { 0 } else { ends[k - 1] }..ends[k]];
+    let mut result = vec![[0.; 3]; count];
+    if count < 16 * 1024 {
+        for k in 0..ends.len() {
+            let value = evaluate(fan(k));
+            for &i in fan(k) {
+                result[i as usize] = value;
+            }
+        }
+    } else {
+        use rayon::prelude::*;
+        let values: Vec<_> = (0..ends.len()).into_par_iter().with_min_len(1024)
+            .map(|k| evaluate(fan(k))).collect();
+        for (k, value) in values.into_iter().enumerate() {
+            for &i in fan(k) {
+                result[i as usize] = value;
             }
         }
     }
