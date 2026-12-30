@@ -384,6 +384,8 @@ function Test-Package([string] $Package, [string] $Version) {
         $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
         $reported = (& ([IO.Path]::Combine($bin, 'ba.exe')) --version | Out-String).Trim()
         if ($LASTEXITCODE -ne 0) { Stop-Build "packed ba --version exited $LASTEXITCODE" }
+        & ([IO.Path]::Combine($bin, 'ba.exe')) --help | Out-Null
+        if ($LASTEXITCODE -ne 0) { Stop-Build "packed ba could not load its engine (exit $LASTEXITCODE)" }
         $daemon = (& ([IO.Path]::Combine($bin, 'ba-daemon.exe')) --help | Out-String).Trim()
         if ($LASTEXITCODE -ne 0) { Stop-Build "packed ba-daemon --help exited $LASTEXITCODE" }
         $workerReport = (& $worker --version --features | Out-String).Trim()

@@ -7,15 +7,15 @@ Package {
         Dep { name: "baku_client", allow_ffi: true, caps: [.Net, .Fs, .Clock, .Env] }
     ]
     ffi: .Some { value: Ffi {
-        symbols: ["ba_eng_*", "ba_farm_run", "ba_cli_dispatch", "baku_poll_fds", "baku_scm_*"]
+        symbols: ["ba_eng_*", "ba_farm_run", "ba_cli_dispatch", "ba_cli_bootstrap", "baku_poll_fds", "baku_scm_*"]
         macos: Link {
-            libs: ["ba_ffi"]
+            libs: ["ba_cli_bootstrap"]
             ld_flags: [
                 "-Wl,-rpath,@executable_path/../lib"
                 "-Wl,-rpath,@loader_path/../lib"
             ]
         }
-        linux: Link { libs: ["ba_ffi", "pthread", "dl"] }
-        windows: Link { libs: ["ba_ffi.dll", "ws2_32", "advapi32", "bcrypt"] }
+        linux: Link { libs: ["ba_cli_bootstrap", "gcc_s", "pthread", "dl", "rt", "util", "m"] }
+        windows: Link { libs: ["ba_cli_bootstrap", "ws2_32", "advapi32", "bcrypt", "ntdll", "userenv", "dbghelp"] }
     } }
 }

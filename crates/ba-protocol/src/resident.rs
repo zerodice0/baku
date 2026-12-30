@@ -11,10 +11,10 @@ use std::{
     ffi::OsString,
     fs::{self, DirBuilder, File},
     hash::{DefaultHasher, Hash, Hasher},
-    io::{self, IoSlice, IoSliceMut},
+    io::{self, IoSlice, IoSliceMut, Seek, Write},
     mem::MaybeUninit,
     os::{
-        fd::{BorrowedFd, OwnedFd},
+        fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd},
         unix::{
             ffi::{OsStrExt, OsStringExt},
             fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
@@ -37,14 +37,21 @@ static PROCESS: OnceLock<(&str, libc::mode_t, u64)> = OnceLock::new();
 /// Called at ba startup, before spawning threads or stripping cloud credentials.
 /// Other executables embedding MCP do not opt into the private CLI protocol.
 pub fn init(build: &'static str) {
-    // SAFETY: startup is single-threaded. Restore the mask before creating files.
-    let mask = unsafe {
-        let mask = libc::umask(0o777);
-        libc::umask(mask);
-        mask
-    };
-    let secrets = hash_env(|key| key.starts_with(b"BAKU_") && key.ends_with(b"_API_KEY"));
-    let _ = PROCESS.set((build, mask, secrets));
+    PROCESS.get_or_init(|| {
+        // SAFETY: startup is single-threaded. Restore the mask before creating files.
+        let mask = unsafe {
+            let mask = libc::umask(0o777);
+            libc::umask(mask);
+            mask
+        };
+        (build, mask, hash_env(is_cloud_key))
+    });
+}
+
+fn is_cloud_key(name: &[u8]) -> bool {
+    name.starts_with(b"BAKU_") && name.ends_with(b"_API_KEY")
+        && (14..=96).contains(&name.len())
+        && name.iter().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || *b == b'_')
 }
 
 fn hash_env(include: impl Fn(&[u8]) -> bool) -> u64 {
@@ -67,7 +74,8 @@ fn affects_execution(name: &[u8]) -> bool {
         b"HOME", b"USER", b"PATH", b"SHELL", b"TMPDIR", b"TZ", b"LANG", b"OCIO", b"TERM",
         b"NO_COLOR", b"DISPLAY", b"WAYLAND_DISPLAY", b"DBUS_SESSION_BUS_ADDRESS",
     ];
-    PREFIXES.iter().any(|prefix| name.starts_with(prefix)) || NAMES.contains(&name)
+    !is_cloud_key(name)
+        && (PREFIXES.iter().any(|prefix| name.starts_with(prefix)) || NAMES.contains(&name))
 }
 
 fn hash(value: &impl Hash) -> u64 {
@@ -77,7 +85,7 @@ fn hash(value: &impl Hash) -> u64 {
 }
 
 #[derive(Hash, PartialEq, Eq)]
-pub struct ExecutableStamp {
+struct FileStamp {
     path: PathBuf,
     len: u64,
     modified: SystemTime,
@@ -85,13 +93,8 @@ pub struct ExecutableStamp {
     inode: u64,
 }
 
-impl ExecutableStamp {
-    pub fn read(exe: &Path) -> io::Result<Self> {
-        Self::from_path(exe.canonicalize()?)
-    }
-
-    fn from_path(path: PathBuf) -> io::Result<Self> {
-        let meta = path.metadata()?;
+impl FileStamp {
+    fn read(path: PathBuf, meta: fs::Metadata) -> io::Result<Self> {
         Ok(Self {
             path,
             len: meta.len(),
@@ -101,12 +104,55 @@ impl ExecutableStamp {
         })
     }
 
-    pub fn unchanged(&self) -> bool {
+    fn unchanged(&self) -> bool {
         self.path.metadata().is_ok_and(|meta| {
             meta.len() == self.len && meta.dev() == self.device && meta.ino() == self.inode
                 && meta.modified().is_ok_and(|modified| modified == self.modified)
         })
     }
+}
+
+#[derive(Hash, PartialEq, Eq)]
+pub struct ExecutableStamp {
+    exe: FileStamp,
+    library: Option<FileStamp>,
+}
+
+impl ExecutableStamp {
+    pub fn read(exe: &Path) -> io::Result<Self> {
+        Self::from_path(exe.canonicalize()?)
+    }
+
+    fn from_path(path: PathBuf) -> io::Result<Self> {
+        let library = library_stamp(&path)?;
+        let meta = path.metadata()?;
+        Ok(Self { exe: FileStamp::read(path, meta)?, library })
+    }
+
+    pub fn unchanged(&self) -> bool {
+        self.exe.unchanged() && library_stamp(&self.exe.path).is_ok_and(|stamp| stamp == self.library)
+    }
+}
+
+pub const HOST_LIBRARY: &str = if cfg!(target_os = "macos") { "libba_ffi.dylib" } else { "libba_ffi.so" };
+
+/// Match the CLI package's install layout, from most to least specific.
+pub fn host_library_candidates(exe: &Path) -> impl Iterator<Item = PathBuf> + '_ {
+    exe.parent().into_iter().flat_map(|dir| {
+        ["../lib", "lib", ""].into_iter().map(move |subdir| dir.join(subdir).join(HOST_LIBRARY))
+    })
+}
+
+fn library_stamp(exe: &Path) -> io::Result<Option<FileStamp>> {
+    for path in host_library_candidates(exe) {
+        match path.metadata() {
+            Ok(meta) if meta.is_file() => return FileStamp::read(path, meta).map(Some),
+            Ok(_) => (),
+            Err(err) if matches!(err.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory) => (),
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(None)
 }
 
 /// Parts of the slot key that are fixed after an MCP process configures its environment.
@@ -293,16 +339,22 @@ impl Slot {
         Self::for_selection(selection, cwd, &SlotIdentity::read(exe).ok()?)
     }
 
-    pub fn acquire_current(argv: &[String], build: &'static str) -> Option<(Self, PathBuf, PathBuf)> {
+    fn acquire_current(
+        argv: &[String], build: &'static str, require_host: bool,
+    ) -> Option<(Self, PathBuf, PathBuf)> {
         let selection = select(argv)?;
         init(build);
         let exe = env::current_exe().ok()?;
         let cwd = env::current_dir().ok()?;
         // Linux's /proc/self/exe already supplies the resolved executable path.
         #[cfg(target_os = "linux")]
-        let identity = SlotIdentity::new(ExecutableStamp::from_path(exe.clone()).ok()?);
+        let stamp = ExecutableStamp::from_path(exe.clone()).ok()?;
         #[cfg(not(target_os = "linux"))]
-        let identity = SlotIdentity::read(&exe).ok()?;
+        let stamp = ExecutableStamp::read(&exe).ok()?;
+        if require_host && stamp.library.is_none() {
+            return None;
+        }
+        let identity = SlotIdentity::new(stamp);
         Some((Self::for_selection(selection, &cwd, &identity)?, exe, cwd))
     }
 
@@ -370,6 +422,11 @@ impl Slot {
         child.arg(SERVE).arg(&self.socket).arg(self.name.as_deref().unwrap_or_default())
             .arg(self.generation.to_string())
             .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        // Blood can start the resident before the host has captured cloud keys. Only
+        // the local CLI (which handles cloud reroutes) should keep those credentials.
+        for (name, _) in env::vars_os().filter(|(name, _)| is_cloud_key(name.as_bytes())) {
+            child.env_remove(name);
+        }
         // SAFETY: the closure only calls async-signal-safe syscalls, and marks
         // inherited fds CLOEXEC without closing the standard library's exec-error pipe.
         unsafe {
@@ -489,6 +546,70 @@ impl Client {
     }
 }
 
+/// Run a one-shot CLI request over the private transport, or fall through to
+/// local execution. Both the Rust CLI and the standalone Blood launcher use it.
+pub fn run_client(argv: &[String], build: &'static str, require_host: bool) -> Option<i32> {
+    let (slot, exe, cwd) = Slot::acquire_current(argv, build, require_host)?;
+    let client = match slot.connect() {
+        Ok(client) => client,
+        Err(error) => {
+            if matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused) {
+                let _ = slot.start(&exe);
+            }
+            return None;
+        }
+    };
+    let mut replay = if argv.iter().any(|s| s == "-" || s.ends_with("=-")) {
+        Some(capture_file().ok()?)
+    } else {
+        None
+    };
+    let (input, output, error) = (io::stdin(), io::stdout(), io::stderr());
+    match client.call(
+        argv, &cwd, [input.as_fd(), output.as_fd(), error.as_fd()], replay.as_ref().map(AsFd::as_fd),
+    ) {
+        Ok(Some(Reply::Exit(code))) => Some(code),
+        Ok(None | Some(Reply::Reroute { replay: false })) => None,
+        Ok(Some(Reply::Reroute { replay: true })) => {
+            let restored = replay.as_mut().ok_or(io::ErrorKind::InvalidData.into()).and_then(|file| {
+                file.rewind()?;
+                replace_fd(file.as_raw_fd(), 0)
+            });
+            match restored {
+                Ok(()) => None,
+                Err(err) => Some(report_error("CONNECTION_ERROR", format!("cannot replay ba command stdin: {err}"), true)),
+            }
+        }
+        Ok(Some(_)) => Some(report_error("OUTCOME_UNKNOWN", "invalid resident reply; command outcome is unknown", false)),
+        Err(err) => Some(report_error("OUTCOME_UNKNOWN", format!("resident disconnected; command outcome is unknown: {err}"), false)),
+    }
+}
+
+fn report_error(code: &str, message: impl AsRef<str>, retryable: bool) -> i32 {
+    let value = serde_json::json!({"ok": false, "error": {
+        "code": code, "message": message.as_ref(), "retryable": retryable,
+    }});
+    let mut out = io::stderr().lock();
+    if serde_json::to_writer(&mut out, &value).is_ok() {
+        let _ = out.write_all(b"\n");
+    }
+    let _ = out.flush();
+    crate::error::EXIT_FAILURE
+}
+
+pub fn replace_fd(from: i32, to: i32) -> io::Result<()> {
+    loop {
+        // SAFETY: callers pass only descriptors valid for dup2.
+        if unsafe { libc::dup2(from, to) } >= 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() != io::ErrorKind::Interrupted {
+            return Err(err);
+        }
+    }
+}
+
 // serde's byte-array format is the same for &[u8] and Vec<u8>.
 fn send_fds(stream: &transport::Stream, fds: &[BorrowedFd<'_>]) -> io::Result<()> {
     let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(4))];
@@ -561,6 +682,34 @@ pub fn capture_file() -> io::Result<File> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn engine_replacement_invalidates_executable_stamp() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let bin = root.path().join("bin");
+        let lib = root.path().join("lib");
+        fs::create_dir(&bin)?;
+        fs::create_dir(&lib)?;
+        let exe = bin.join("ba");
+        fs::write(&exe, b"launcher")?;
+        let bundled = lib.join(HOST_LIBRARY);
+        let sibling = bin.join(HOST_LIBRARY);
+        fs::write(&sibling, b"fallback")?;
+        let first = ExecutableStamp::read(&exe)?;
+        assert!(first.unchanged());
+
+        fs::write(&bundled, b"engine")?;
+        assert!(!first.unchanged());
+        let second = ExecutableStamp::read(&exe)?;
+        assert!(second.unchanged());
+
+        let replacement = lib.join("new-engine");
+        fs::write(&replacement, b"engine")?;
+        fs::rename(&replacement, &bundled)?;
+        assert!(!second.unchanged());
+        assert!(ExecutableStamp::read(&exe)?.unchanged());
+        Ok(())
+    }
 
     #[test]
     fn parity_session_asset_export_uses_named_resident() {

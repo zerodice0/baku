@@ -3,6 +3,10 @@ namespace ba_cli
 // Entry point for the pure-Blood `ba` CLI.
 // Mirrors `crates/ba-cli/src/main.rs`.
 
+extern service Bootstrap {
+    fn try_run() -> i32 = "ba_cli_bootstrap";
+}
+
 fn exit_u8(code: i32) -> u8 {
     if code < 0 {
         1u8
@@ -68,22 +72,22 @@ fn call_registry(verb: u32, g_bsl: [u8], args: Vec<str>) -> i32 needs { ba_bridg
 }
 
 pub fn main() -> u8 {
-    provide { ba_bridge.Bridge, baku_client.SceneSocket, std.os.Libc, std.sys.Host } {
+    provide { Bootstrap, ba_bridge.Bridge, baku_client.SceneSocket, std.os.Libc, std.sys.Host } {
         std.sys.Process.ignore_sigpipe()
+        let status = Bootstrap.try_run()
+        if status != NOT_HANDLED {
+            return exit_u8(status)
+        }
+
         cli_capture_cloud_keys()
 
         // `std.os.args()` already omits `argv[0]`.
         let argv = std.os.args()
 
-        // A process serving other `ba` calls, or a call one of those already answered.
+        // Internal worker invocations need the engine even if they take no public CLI flags.
         let role = exec_subcmd(default_globals(), "process_role", argv)
         if role != NOT_HANDLED {
             return exit_u8(role)
-        }
-
-        // A bare version probe needs only the compiled-in release string.
-        if argv.len() == 1 && (argv[0] == "-V" || argv[0] == "--version" || argv[0] == "version") {
-            return exit_u8(print_version())
         }
 
         let parsed = match parse_args(argv) {

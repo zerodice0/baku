@@ -397,20 +397,60 @@ else
     fail "stripped Blood total is not smaller than stripped Rust total" "blood=$B_TOT_S rust=$R_TOT_S"
 fi
 
-for pair in "BLOOD_BA:$BLOOD_BA" "BLOOD_DAEMON:$BLOOD_DAEMON"; do
-    label="${pair%%:*}"
-    bin="${pair#*:}"
-    deps=$(dyn_deps "$bin" 2>&1 || true)
-    if printf '%s\n' "$deps" | grep -Fq "libba_ffi.$LIB_EXT"; then
-        if [ "$OS" = "Linux" ] && printf '%s\n' "$deps" | grep -F "libba_ffi.$LIB_EXT" | grep -Fq "not found"; then
-            fail "$label references libba_ffi.$LIB_EXT but ldd reports 'not found'"
-        else
-            pass "$label dynamically links libba_ffi.$LIB_EXT"
-        fi
+if [ "$OS" = "Linux" ]; then
+    ba_deps=$(readelf -d "$BLOOD_BA" 2>&1)
+    deps_rc=$?
+else
+    ba_deps=$(dyn_deps "$BLOOD_BA" 2>&1)
+    deps_rc=$?
+fi
+if [ "$deps_rc" -ne 0 ] || grep -Fq "libba_ffi.$LIB_EXT" <<< "$ba_deps"; then
+    fail "BLOOD_BA has no direct libba_ffi dependency" "$ba_deps"
+else
+    pass "BLOOD_BA has no direct libba_ffi dependency"
+fi
+
+if daemon_deps=$(dyn_deps "$BLOOD_DAEMON" 2>&1) &&
+    grep -Fq "libba_ffi.$LIB_EXT" <<< "$daemon_deps" &&
+    ! grep -F "libba_ffi.$LIB_EXT" <<< "$daemon_deps" | grep -F "not found" >/dev/null; then
+    pass "BLOOD_DAEMON dynamically links libba_ffi.$LIB_EXT"
+else
+    fail "BLOOD_DAEMON must dynamically link libba_ffi.$LIB_EXT" "$daemon_deps"
+fi
+
+# Relocate the launcher without mutating the caller's installation. A shadow
+# library must not win over the library shipped with this executable.
+LAZY="$WORK/lazy"
+if mkdir -p "$LAZY/bin" "$LAZY/lib" "$LAZY/shadow" &&
+    cp "$BLOOD_BA" "$LAZY/bin/ba" &&
+    ln -s "$(cd "$(dirname "$BLOOD_LIB")" && pwd)/$(basename "$BLOOD_LIB")" "$LAZY/lib/libba_ffi.$LIB_EXT" &&
+    printf 'not an engine library\n' > "$LAZY/shadow/libba_ffi.$LIB_EXT"; then
+    if BAKU_RUNTIME_DIR="$LAZY/runtime" LD_LIBRARY_PATH="$LAZY/shadow" \
+        "$LAZY/bin/ba" guide >"$LAZY/guide.out" 2>"$LAZY/guide.err" && [ -s "$LAZY/guide.out" ]; then
+        pass "relocated ba lazily loads its bundled engine ahead of LD_LIBRARY_PATH"
     else
-        fail "$label does not dynamically link libba_ffi.$LIB_EXT"
+        fail "relocated ba did not load its bundled engine" "$(cat "$LAZY/guide.err")"
     fi
-done
+    if "$LAZY/bin/ba" --version >"$LAZY/present.version" &&
+        mv "$LAZY/lib/libba_ffi.$LIB_EXT" "$LAZY/engine-unused" &&
+        "$LAZY/bin/ba" --version >"$LAZY/absent.version" &&
+        [ -s "$LAZY/absent.version" ] && cmp -s "$LAZY/present.version" "$LAZY/absent.version"; then
+        pass "ba --version is unchanged without an engine library"
+    else
+        fail "ba --version must not need the engine library"
+    fi
+    if BAKU_RUNTIME_DIR="$LAZY/runtime" LD_LIBRARY_PATH="$LAZY/shadow" \
+        "$LAZY/bin/ba" guide >"$LAZY/absent.out" 2>"$LAZY/absent.err"; then
+        fail "ba guide must fail without a bundled engine"
+    elif grep -Fq "cannot find libba_ffi.$LIB_EXT; searched:" "$LAZY/absent.err" &&
+        grep -Fq "$LAZY/bin/../lib/libba_ffi.$LIB_EXT" "$LAZY/absent.err"; then
+        pass "ba guide reports the searched path without a bundled engine"
+    else
+        fail "missing-engine error did not include its search path" "$(cat "$LAZY/absent.err")"
+    fi
+else
+    fail "could not prepare the relocated CLI for engine loader checks"
+fi
 
 for sym in \
     ba_scene_new \
