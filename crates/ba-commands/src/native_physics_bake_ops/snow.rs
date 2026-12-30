@@ -1971,12 +1971,12 @@ mod tests {
         );
         assert_eq!(
             node_count(&session.engine, &material, "ShaderNodeTexNoise"),
-            4
+            3
         );
-        assert_eq!(node_count(&session.engine, &material, "ShaderNodeBump"), 5);
+        assert_eq!(node_count(&session.engine, &material, "ShaderNodeBump"), 3);
         assert_eq!(
             node_count(&session.engine, &material, "ShaderNodeMapRange"),
-            27
+            24
         );
         assert_eq!(
             node_count(&session.engine, &material, "ShaderNodeSeparateColor"),
@@ -1988,7 +1988,7 @@ mod tests {
         );
         assert_eq!(
             node_count(&session.engine, &material, "ShaderNodeTexVoronoi"),
-            3
+            2
         );
         assert_eq!(
             node_count(&session.engine, &material, "ShaderNodeBsdfGlossy"),
@@ -1996,11 +1996,11 @@ mod tests {
         );
         assert_eq!(
             node_count(&session.engine, &material, "ShaderNodeAddShader"),
-            1
+            0
         );
         assert_eq!(
             node_count(&session.engine, &material, "ShaderNodeMixShader"),
-            0
+            2
         );
         let mat_handle = session.engine.find(Kind::Material, &material).unwrap();
         let tree = session.engine.node_tree(mat_handle).unwrap().unwrap();
