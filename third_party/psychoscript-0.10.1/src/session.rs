@@ -1386,6 +1386,7 @@ impl<'a> HostCtx<'a> {
         }
         self.vm.global_map.insert(key, v.v);
         self.vm.mark_global_resolved(key);
+        self.vm.jit.stale = true;
         for (i, &gname) in self.vm.global_names.iter().enumerate() {
             if gname == key {
                 self.vm.globals[i] = v.v;

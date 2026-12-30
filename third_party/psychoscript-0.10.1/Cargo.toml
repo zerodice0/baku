@@ -48,10 +48,18 @@ compiler = [
 ]
 default = [
     "compiler",
+    "jit",
     "locale",
     "preserve-order",
 ]
 gc-stats = []
+jit = [
+    "dep:cranelift-codegen",
+    "dep:cranelift-frontend",
+    "dep:cranelift-jit",
+    "dep:cranelift-module",
+    "dep:cranelift-native",
+]
 labels = []
 locale = [
     "dep:icu_calendar",
@@ -191,6 +199,28 @@ version = "0.6"
 optional = true
 
 [dev-dependencies]
+
+[target.'cfg(any(target_arch = "x86_64", target_arch = "aarch64"))'.dependencies.cranelift-codegen]
+version = "0.139.1"
+features = ["std", "unwind", "host-arch"]
+optional = true
+default-features = false
+
+[target.'cfg(any(target_arch = "x86_64", target_arch = "aarch64"))'.dependencies.cranelift-frontend]
+version = "0.139.1"
+optional = true
+
+[target.'cfg(any(target_arch = "x86_64", target_arch = "aarch64"))'.dependencies.cranelift-jit]
+version = "0.139.1"
+optional = true
+
+[target.'cfg(any(target_arch = "x86_64", target_arch = "aarch64"))'.dependencies.cranelift-module]
+version = "0.139.1"
+optional = true
+
+[target.'cfg(any(target_arch = "x86_64", target_arch = "aarch64"))'.dependencies.cranelift-native]
+version = "0.139.1"
+optional = true
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies.js-sys]
 version = "0.3"

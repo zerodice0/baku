@@ -55,6 +55,8 @@ mod heap;
 mod host;
 mod host_function;
 mod iteration;
+#[allow(unsafe_code)]
+mod jit;
 #[cfg(feature = "labels")]
 mod label_vm;
 #[cfg(feature = "labels")]

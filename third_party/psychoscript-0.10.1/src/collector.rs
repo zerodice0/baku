@@ -265,7 +265,7 @@ impl GcShrinkMode {
 
 /// Whether the stress mode is on: a cycle runs all the time, in tiny steps at every safe point the run reaches while
 /// it allocates. Internal; tests turn it on with `PSYCHOSCRIPT_GC_STRESS=1` to find missing roots and barriers.
-fn stress() -> bool {
+pub(crate) fn stress() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("PSYCHOSCRIPT_GC_STRESS").is_some_and(|v| v == "1"))
 }
@@ -623,12 +623,14 @@ pub struct Heap {
     /// the many runs that make few objects. One vector for them all would grow with `realloc`, which leaves up to
     /// half of it unused, and macOS does not reuse a large block `realloc` grew once it is freed: a process running
     /// one large program after another kept every heap it ever grew.
-    chunks: Vec<Vec<Obj>>,
+    pub(crate) chunks: Vec<Vec<Obj>>,
     /// The fresh runtime's objects, which have the first ids: the image's own, read in place, until the run writes
     /// one, which copies them all (`own_base`). Most runs never do. Object `i` past them is at `i - base.len()` in
     /// the chunks. Empty in a heap made from scratch, as the image's is.
     base: Base,
     len: usize,
+    /// Writes to the fresh runtime's objects, which compiled code assumes do not change (`jit`).
+    pub(crate) base_writes: u64,
     pub(crate) marking: bool,
     /// The run has made a `WeakMap` or `WeakSet`: marking looks for the tables it reaches and the keys values wait for,
     /// and a run with none pays nothing for them.
@@ -929,6 +931,7 @@ impl Heap {
             chunks: vec![Vec::with_capacity(n.min(HEAP_CHUNK))],
             base: Base::Own(Vec::new()),
             len: 0,
+            base_writes: 0,
             marking: false,
             weak: false,
             marks: Marks::default(),
@@ -1111,10 +1114,18 @@ impl Heap {
     fn slot_mut(&mut self, i: usize) -> &mut Obj {
         let base = self.base.get().len();
         if i < base {
+            self.base_writes += 1;
             return &mut self.own_base()[i];
         }
         let i = i - base;
         &mut self.chunks[i >> HEAP_CHUNK_BITS][i & HEAP_CHUNK_MASK]
+    }
+
+    /// Gives the first chunk its full size, so that no object past the fresh runtime's moves from here on.
+    pub(crate) fn settle(&mut self) {
+        if let Some(first) = self.chunks.first_mut() {
+            first.reserve_exact(HEAP_CHUNK.saturating_sub(first.len()));
+        }
     }
 
     #[inline(always)]

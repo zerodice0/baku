@@ -769,6 +769,7 @@ fn build_from_async(atoms: &mut crate::strings::Strings) -> crate::bytecode::Pro
             length: 1,
             is_module_entry: false,
             implicit: false,
+            hot: Default::default(),
         }),
         name: fn_name,
         nparams: 3,

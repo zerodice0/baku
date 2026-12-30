@@ -1349,7 +1349,7 @@ pub fn string_replace(
     }
     if template.is_none() {
         let mut gaps = Vec::with_capacity(found.len());
-        let mut calls = Vec::with_capacity(found.len());
+        let mut calls: Vec<Vec<Value>> = Vec::with_capacity(found.len());
         let mut last = 0;
         for (iter, f) in found.iter().enumerate() {
             super::budget_point_rooted(vm, iter, 255, |vm| {

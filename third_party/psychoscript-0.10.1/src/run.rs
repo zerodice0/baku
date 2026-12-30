@@ -84,6 +84,7 @@ impl Compiled {
                 length: 0,
                 is_module_entry: false,
                 implicit: false,
+                hot: Default::default(),
             }),
             name,
             nparams: 0,
