@@ -135,6 +135,7 @@ pub(in crate::blend_bridge) fn collect(
         collection_geometry::collect(file, objects, out);
     }
     let mut visited = std::collections::HashSet::new();
+    let mut split = Vec::new();
     for o in objects {
         if o.ty != ObjectType::Mesh || !visited.insert(o.data) {
             continue;
@@ -152,12 +153,7 @@ pub(in crate::blend_bridge) fn collect(
                 ba_blend::font::tessellate(file,o.old,dir,scale)
             }
             "Object" if data.int("type") == 1 => {
-                let Ok(mut mesh) = file.mesh(data.ptr("data")) else {
-                    continue;
-                };
-                polygon_caps::split(&mut mesh);
-                mesh.old = o.data;
-                out.insert(o.data, mesh);
+                split.push((o.data, data.ptr("data")));
                 continue;
             }
             "Curve" | "MetaBall" => conversion_mesh(file,o.data,i64::from(o.object_type),dir),
@@ -171,5 +167,18 @@ pub(in crate::blend_bridge) fn collect(
         mesh.old = o.data;
         mesh.name = data.follow("data").unwrap_or(data).id_name().to_owned();
         out.insert(o.data, mesh);
+    }
+    let split_caps = |(id, old)| {
+        let mut mesh = file.mesh(old).ok()?;
+        polygon_caps::split(&mut mesh);
+        mesh.old = id;
+        Some((id, mesh))
+    };
+    if split.len() > 1 {
+        use rayon::prelude::*;
+        let split: Vec<_> = split.into_par_iter().filter_map(split_caps).collect();
+        out.extend(split);
+    } else {
+        out.extend(split.into_iter().filter_map(split_caps));
     }
 }

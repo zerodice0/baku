@@ -21,6 +21,7 @@ pub use layers::{
 
 use crate::{Blend, Dna, Error, Result, Value, codec::BlockPayload};
 use rayon::prelude::*;
+use std::{collections::HashMap, sync::{Arc, Mutex, MutexGuard}};
 
 const DT_BOOL: i16 = 0;
 const DT_INT16_2D: i16 = 2;
@@ -299,7 +300,61 @@ impl Blend<'_> {
 
     /// Read one mesh without materializing unrelated meshes in the same file.
     pub fn mesh(&self, old: u64) -> Result<Mesh> {
-        self.read_mesh(old, NormalPolicy::Derived, true)
+        match self.kept_mesh(old) {
+            Some(mesh) => Ok(Mesh::clone(&mesh)),
+            None => self.read_mesh(old, NormalPolicy::Derived, true),
+        }
+    }
+
+    /// Until the returned scope drops, a mesh read by [`Self::mesh_shared`] is
+    /// decoded once however many passes read it.
+    pub fn share_meshes(&self) -> MeshScope<'_> {
+        self.kept_meshes.lock().scopes += 1;
+        MeshScope(&self.kept_meshes)
+    }
+
+    fn kept_mesh(&self, old: u64) -> Option<Arc<Mesh>> {
+        self.kept_meshes.lock().meshes.get(&old).cloned()
+    }
+
+    /// [`Self::mesh`] for a pass that only reads it.
+    pub fn mesh_read(&self, old: u64) -> Result<Arc<Mesh>> {
+        match self.kept_mesh(old) {
+            Some(mesh) => Ok(mesh),
+            None => self.read_mesh(old, NormalPolicy::Derived, true).map(Arc::new),
+        }
+    }
+
+    /// [`Self::mesh_read`] that keeps the result for the open scope, when later
+    /// passes read the same mesh.
+    pub fn mesh_shared(&self, old: u64) -> Result<Arc<Mesh>> {
+        let mesh = self.mesh_read(old)?;
+        let bytes = mesh.positions.len() * 56 + mesh.corner_verts.len() * 24 + mesh.edges.len() * 13;
+        let mut kept = self.kept_meshes.lock();
+        if kept.scopes != 0 && bytes <= KEPT_BYTES - kept.bytes && !kept.meshes.contains_key(&old) {
+            kept.bytes += bytes;
+            kept.meshes.insert(old, Arc::clone(&mesh));
+        }
+        Ok(mesh)
+    }
+
+    /// Geometry whose normals the caller does not read. An open scope keeps the
+    /// complete mesh, for the passes that do.
+    pub fn mesh_for_deform(&self, old: u64) -> Result<Arc<Mesh>> {
+        if self.kept_meshes.lock().scopes != 0
+            && let Ok(mesh) = self.mesh_shared(old)
+        {
+            return Ok(mesh);
+        }
+        self.mesh_for_edit(old).map(Arc::new)
+    }
+
+    /// [`Self::mesh_for_render`] for a pass that only reads it.
+    pub fn mesh_render_read(&self, old: u64) -> Result<Arc<Mesh>> {
+        match self.kept_mesh(old).filter(|mesh| mesh.sharp_face.contains(&false)) {
+            Some(mesh) => Ok(mesh),
+            None => self.read_mesh(old, NormalPolicy::UnlessFlat, true).map(Arc::new),
+        }
     }
 
     /// Plain geometry for rendering. A fully flat mesh uses face normals,
@@ -698,6 +753,38 @@ impl RawAttr<'_> {
             .checked_mul(self.stride)
             .ok_or(Error::Invalid("attribute offset overflow"))?;
         slice_at(self.bytes, start, self.stride)
+    }
+}
+
+/// Decoded columns an open [`MeshScope`] may keep; the rest are decoded again.
+const KEPT_BYTES: usize = 512 << 20;
+
+#[derive(Default)]
+pub(crate) struct KeptMeshes(Mutex<Kept>);
+
+#[derive(Default)]
+struct Kept {
+    scopes: usize,
+    bytes: usize,
+    meshes: HashMap<u64, Arc<Mesh>>,
+}
+
+impl KeptMeshes {
+    fn lock(&self) -> MutexGuard<'_, Kept> {
+        self.0.lock().unwrap_or_else(|error| error.into_inner())
+    }
+}
+
+/// See [`Blend::share_meshes`]. The borrow keeps the file from being edited.
+pub struct MeshScope<'a>(&'a KeptMeshes);
+
+impl Drop for MeshScope<'_> {
+    fn drop(&mut self) {
+        let mut kept = self.0.lock();
+        kept.scopes -= 1;
+        if kept.scopes == 0 {
+            *kept = Kept::default();
+        }
     }
 }
 

@@ -72,6 +72,7 @@ pub(crate) use eval::{external_metadata, external_open, external_path, external_
 pub(crate) fn implicit_external_reads_allowed() -> bool { eval::external_reads_allowed() }
 pub(crate) use eval::{SimzoneFiles, capture_simzone_frame, forget_simzone, simzone_disk_dir, simzone_scene_range};
 mod adaptive_subd;
+mod decode_ahead;
 mod eval_plan;
 mod generated;
 mod geometry;
@@ -1175,9 +1176,13 @@ impl PolygonShapes {
 }
 
 impl AuthoredCages {
-    fn get(&self, blend: &Blend<'_>, old: u64) -> Result<Arc<ba_blend::mesh::Mesh>> {
+    /// `decoded` is the same authored mesh when the caller already read it.
+    fn get(
+        &self, blend: &Blend<'_>, old: u64, decoded: Option<Arc<ba_blend::mesh::Mesh>>,
+    ) -> Result<Arc<ba_blend::mesh::Mesh>> {
+        let read = || decoded.map_or_else(|| Ok::<_, anyhow::Error>(blend.mesh_shared(old)?), Ok);
         let Some(revision) = blend.id_revision(old) else {
-            return Ok(Arc::new(blend.mesh(old)?));
+            return read();
         };
         {
             let entries = self.0.lock().unwrap_or_else(|error| error.into_inner());
@@ -1187,7 +1192,7 @@ impl AuthoredCages {
                 return Ok(Arc::clone(mesh));
             }
         }
-        let mesh = Arc::new(blend.mesh(old)?);
+        let mesh = read()?;
         let bytes = eval::evaluated_geometry_cache::cage_bytes(&mesh);
         const LIMIT: usize = 96 * 1024 * 1024;
         if bytes <= LIMIT {
@@ -1285,7 +1290,7 @@ impl EvalCache {
     }
 
     pub(crate) fn authored_cage(&self, blend: &Blend<'_>, old: u64) -> Result<Arc<ba_blend::mesh::Mesh>> {
-        self.2.get(blend, old)
+        self.2.get(blend, old, None)
     }
 
     pub fn hits(&self) -> u64 {
@@ -3632,7 +3637,16 @@ fn hash_block(hasher: &mut blake3::Hasher, block: ba_blend::BlockMeta, payload: 
     hasher.update(&block.old.to_le_bytes());
     hasher.update(&(block.sdna as u64).to_le_bytes());
     hasher.update(&(block.count as u64).to_le_bytes());
-    hasher.update(payload);
+    hash_bytes(hasher, payload);
+}
+
+/// Same digest as `update`. Long runs are split across the worker pool.
+fn hash_bytes(hasher: &mut blake3::Hasher, bytes: &[u8]) {
+    if bytes.len() >= 1 << 20 {
+        hasher.update_rayon(bytes);
+    } else {
+        hasher.update(bytes);
+    }
 }
 
 const CHANNEL_PATCHABLE: [&[u8; 4]; 6] = [
@@ -4267,19 +4281,26 @@ impl AuthoredStreams {
             + triangles * size_of::<[u32; 3]>() <= Self::MAX_BYTES
     }
 
+    /// `ahead` holds the key and output of this same mesh and slot table.
     fn lower(
-        &mut self, mesh: &ba_blend::mesh::Mesh, slots: Vec<Id>,
+        &mut self, mesh: &ba_blend::mesh::Mesh, slots: Vec<Id>, ahead: Option<(graph::H, graph::Mesh)>,
     ) -> Result<(graph::Mesh, Option<Arc<PreviewPolygons>>)> {
         if !mesh.colors.is_empty() {
             return Ok((geometry::lower(mesh, slots)?, None));
         }
-        let key = eval::evaluated_geometry_cache::authored_key(mesh, slots.len());
+        let (key, ahead) = match ahead {
+            Some((key, output)) => (key, Some(output)),
+            None => (eval::evaluated_geometry_cache::authored_key(mesh, slots.len()), None),
+        };
         if let Some((cached, polygon)) = self.entries.get(&key) {
             let mut output = cached.clone();
             output.slots = slots;
             return Ok((output, polygon.clone()));
         }
-        let output = geometry::lower(mesh, slots)?;
+        let output = match ahead {
+            Some(output) => output,
+            None => geometry::lower(mesh, slots)?,
+        };
         let bytes = eval::evaluated_geometry_cache::render_bytes(&output) + Self::polygon_bytes(mesh)
             + size_of::<([u8; 32], graph::Mesh, PreviewPolygons)>();
         if bytes > Self::MAX_BYTES - self.bytes {
@@ -5145,6 +5166,7 @@ fn lower_impl(
     cache: Option<(&EvalCache, Option<u64>)>,
     previous_pose: Option<&Snapshot>,
 ) -> Result<LoweredScene> {
+    let _meshes = blend.share_meshes();
     let rigid_playback = cache.and_then(|(cache, revision)| revision.map(|rev| (&cache.5, rev)));
     let physics_programs = cache.and_then(|(cache, revision)|
         revision.map(|rev| (rev, cache.3.physics(blend.evaluation()))));
@@ -5418,7 +5440,7 @@ fn lower_impl(
     surface::shader_hair::stage_with_proxies(blend, &mut scene, &linked)?;
     apply_light_settings(blend, &mut scene, &|old| key(b"OB", old));
     let mut materials = std::mem::take(&mut scene.materials);
-    surface::shader_attributes::stage_evaluated(
+    let decoded = surface::shader_attributes::stage_evaluated(
         blend,
         &mut materials,
         &authored_materials,
@@ -5509,6 +5531,29 @@ fn lower_impl(
     let mut used_meshes = HashSet::new();
     let mut reused_mesh_ids = HashSet::new();
     let linked_meshes: Vec<_> = linked.into_values().collect();
+    // Later evaluations reuse most meshes. Only the first one reads them all.
+    let mut decode_ahead = decode_ahead::DecodeAhead::new(blend, cache.map(|(cache, _)| cache), decoded,
+        blend.ids("ME").filter(|_| reuse.is_none()).filter_map(|raw| {
+            use decode_ahead::Need;
+            let old = raw.old();
+            let Some(users) = bindings.get(&old) else { return Some((old, Need::Check)) };
+            let owner = |id: &Id| evaluated.get(id).copied();
+            // These have their own copies and workers below.
+            if blend.mesh_origin(old).is_some()
+                || (users.len() == 1 && users.keys().filter_map(owner).any(is_local_subdivision))
+            {
+                return None;
+            }
+            Some((old, if raw.ptr("key") != 0 {
+                Need::Cage
+            } else if users.keys().any(|id| owner(id).is_some()) {
+                Need::Full
+            } else if users.len() == 1 {
+                Need::Render(users.values().next().unwrap().clone())
+            } else {
+                Need::Bindings
+            }))
+        }));
     let mut mesh_sources = blend
         .ids("ME")
         .map(|id| (id.old(), None))
@@ -5620,7 +5665,7 @@ fn lower_impl(
     let mut authored_streams = AuthoredStreams::default();
     for (mesh_old, predecoded, users, prepared) in sources {
         let Some(users) = users else {
-            if predecoded.is_none() && reuse.is_none() {
+            if predecoded.is_none() && reuse.is_none() && decode_ahead.take(mesh_old).is_none() {
                 blend
                     .mesh(mesh_old)
                     .with_context(|| format!("mesh {mesh_old}"))?;
@@ -5718,9 +5763,13 @@ fn lower_impl(
         }
         #[cfg(test)]
         EVAL_COUNTS.with(|counts| counts.borrow_mut().mesh_lowers += 1);
+        let mut lowered_ahead = None;
         let (mut mesh, mut prepared) = if let Some((_, Some(work))) = prepared {
             let (mesh, result, cage, warnings, cost) = work?;
             (mesh, Some((result, cage, warnings, cost)))
+        } else if predecoded.is_none() && let Some(ready) = decode_ahead.take(mesh_old) {
+            lowered_ahead = ready.lowered;
+            (Arc::unwrap_or_clone(ready.mesh), None)
         } else {
             (match predecoded {
                 Some(mesh) => mesh,
@@ -5918,7 +5967,7 @@ fn lower_impl(
                 {
                     geometry::lower_moving_positions(mesh, slots).map(|output| (output, None))
                 } else {
-                    authored_streams.lower(mesh, slots)
+                    authored_streams.lower(mesh, slots, lowered_ahead.take())
                 };
                 let (output, polygon) = lowered.with_context(|| format!("mesh {}", mesh.name))?;
                 authored_polygon = polygon;

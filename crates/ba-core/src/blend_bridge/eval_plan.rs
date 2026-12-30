@@ -31,7 +31,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 pub(super) struct CachedDynMesh {
-    pub base_mesh: BlendMesh,
+    pub base_mesh: Arc<BlendMesh>,
     pub prepared_shapes: Option<shapes::PreparedShapes>,
     pub deform_topo: Option<geometry::DeformTopologyCache>,
     pub default_color: Option<String>,
@@ -842,7 +842,19 @@ impl DependencyPlan {
 
         // Pre-cache dynamic meshes (base BlendMesh, prepared shape keys, CSR normal/triangulation
         // cache) AND pre-extract static BAATTR02 attribute payloads for dynamic geometry objects.
-        let mut dyn_mesh_cache: HashMap<u64, CachedDynMesh> = HashMap::new();
+        let geometry_id = |o: &Object| if eval::object_geometry_binding(blend, o) {
+            key(namespace, b"evaluated", o.old)
+        } else if o.material_slots.iter().any(|s| s.linked_to_object) {
+            let mut slots: Vec<Id> = o.material_slots.iter()
+                .map(|slot| key(namespace, b"MA", slot.material)).collect();
+            if slots.is_empty() {
+                slots.push(key(namespace, b"MA", 0));
+            }
+            super::override_geometry_key(namespace, o.data, &slots)
+        } else {
+            key(namespace, b"ME", o.data)
+        };
+        let mut cages: HashMap<u64, Id> = HashMap::new();
         let mut dyn_staged_attrs: Vec<DynStagedAttrEntry> = Vec::new();
         let mut dyn_entity_ids_with_baattr: HashSet<Id> = HashSet::new();
         let mut generic_attrs_by_mesh: HashMap<u64, Vec<ba_blend::mesh::GenericAttribute>> =
@@ -858,59 +870,63 @@ impl DependencyPlan {
                 continue;
             }
             let has_render_mods = o.modifiers.iter().any(|m| eval::modifier_visible(blend, m));
-            let geom_id = if eval::object_geometry_binding(blend, o) {
-                key(namespace, b"evaluated", o.old)
-            } else if o.material_slots.iter().any(|s| s.linked_to_object) {
-                let mut slots: Vec<Id> = o.material_slots.iter()
-                    .map(|slot| key(namespace, b"MA", slot.material)).collect();
-                if slots.is_empty() {
-                    slots.push(key(namespace, b"MA", 0));
-                }
-                super::override_geometry_key(namespace, o.data, &slots)
-            } else {
-                key(namespace, b"ME", o.data)
-            };
             // Pure skin and shape-key evaluation can reuse the same static cage.
-            if (!has_render_mods || armature_only(blend, o)) && !dyn_mesh_cache.contains_key(&o.data)
-                && let Ok(base_mesh) = blend.mesh(o.data)
-            {
-                let prepared_shapes = shapes::PreparedShapes::build(blend, &base_mesh).ok().flatten();
-                let default_color = blend.get(o.data).and_then(|raw| {
-                    let render = raw.string("default_color_attribute");
-                    if !render.is_empty() {
-                        return Some(render.to_owned());
-                    }
-                    let active = raw.string("active_color_attribute");
-                    (!active.is_empty()).then(|| active.to_owned())
-                });
-                let (deform_topo, base_indices_hash) = if let Some(base_scene_mesh) =
-                    scene.meshes.get(&geom_id)
-                {
-                    let ih = canonical_indices_hash(&base_scene_mesh.indices);
-                    let topo = if base_scene_mesh.corner_normals {
-                        None
-                    } else {
-                        geometry::DeformTopologyCache::build(
-                            &base_mesh,
-                            base_scene_mesh.indices.clone(),
-                        )
-                    };
-                    (topo, ih)
-                } else {
-                    (None, graph::NULL)
-                };
-                dyn_mesh_cache.insert(
-                    o.data,
-                    CachedDynMesh {
-                        base_mesh,
-                        prepared_shapes,
-                        deform_topo,
-                        default_color,
-                        base_indices_hash,
-                    },
-                );
+            if !has_render_mods || armature_only(blend, o) {
+                cages.entry(o.data).or_insert_with(|| geometry_id(o));
             }
+        }
+        let build_cage = |(data, geom_id): (u64, Id)| {
+            let base_mesh = blend.mesh_read(data).ok()?;
+            let prepared_shapes = shapes::PreparedShapes::build(blend, &base_mesh).ok().flatten();
+            let default_color = blend.get(data).and_then(|raw| {
+                let render = raw.string("default_color_attribute");
+                if !render.is_empty() {
+                    return Some(render.to_owned());
+                }
+                let active = raw.string("active_color_attribute");
+                (!active.is_empty()).then(|| active.to_owned())
+            });
+            let (deform_topo, base_indices_hash) = if let Some(base_scene_mesh) =
+                scene.meshes.get(&geom_id)
+            {
+                let ih = canonical_indices_hash(&base_scene_mesh.indices);
+                let topo = if base_scene_mesh.corner_normals {
+                    None
+                } else {
+                    geometry::DeformTopologyCache::build(
+                        &base_mesh,
+                        base_scene_mesh.indices.clone(),
+                    )
+                };
+                (topo, ih)
+            } else {
+                (None, graph::NULL)
+            };
+            Some((data, CachedDynMesh {
+                base_mesh,
+                prepared_shapes,
+                deform_topo,
+                default_color,
+                base_indices_hash,
+            }))
+        };
+        let dyn_mesh_cache: HashMap<u64, CachedDynMesh> = if cages.len() > 1 {
+            use rayon::prelude::*;
+            cages.into_par_iter().filter_map(build_cage).collect()
+        } else {
+            cages.into_iter().filter_map(build_cage).collect()
+        };
 
+        for &ob_old in &dyn_geom_obs {
+            let Some(o) = by_old.get(&ob_old) else {
+                continue;
+            };
+            if o.ty != ObjectType::Mesh
+                || membership.as_ref().is_some_and(|ids| !ids.contains(&o.old))
+            {
+                continue;
+            }
+            let has_render_mods = o.modifiers.iter().any(|m| eval::modifier_visible(blend, m));
             // Collect any staged shader attributes referenced by this dynamic object's materials.
             let mut needed_labels = BTreeSet::<String>::new();
             for slot in &o.material_slots {
@@ -1027,7 +1043,7 @@ impl DependencyPlan {
                 dyn_entity_ids_with_baattr.insert(entity_id);
                 dyn_staged_attrs.push(DynStagedAttrEntry {
                     entity_id,
-                    geom_id,
+                    geom_id: geometry_id(o),
                     mesh_old: o.data,
                     attrs: entry_attrs,
                 });
@@ -2211,7 +2227,7 @@ pub(super) fn lower_frame_incremental(
 
             elapsed("enter full modifier fallback");
             let mut mesh = if let Some(cached_dm) = plan.dyn_mesh_cache.get(&mesh_old) {
-                cached_dm.base_mesh.clone()
+                BlendMesh::clone(&cached_dm.base_mesh)
             } else {
                 blend
                     .mesh(mesh_old)
@@ -2487,7 +2503,7 @@ pub(super) fn lower_frame_incremental(
                         if let Some(cached_dm) = plan.dyn_mesh_cache.get(&entry.mesh_old)
                             && let Some((pos, nrm)) = dyn_pointiness_data.get(&entry.geom_id)
                         {
-                            let mut cage = cached_dm.base_mesh.clone();
+                            let mut cage = BlendMesh::clone(&cached_dm.base_mesh);
                             cage.positions.clear();
                             cage.positions.extend_from_slice(pos);
                             if let Some(raw) =
@@ -2844,11 +2860,53 @@ impl BlendHashes {
             }
         }
 
+        let is_scene_meta = |owner: &ba_blend::BlockMeta| matches!(
+            &owner.code,
+            b"SC\0\0" | b"GLOB" | b"WM\0\0" | b"SCR\0" | b"WS\0\0"
+        );
+        let is_patchable = |owner: &ba_blend::BlockMeta| super::CHANNEL_PATCHABLE.contains(&&owner.code);
+        let tracked_revision = |owner: &ba_blend::BlockMeta| blend.id_revision(owner.old).filter(|_| {
+            blend.id_block_meta(owner.old).is_some_and(|b| b.code == owner.code)
+        });
+        fn owner_digest<'p>(
+            owner: ba_blend::BlockMeta, patchable: bool, revision: u64,
+            group: impl Iterator<Item = (ba_blend::BlockMeta, &'p [u8])>,
+        ) -> OwnerDigest {
+            let mut all = blake3::Hasher::new();
+            let mut data = blake3::Hasher::new();
+            for (block, payload) in group {
+                super::hash_block(&mut all, block, payload);
+                if owner.code == *b"OB\0\0" && block.code == *b"DATA" {
+                    super::hash_block(&mut data, block, payload);
+                }
+            }
+            let all = *all.finalize().as_bytes();
+            OwnerDigest {
+                revision,
+                all,
+                geometry: if patchable { *data.finalize().as_bytes() } else { all },
+            }
+        }
+        // A newly opened file has no digest yet. Fill them on the worker
+        // pool; the ordered pass below then only combines them.
+        if cached.0.is_empty() {
+            use rayon::prelude::*;
+            let mut owners = Vec::new();
+            blend.visit_file_owners(|owner, group| {
+                if !is_scene_meta(&owner) && let Some(revision) = tracked_revision(&owner) {
+                    owners.push((owner, revision, group.collect::<Vec<_>>()));
+                }
+            });
+            let digests: Vec<_> = owners.into_par_iter().map(|(owner, revision, group)| {
+                (owner.old, owner_digest(owner, is_patchable(&owner), revision, group.into_iter()))
+            }).collect();
+            for (old, digest) in digests {
+                cached.0.entry(old).or_insert(digest);
+            }
+        }
+
         let block_count = blend.visit_file_owners(|owner, group| {
-            let is_scene_meta = matches!(
-                &owner.code,
-                b"SC\0\0" | b"GLOB" | b"WM\0\0" | b"SCR\0" | b"WS\0\0"
-            );
+            let is_scene_meta = is_scene_meta(&owner);
             if is_scene_meta {
                 if owner.code == *b"SC\0\0" && source.is_some() && owner.old == source_old {
                     for (block, payload) in group.skip(1).filter(|(b, _)| !excluded.contains(&b.old)) {
@@ -2857,26 +2915,9 @@ impl BlendHashes {
                 }
                 return;
             }
-            let patchable = super::CHANNEL_PATCHABLE.contains(&&owner.code);
-            let revision = blend.id_revision(owner.old).filter(|_| {
-                blend.id_block_meta(owner.old).is_some_and(|b| b.code == owner.code)
-            });
-            let mut compute = |revision| {
-                let mut all = blake3::Hasher::new();
-                let mut data = blake3::Hasher::new();
-                for (block, payload) in &mut *group {
-                    super::hash_block(&mut all, block, payload);
-                    if owner.code == *b"OB\0\0" && block.code == *b"DATA" {
-                        super::hash_block(&mut data, block, payload);
-                    }
-                }
-                let all = *all.finalize().as_bytes();
-                OwnerDigest {
-                    revision,
-                    all,
-                    geometry: if patchable { *data.finalize().as_bytes() } else { all },
-                }
-            };
+            let patchable = is_patchable(&owner);
+            let revision = tracked_revision(&owner);
+            let mut compute = |revision| owner_digest(owner, patchable, revision, &mut *group);
             let digest = if let Some(revision) = revision {
                 let entry = cached.0.entry(owner.old);
                 *match entry {

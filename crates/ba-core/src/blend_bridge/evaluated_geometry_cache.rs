@@ -295,7 +295,7 @@ pub(in crate::blend_bridge) fn content_key(file: &Blend<'_>, mesh: &Mesh, object
 
 fn slice<T: bytemuck::NoUninit>(hash: &mut blake3::Hasher, values: &[T]) {
     hash.update(&values.len().to_le_bytes());
-    hash.update(bytemuck::cast_slice(values));
+    super::super::hash_bytes(hash, bytemuck::cast_slice(values));
 }
 
 fn hash_render_input(hash: &mut blake3::Hasher, mesh: &Mesh) {

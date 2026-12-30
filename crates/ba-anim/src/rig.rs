@@ -18,6 +18,7 @@ use ba_blend::{
     shape::{ShapeKeys, shape_keys},
 };
 use glam::{Mat4, Quat, Vec3};
+use std::borrow::Cow;
 use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 
@@ -462,7 +463,7 @@ impl Skin {
         let sources = WeightSources::from_deformflag(flags);
         ensure!(sources.groups || sources.envelope, "armature uses neither vertex groups nor envelopes");
         let data = resolve(object.follow("data").context("missing skinned mesh")?)?;
-        let mesh = data.file().mesh_for_edit(data.old())?;
+        let mesh = data.file().mesh_for_deform(data.old())?;
         let mask = crate::armature::modifier_mask(
             &mesh,
             modifier.string("defgrp_name"),
@@ -470,11 +471,11 @@ impl Skin {
         )?;
         let groups = group_names(object, &mesh);
         let source = if !sources.groups || mesh.positions.is_empty() {
-            Vec::new()
+            Cow::Borrowed(&[][..])
         } else if mesh.weights.len() == mesh.positions.len() && !mesh.weights.is_empty() {
-            mesh.weights.clone()
+            Cow::Borrowed(&mesh.weights[..])
         } else {
-            legacy_weights(data, mesh.positions.len())?
+            Cow::Owned(legacy_weights(data, mesh.positions.len())?)
         };
         // Envelopes need the bind transform; `Rig::read` finishes these.
         let weights = bone_weights(pose, &groups, &source, mesh.positions.len())?;

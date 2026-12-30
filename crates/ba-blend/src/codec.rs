@@ -1352,6 +1352,7 @@ pub struct Blend<'a> {
     references: References,
     evaluation: crate::scene::InstanceMode,
     root_bound: Option<PathBuf>,
+    pub(crate) kept_meshes: crate::mesh::KeptMeshes,
 }
 
 impl<'a> Blend<'a> {
@@ -1392,6 +1393,7 @@ impl<'a> Blend<'a> {
             references: self.references.clone(),
             evaluation: self.evaluation,
             root_bound: self.root_bound.clone(),
+            kept_meshes: Default::default(),
         }
     }
 
@@ -1435,6 +1437,7 @@ impl<'a> Blend<'a> {
             references: References::default(),
             evaluation: self.evaluation,
             root_bound: self.root_bound.clone(),
+            kept_meshes: Default::default(),
         })
     }
 
@@ -2239,6 +2242,7 @@ impl<'a> Blend<'a> {
             references: References::default(),
             evaluation: previous.evaluation,
             root_bound: previous.root_bound.clone(),
+            kept_meshes: Default::default(),
         })
     }
 
@@ -2375,6 +2379,7 @@ impl<'a> Blend<'a> {
             references: References::default(),
             evaluation: crate::scene::InstanceMode::Render,
             root_bound: None,
+            kept_meshes: Default::default(),
         })
     }
 

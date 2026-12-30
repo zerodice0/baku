@@ -22,8 +22,11 @@ fn split(mesh: Value<'_>) -> bool {
 }
 
 pub(super) fn stage(file: &Blend<'_>, scene: &mut Scene) {
-    let custom: HashSet<_> = file
-        .ids("ME")
+    use rayon::prelude::*;
+    let meshes: Vec<_> = file.ids("ME").collect();
+    let custom: HashSet<_> = meshes
+        .into_par_iter()
+        .with_min_len(512)
         .filter(|&m| split(m))
         .map(Value::old)
         .collect();

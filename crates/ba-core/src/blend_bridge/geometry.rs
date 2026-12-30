@@ -1103,7 +1103,12 @@ impl MeshRowPlan {
 
 /// Lower a Blender polygon mesh to a validated BSG1 triangle mesh.
 pub(super) fn lower(m: &BlendMesh, slots: Vec<Id>) -> Result<SceneMesh> {
-    let mut output = lower_attributes(m, slots, Vec::new())?;
+    lower_with_uvs(m, &m.uvs, slots)
+}
+
+/// Lower a mesh as if `uvs` were its render UV layer.
+pub(super) fn lower_with_uvs(m: &BlendMesh, uvs: &[[f32; 2]], slots: Vec<Id>) -> Result<SceneMesh> {
+    let mut output = lower_attributes(m, uvs, slots, Vec::new())?;
     output.positions = m.positions.clone().into();
     Ok(output)
 }
@@ -1116,12 +1121,14 @@ pub(super) fn lower_owned(mut m: BlendMesh, slots: Vec<Id>) -> Result<SceneMesh>
 
 pub(super) fn lower_moving_positions(m: &mut BlendMesh, slots: Vec<Id>) -> Result<SceneMesh> {
     let owned_normals = std::mem::take(&mut m.normals);
-    let mut output = lower_attributes(m, slots, owned_normals)?;
+    let mut output = lower_attributes(m, &m.uvs, slots, owned_normals)?;
     output.positions = std::mem::take(&mut m.positions).into();
     Ok(output)
 }
 
-fn validate_mesh_columns(m: &BlendMesh, slots: usize, bounded_positions: bool) -> Result<(usize, bool, usize)> {
+fn validate_mesh_columns(
+    m: &BlendMesh, uvs: &[[f32; 2]], slots: usize, bounded_positions: bool,
+) -> Result<(usize, bool, usize)> {
     if m.positions.len() > i32::MAX as usize {
         bail!("mesh too large");
     }
@@ -1171,12 +1178,12 @@ fn validate_mesh_columns(m: &BlendMesh, slots: usize, bounded_positions: bool) -
         }
     }
 
-    let has_uvs = !m.uvs.is_empty();
+    let has_uvs = !uvs.is_empty();
     if has_uvs {
-        if m.uvs.len() != m.corner_verts.len() {
+        if uvs.len() != m.corner_verts.len() {
             bail!("uv count does not match corner count");
         }
-        if m.uvs
+        if uvs
             .iter()
             .any(|uv| uv.iter().any(|value| !value.is_finite()))
         {
@@ -1191,7 +1198,7 @@ fn validate_mesh_columns(m: &BlendMesh, slots: usize, bounded_positions: bool) -
 }
 
 pub(super) fn cage_valid_without_lowering(m: &BlendMesh) -> bool {
-    let Ok((faces, _, _)) = validate_mesh_columns(m, 1, true) else { return false };
+    let Ok((faces, _, _)) = validate_mesh_columns(m, &m.uvs, 1, true) else { return false };
     let finite = |values: &[[f32; 3]]| values.iter().flatten().all(|v| v.is_finite());
     let sharp = &m.sharp_face[..m.sharp_face.len().min(faces)];
     let all_flat = sharp.len() == faces && sharp.iter().all(|&bit| bit);
@@ -1213,9 +1220,32 @@ pub(super) fn cage_valid_without_lowering(m: &BlendMesh) -> bool {
     }
 }
 
-fn lower_attributes(m: &BlendMesh, slots: Vec<Id>, mut owned_normals: Vec<[f32; 3]>) -> Result<SceneMesh> {
+/// Triangle rows of one run of faces, in polygon order.
+struct TriangleRows {
+    indices: Vec<[u32; 3]>,
+    uvs: Vec<[f32; 2]>,
+    material: Vec<u32>,
+    flags: Vec<u8>,
+    normals: Vec<[f32; 3]>,
+    exact: bool,
+}
+
+/// Faces per parallel run. Shorter meshes stay on the calling thread.
+const FACE_RUN: usize = 16_384;
+
+fn joined<T: Copy + Send + Sync>(runs: &[TriangleRows], rows: impl Fn(&TriangleRows) -> &[T] + Sync) -> Vec<T> {
+    let mut output = Vec::with_capacity(runs.iter().map(|run| rows(run).len()).sum());
+    for run in runs {
+        output.extend_from_slice(rows(run));
+    }
+    output
+}
+
+fn lower_attributes(
+    m: &BlendMesh, source_uvs: &[[f32; 2]], slots: Vec<Id>, mut owned_normals: Vec<[f32; 3]>,
+) -> Result<SceneMesh> {
     let validation = crate::dom::modal_phase("mesh-validate-columns");
-    let (face_count, has_uvs, triangle_capacity) = validate_mesh_columns(m, slots.len(), false)?;
+    let (face_count, has_uvs, triangle_capacity) = validate_mesh_columns(m, source_uvs, slots.len(), false)?;
     drop(validation);
     let last_slot = slots.len().saturating_sub(1);
     let workers = if face_count >= 131_072 {
@@ -1316,67 +1346,100 @@ fn lower_attributes(m: &BlendMesh, slots: Vec<Id>, mut owned_normals: Vec<[f32; 
 
     drop(normals_phase);
     let _phase = crate::dom::modal_phase("mesh-triangulate-and-pack");
-    let mut indices = Vec::with_capacity(triangle_capacity);
-    let mut uvs = Vec::new();
-    if has_uvs {
-        uvs.try_reserve_exact(triangle_capacity * 3)?;
-    }
-    let mut tri_material = Vec::with_capacity(triangle_capacity);
-    let mut tri_flags = Vec::with_capacity(triangle_capacity);
-    let mut triangles = Vec::new();
-    let mut corner_normal_values = Vec::new();
-    if corner_normals {
-        corner_normal_values.try_reserve_exact(triangle_capacity * 3)?;
-    }
-
-    let mut exact = true;
-    for face in 0..face_count {
-        let start = m.face_offsets[face] as usize;
-        let end = m.face_offsets[face + 1] as usize;
-        let smooth = is_smooth(m, face);
-        let flag = u8::from(smooth);
-        // Blender permits stale indices after slot removal.
-        let material = (m.material_indices.get(face).copied().unwrap_or(0).max(0) as usize)
-            .min(last_slot) as u32;
-        let flat_normal = (!smooth && custom_corner.is_none() && custom_face.is_none()
-            && custom_point.is_none()).then(|| faces()[face]);
-        triangulate(
-            end - start,
-            |i| m.positions[m.corner_verts[start + i] as usize],
-            &mut triangles,
-            &mut exact,
-        )?;
-        for triangle in &triangles {
-            let corners = triangle.map(|i| start + i);
-            let Some(verts) = triangle_vertices(&m.corner_verts, corners) else {
-                continue;
-            };
-            indices.push(verts.map(|vertex| vertex as u32));
-            tri_material.push(material);
-            tri_flags.push(flag);
-            if has_uvs {
-                uvs.extend_from_slice(&corners.map(|corner| m.uvs[corner]));
-            }
-            if corner_normals {
-                let values = if let Some(normal) = flat_normal {
-                    [normal; 3]
-                } else if let Some(values) = custom_face {
-                    [checked_normal(values[face], "face normal")?; 3]
-                } else if let Some(values) = custom_corner {
-                    [
-                        checked_normal(values[corners[0]], "corner normal")?,
-                        checked_normal(values[corners[1]], "corner normal")?,
-                        checked_normal(values[corners[2]], "corner normal")?,
-                    ]
-                } else if let Some(values) = &fans {
-                    corners.map(|corner| values[corner])
-                } else {
-                    verts.map(|vertex| vertex_normals[vertex as usize])
+    let flat_normals = (any_flat && custom_corner.is_none() && custom_face.is_none()
+        && custom_point.is_none()).then(|| faces().as_slice());
+    let pack = |range: std::ops::Range<usize>, capacity: usize| -> Result<TriangleRows> {
+        let mut rows = TriangleRows {
+            indices: Vec::with_capacity(capacity),
+            uvs: Vec::new(),
+            material: Vec::with_capacity(capacity),
+            flags: Vec::with_capacity(capacity),
+            normals: Vec::new(),
+            exact: true,
+        };
+        if has_uvs {
+            rows.uvs.try_reserve_exact(capacity * 3)?;
+        }
+        if corner_normals {
+            rows.normals.try_reserve_exact(capacity * 3)?;
+        }
+        let mut triangles = Vec::new();
+        for face in range {
+            let start = m.face_offsets[face] as usize;
+            let end = m.face_offsets[face + 1] as usize;
+            let smooth = is_smooth(m, face);
+            let flag = u8::from(smooth);
+            // Blender permits stale indices after slot removal.
+            let material = (m.material_indices.get(face).copied().unwrap_or(0).max(0) as usize)
+                .min(last_slot) as u32;
+            let flat_normal = flat_normals.filter(|_| !smooth).map(|normals| normals[face]);
+            triangulate(
+                end - start,
+                |i| m.positions[m.corner_verts[start + i] as usize],
+                &mut triangles,
+                &mut rows.exact,
+            )?;
+            for triangle in &triangles {
+                let corners = triangle.map(|i| start + i);
+                let Some(verts) = triangle_vertices(&m.corner_verts, corners) else {
+                    continue;
                 };
-                corner_normal_values.extend_from_slice(&values);
+                rows.indices.push(verts.map(|vertex| vertex as u32));
+                rows.material.push(material);
+                rows.flags.push(flag);
+                if has_uvs {
+                    rows.uvs.extend_from_slice(&corners.map(|corner| source_uvs[corner]));
+                }
+                if corner_normals {
+                    let values = if let Some(normal) = flat_normal {
+                        [normal; 3]
+                    } else if let Some(values) = custom_face {
+                        [checked_normal(values[face], "face normal")?; 3]
+                    } else if let Some(values) = custom_corner {
+                        [
+                            checked_normal(values[corners[0]], "corner normal")?,
+                            checked_normal(values[corners[1]], "corner normal")?,
+                            checked_normal(values[corners[2]], "corner normal")?,
+                        ]
+                    } else if let Some(values) = &fans {
+                        corners.map(|corner| values[corner])
+                    } else {
+                        verts.map(|vertex| vertex_normals[vertex as usize])
+                    };
+                    rows.normals.extend_from_slice(&values);
+                }
             }
         }
-    }
+        Ok(rows)
+    };
+    // Once one face gives up on exact clipping, so do all later faces. The
+    // runs cannot know that about each other: repeat such a mesh in order.
+    let parallel = (face_count >= 2 * FACE_RUN).then(|| {
+        use rayon::prelude::*;
+        let runs: Vec<_> = (0..face_count.div_ceil(FACE_RUN)).into_par_iter().map(|run| {
+            let range = run * FACE_RUN..face_count.min((run + 1) * FACE_RUN);
+            let corners = (m.face_offsets[range.end] - m.face_offsets[range.start]) as usize;
+            let capacity = corners.saturating_sub(2 * range.len());
+            pack(range, capacity)
+        }).collect();
+        if runs.iter().take_while(|run| run.is_ok()).flatten().any(|run| !run.exact) {
+            return Ok(None);
+        }
+        let runs = runs.into_iter().collect::<Result<Vec<_>>>()?;
+        let ((indices, uvs), (normals, (material, flags))) = rayon::join(
+            || rayon::join(|| joined(&runs, |run| &run.indices), || joined(&runs, |run| &run.uvs)),
+            || rayon::join(
+                || joined(&runs, |run| &run.normals),
+                || (joined(&runs, |run| &run.material), joined(&runs, |run| &run.flags)),
+            ),
+        );
+        Ok::<_, anyhow::Error>(Some(TriangleRows { indices, uvs, material, flags, normals, exact: true }))
+    }).transpose()?.flatten();
+    let TriangleRows { indices, uvs, material: tri_material, flags: tri_flags, normals: corner_normal_values, .. } =
+        match parallel {
+            Some(rows) => rows,
+            None => pack(0..face_count, triangle_capacity)?,
+        };
 
     let normals = if corner_normals {
         corner_normal_values

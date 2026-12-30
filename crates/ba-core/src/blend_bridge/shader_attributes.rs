@@ -10,6 +10,7 @@ use ba_blend::{
 use ba_scene_graph::{MeshArray, wire};
 use glam::Vec3;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
 
 pub(super) fn aov_output(file: &Blend<'_>, node: &BlenderNode) -> Option<Definition> {
     let name = file.get(node.old)?.follow("storage")?.string("name");
@@ -756,6 +757,24 @@ struct EvaluatedMesh {
     generic_domains: HashMap<String, MeshDomain>,
 }
 
+impl EvaluatedMesh {
+    fn new(
+        lowered: ba_scene_graph::Mesh, cage: Option<Mesh>, generic_domains: HashMap<String, MeshDomain>,
+    ) -> Self {
+        let mut p_bytes = Vec::with_capacity(lowered.positions.len() * 12);
+        for point in lowered.positions.iter() {
+            p_bytes.extend_from_slice(point.map(super::super::geometry::color_bytes).as_flattened());
+        }
+        let mut t_bytes = Vec::with_capacity(lowered.indices.len() * 12);
+        for triangle in lowered.indices.iter() {
+            t_bytes.extend_from_slice(triangle.map(u32::to_le_bytes).as_flattened());
+        }
+        let positions_hash = wire::slab_hash(13, 7, 12, lowered.positions.len() as u64, &p_bytes);
+        let indices_hash = wire::slab_hash(13, 9, 12, lowered.indices.len() as u64, &t_bytes);
+        Self { lowered, cage, positions_hash, indices_hash, generic_domains }
+    }
+}
+
 #[allow(dead_code)]
 fn named_tangent_uvs(graph: &MaterialGraph) -> BTreeSet<String> {
     graph.nodes.values().filter_map(|node| {
@@ -777,16 +796,55 @@ fn valid_attribute_name(name: &str) -> bool {
         && !matches!(name, ".cycles.default_color" | RANDOM_PER_ISLAND | ATTR)
 }
 
+/// Evaluate the native triangle stream of one UV layer on an object without a
+/// modifier stack. Nothing here depends on another object's evaluation.
+fn evaluate_plain_uv(
+    file: &Blend<'_>,
+    object: &ba_blend::scene::Object,
+    source_id: u64,
+    uv_name: &str,
+    evaluated_meshes: &BTreeMap<u64, Mesh>,
+    decoded: &HashMap<u64, Arc<Mesh>>,
+    skins: &HashMap<u64, MeshArray<[f32; 3]>>,
+    frame: f32,
+) -> Option<EvaluatedMesh> {
+    let slots = vec![[1; 16]; object.material_slots.len().max(1)];
+    let shared = evaluated_meshes.get(&object.data)
+        .or_else(|| decoded.get(&object.data).map(Arc::as_ref));
+    let own;
+    let mesh = if let Some(mesh) = shared
+        && !(file.get(source_id).is_some_and(|v| v.ty() == "Mesh" && v.ptr("key") != 0)
+            || file.get(mesh.old).is_some_and(|v| v.ptr("key") != 0))
+    {
+        mesh
+    } else {
+        let mut mesh = load_base_mesh(file, object, source_id, evaluated_meshes, decoded)?;
+        if !apply_shape_keys(file, object, &mut mesh, skins, frame) {
+            return None;
+        }
+        own = mesh;
+        &own
+    };
+    let uvs = &mesh.uv_map(uv_name)?.values;
+    let lowered = super::super::geometry::lower_with_uvs(mesh, uvs, slots).ok()?;
+    if lowered.indices.is_empty() {
+        return None;
+    }
+    Some(EvaluatedMesh::new(lowered, None, HashMap::new()))
+}
+
 #[allow(dead_code)]
 fn load_base_mesh(
     file: &Blend<'_>,
     object: &ba_blend::scene::Object,
     source_id: u64,
     evaluated_meshes: &BTreeMap<u64, Mesh>,
+    decoded: &HashMap<u64, Arc<Mesh>>,
 ) -> Option<Mesh> {
     let mut mesh = evaluated_meshes
         .get(&object.data)
         .cloned()
+        .or_else(|| decoded.get(&object.data).map(|mesh| Mesh::clone(mesh)))
         .or_else(|| file.mesh(object.data).ok())
         .or_else(|| {
             (source_id != object.data)
@@ -831,6 +889,7 @@ fn evaluate_attribute_mesh(
     generic_names: &[String],
     needs_pointiness: bool,
     evaluated_meshes: &BTreeMap<u64, Mesh>,
+    decoded: &HashMap<u64, Arc<Mesh>>,
     skins: &HashMap<u64, MeshArray<[f32; 3]>>,
     nodes_context: &super::super::eval::NodesContext<'_>,
     frame: f32,
@@ -846,7 +905,7 @@ fn evaluate_attribute_mesh(
         m.old = source_id;
         m
     } else {
-        load_base_mesh(file, object, source_id, evaluated_meshes)?
+        load_base_mesh(file, object, source_id, evaluated_meshes, decoded)?
     };
     if let EvalVariant::Uv(uv_name) = variant {
         let map = mesh.uv_map(uv_name)?;
@@ -918,36 +977,19 @@ fn evaluate_attribute_mesh(
     if lowered.indices.is_empty() {
         return None;
     }
-    let p_bytes: Vec<u8> = lowered
-        .positions
-        .iter()
-        .flatten()
-        .copied()
-        .flat_map(super::super::geometry::color_bytes)
-        .collect();
-    let t_bytes: Vec<u8> = lowered
-        .indices
-        .iter()
-        .flatten()
-        .copied()
-        .flat_map(u32::to_le_bytes)
-        .collect();
-    let positions_hash = wire::slab_hash(13, 7, 12, lowered.positions.len() as u64, &p_bytes);
-    let indices_hash = wire::slab_hash(13, 9, 12, lowered.indices.len() as u64, &t_bytes);
     if needs_pointiness
         && let Some(mesh) = cage.as_mut()
     {
         super::super::eval::complete_cage(mesh);
     }
-    Some(EvaluatedMesh {
-        lowered: std::sync::Arc::unwrap_or_clone(lowered),
-        cage: Some(cage.map_or(mesh, std::sync::Arc::unwrap_or_clone)),
-        positions_hash,
-        indices_hash,
+    Some(EvaluatedMesh::new(
+        Arc::unwrap_or_clone(lowered),
+        Some(cage.map_or(mesh, Arc::unwrap_or_clone)),
         generic_domains,
-    })
+    ))
 }
 
+/// Returns the authored meshes it decoded, for the passes that follow.
 #[allow(dead_code)]
 #[allow(clippy::too_many_arguments)]
 pub(in crate::blend_bridge) fn stage_evaluated(
@@ -960,7 +1002,7 @@ pub(in crate::blend_bridge) fn stage_evaluated(
     nodes_context: &super::super::eval::NodesContext<'_>,
     key: &impl Fn(&[u8], u64) -> ba_scene_graph::Id,
     scene: &mut Scene,
-) {
+) -> HashMap<u64, Arc<Mesh>> {
     let fallback_membership;
     let membership = match membership {
         Some(ids) => Some(ids),
@@ -1000,14 +1042,7 @@ pub(in crate::blend_bridge) fn stage_evaluated(
         wanted: Vec<String>,
         staged_generic: BTreeSet<String>,
     }
-    let mut plans = Vec::new();
-    for m in blend_materials {
-        let id = key(b"MA", m.old);
-        let Some(graph) = materials.get_mut(&id) else {
-            continue;
-        };
-        let users = users_by_material.get(&m.old).cloned().unwrap_or_default();
-        let tangent_uvs = named_tangent_uvs(graph);
+    let wanted_names = |graph: &MaterialGraph, tangent_uvs: &BTreeSet<String>| {
         let mut wanted_scan = tangent_uvs.clone();
         for node in graph.nodes.values() {
             if !matches!(node.ty, "attribute" | "normal_map") {
@@ -1019,6 +1054,23 @@ pub(in crate::blend_bridge) fn stage_evaluated(
                 wanted_scan.insert(name.clone());
             }
         }
+        wanted_scan
+    };
+    let mut classified = HashSet::new();
+    let decoded = super::super::decode_ahead::shared(file, blend_materials.iter().filter_map(|m| {
+        let graph = materials.get(&key(b"MA", m.old))?;
+        (!wanted_names(graph, &named_tangent_uvs(graph)).is_empty())
+            .then(|| users_by_material.get(&m.old)).flatten()
+    }).flatten().map(|&idx| stage_objects[idx].data).filter(|&old| classified.insert(old)));
+    let mut plans = Vec::new();
+    for m in blend_materials {
+        let id = key(b"MA", m.old);
+        let Some(graph) = materials.get_mut(&id) else {
+            continue;
+        };
+        let users = users_by_material.get(&m.old).cloned().unwrap_or_default();
+        let tangent_uvs = named_tangent_uvs(graph);
+        let wanted_scan = wanted_names(graph, &tangent_uvs);
         if wanted_scan.is_empty() {
             continue;
         }
@@ -1031,10 +1083,11 @@ pub(in crate::blend_bridge) fn stage_evaluated(
                 if !seen.insert(o.data) {
                     continue;
                 }
-                let Ok(mesh) = file.mesh(o.data) else {
-                    continue;
-                };
-                classify_uvs(&mesh, &wanted_scan, &mut present, &mut auxiliary);
+                if let Some(mesh) = decoded.get(&o.data) {
+                    classify_uvs(mesh, &wanted_scan, &mut present, &mut auxiliary);
+                } else if let Ok(mesh) = file.mesh(o.data) {
+                    classify_uvs(&mesh, &wanted_scan, &mut present, &mut auxiliary);
+                }
             }
         }
         let active = |label: &str| present.contains(label) && !auxiliary.contains(label);
@@ -1080,7 +1133,7 @@ pub(in crate::blend_bridge) fn stage_evaluated(
         });
     }
     if plans.is_empty() {
-        return;
+        return decoded;
     }
     let mut pointiness_objects = HashSet::new();
     let mut generic_by_object: HashMap<u64, BTreeSet<String>> = HashMap::new();
@@ -1109,6 +1162,38 @@ pub(in crate::blend_bridge) fn stage_evaluated(
     let mut warnings = Vec::new();
     let mut eval_cache: HashMap<(u64, EvalVariant), Option<EvaluatedMesh>> = HashMap::new();
     let mut generic_cache: HashMap<u64, Vec<ba_blend::mesh::GenericAttribute>> = HashMap::new();
+    let mut plain_uvs = Vec::new();
+    let mut seen = HashSet::new();
+    for plan in &plans {
+        for &idx in &plan.users {
+            let o = &stage_objects[idx];
+            if o.modifiers.iter().any(|m| m.show_render)
+                || nodes_context.cache_meshes.is_some_and(|map| map.contains_key(&o.old))
+            {
+                continue;
+            }
+            for uv_name in plan.wanted.iter().filter_map(|name| name.strip_prefix(UV)) {
+                if seen.insert((o.old, uv_name)) {
+                    plain_uvs.push((idx, uv_name));
+                }
+            }
+        }
+    }
+    {
+        use rayon::prelude::*;
+        let evaluate = |(idx, uv_name): (usize, &str)| {
+            let o = &stage_objects[idx];
+            let evaluated = evaluate_plain_uv(
+                file, o, original_data[idx], uv_name, &evaluated_meshes, &decoded, skins, frame,
+            );
+            ((o.old, EvalVariant::Uv(uv_name.to_owned())), evaluated)
+        };
+        if plain_uvs.len() > 1 {
+            eval_cache.par_extend(plain_uvs.into_par_iter().map(evaluate));
+        } else {
+            eval_cache.extend(plain_uvs.into_iter().map(evaluate));
+        }
+    }
     let mut staged: HashSet<(u64, String)> = HashSet::new();
     let mut attempted: HashSet<(u64, String)> = HashSet::new();
     for plan in &mut plans {
@@ -1159,6 +1244,7 @@ pub(in crate::blend_bridge) fn stage_evaluated(
                         &generic_names,
                         needs_pointiness,
                         &evaluated_meshes,
+                        &decoded,
                         skins,
                         nodes_context,
                         frame,
@@ -1317,6 +1403,7 @@ pub(in crate::blend_bridge) fn stage_evaluated(
                 .insert("attribute", Value::Str(generic_label(&name)));
         }
     }
+    decoded
 }
 
 fn classify_uvs(
