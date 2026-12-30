@@ -1804,12 +1804,27 @@ impl Comp<'_> {
         }
     }
 
-    /// A data property of one of the fresh runtime's objects or its prototypes there, which stay as they are while
-    /// the code lives. `Some(None)`: there is none.
+    /// `builtin`, whose answer the code may keep: a write to an object it depends on drops the code.
+    fn kept_builtin(&mut self, id: Id, key: Atom) -> Option<Option<Slot>> {
+        let found = self.builtin(id, key)?;
+        let mut at = Some(id);
+        while let Some(i) = at {
+            self.vm.heap.assume_base(i as usize);
+            let o = &self.vm.heap[i as usize];
+            if o.props.find(key, &self.vm.shapes).is_some() {
+                break;
+            }
+            at = o.proto();
+        }
+        Some(found)
+    }
+
+    /// A data property of one of the fresh runtime's objects or its prototypes there, none of which was seen to
+    /// change. `Some(None)`: there is none.
     fn builtin(&self, id: Id, key: Atom) -> Option<Option<Slot>> {
         let mut at = id;
         loop {
-            if at as usize >= self.vm.heap.base_len() {
+            if at as usize >= self.vm.heap.base_len() || self.vm.heap.base_changes(at as usize) {
                 return None;
             }
             let o = &self.vm.heap[at as usize];
@@ -1901,7 +1916,7 @@ impl Comp<'_> {
             && let Some(id) = now
             && (id as usize) < self.vm.heap.base_len()
         {
-            return match self.builtin(id, key) {
+            return match self.kept_builtin(id, key) {
                 Some(s) => Some(Sv::constant(s.unwrap_or(Slot::UNDEF))),
                 None => self.ask_prop(sv, key),
             };
@@ -1966,21 +1981,21 @@ impl Comp<'_> {
         if shape.is_none() && inline.is_none() && !matches!(o.props, Props::Empty) {
             return None;
         }
-        let proto = o.proto;
-        let inherited = if found.is_none() {
-            Some(match o.proto() {
-                Some(p) => self.builtin(p, key)?.unwrap_or(Slot::UNDEF),
-                None => Slot::UNDEF,
-            })
-        } else {
-            None
-        };
+        let (proto, parent) = (o.proto, o.proto());
         let now = found.and_then(|i| {
             o.props
                 .iter(&self.vm.shapes)
                 .nth(i)
                 .map(|p| (p.slot(), p.flags))
         });
+        let inherited = if found.is_none() {
+            Some(match parent {
+                Some(p) => self.kept_builtin(p, key)?.unwrap_or(Slot::UNDEF),
+                None => Slot::UNDEF,
+            })
+        } else {
+            None
+        };
         let (p, _, _) = self.object(at)?;
         self.props_guard(p, id);
         if let Some(s) = shape {
@@ -2029,8 +2044,8 @@ impl Comp<'_> {
             && matches!(sv.ty, Ty::Word | Ty::Const)
             && key != self.vm.names.length
             && self.vm.atoms.index(key).is_none()
-            && let Some(Some(f)) = self.builtin(self.vm.realm.string_proto, key)
             && !self.plain()
+            && let Some(Some(f)) = self.kept_builtin(self.vm.realm.string_proto, key)
         {
             if sv.ty == Ty::Word {
                 let t = self.b.ins().ushr_imm_u(sv.a, 48);
@@ -2333,11 +2348,15 @@ impl Comp<'_> {
             "clz32", "round", "sin", "cos", "log",
         ];
         let me = Some(Some(Slot::pack(crate::value::Value::Obj(id))));
+        let Kind::Native { name: own, .. } = self.vm.heap[id as usize].kind else {
+            return None;
+        };
+        // A program may have put one of them in another's place.
         let name = NAMES.into_iter().find(|n| {
             self.vm
                 .atoms
                 .lookup(n)
-                .is_some_and(|a| self.builtin(math, a) == me)
+                .is_some_and(|a| a == own && self.builtin(math, a) == me)
         });
         if !is_math && name.is_none() {
             return None;
