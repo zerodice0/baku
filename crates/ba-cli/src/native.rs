@@ -1127,8 +1127,11 @@ fn route(
     status: bool,
     daemon: impl FnOnce() -> i32,
 ) -> Result<i32> {
+    // A resident of the default route forwards to a live daemon (daemon_command checks it).
+    // One of the native route holds this session's document and must not hand it over.
+    let forwardable = || if g.native { resident::require_local() } else { Ok(()) };
     let serve = |reason: &str| {
-        resident::require_local()?;
+        forwardable()?;
         if g.native_strict {
             return Err(fallback(reason));
         }
@@ -1281,7 +1284,7 @@ fn route(
     let (owner, counts) = store::load(&dir)?;
     let owner = match owner {
         store::Owner::Daemon(mut daemon) => {
-            resident::require_local()?;
+            forwardable()?;
             // The record decides. Whatever an interrupted move left of the
             // in-process document is obsolete and is never served again.
             retire(&dir)?;

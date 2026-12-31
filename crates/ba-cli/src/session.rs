@@ -349,6 +349,22 @@ fn fast_record_session(mgr: &SessionManager, name: &str) -> Option<Session> {
     })
 }
 
+/// Whether a daemon of this build already serves the session, with nothing to start, resume,
+/// reset or replay before the command.
+#[cfg(unix)]
+pub fn is_serving(globals: &Globals) -> bool {
+    let name = globals.session_name();
+    let root = runtime_root(globals);
+    globals.socket.is_none()
+        && globals.request_key.is_none()
+        && SessionManager::for_existing(Paths::from_globals(globals).root)
+            .and_then(|mgr| fast_record_session(&mgr, &name))
+            .is_some_and(|session| session.build.as_deref() == Some(crate::output::cli_build()))
+        && matches!(has_pending(&root, &name), Ok(false))
+        && matches!(ba_supervisor::parking::is_parked(&root, &name), Ok(false))
+        && matches!(ba_supervisor::parking::expiry(&root, &name), Ok(None))
+}
+
 pub fn ensure_session_slow(paths: &Paths, name: &str) -> Result<Session, CliError> {
     // A generated id names one document, never a name a new worker may take over: with no
     // live lock (closed, crashed or never started) it is stale and stays attach-only. A worker

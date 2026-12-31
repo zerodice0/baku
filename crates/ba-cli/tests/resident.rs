@@ -245,6 +245,75 @@ fn disconnect_cancels_a_daemon_script_and_the_next_command_works() {
 }
 
 #[test]
+fn a_warm_process_forwards_to_a_live_daemon_and_leaves_starting_one_to_the_caller() {
+    if !Path::new(BA).with_file_name("ba-daemon").exists() {
+        eprintln!("skipping: ba-daemon binary not built beside ba");
+        return;
+    }
+    let rt = Runtime::new();
+    let _daemons = Daemons(&rt);
+    let local = |args: &[&str]| {
+        let mut cmd = rt.environment(Path::new(BA));
+        cmd.args(["__resident_local", "--session", "d"]).args(args);
+        cmd
+    };
+    // Starting the daemon does not need a warm process; the next command prepares one.
+    value(rt.daemon_command("d", &["daemon", "start"]).output().unwrap());
+    assert!(rt.sockets().is_empty());
+    value(rt.daemon_command("d", &["script.run", "--code", "ba.mesh.cube({name:'Kept'}); return 1"]).output().unwrap());
+    rt.wait_for_slots(1);
+    let dir = rt.0.path().join("project");
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("entry.js"), "return D.objects.length").unwrap();
+    for args in [
+        &["script.run", "--code", "return Array.from(D.objects, o => o.name)"][..],
+        &["script", "entry.js"],
+        &["mesh.inspect", "--object", "Kept"],
+        &["script.run", "--code", "throw new Error('intentional')"],
+        &["script.run", "--unknown_flag", "1"],
+        &["no.such_command"],
+        &["job.status", "--job", "missing"],
+    ] {
+        let warm = rt.daemon_command("d", args).current_dir(&dir).output().unwrap();
+        let cold = local(args).current_dir(&dir).output().unwrap();
+        assert_eq!(warm.status.code(), cold.status.code());
+        assert_eq!(untimed(&warm.stdout), untimed(&cold.stdout));
+        let error = |out: &Output| {
+            let mut reply: Value = serde_json::from_slice(&out.stderr).unwrap_or_default();
+            reply.as_object_mut().map(|reply| reply.remove("ms"));
+            reply["error"]["details"]["summary"] = Value::Null;
+            reply
+        };
+        assert_eq!(error(&warm), error(&cold));
+    }
+    let args = ["script", "-"];
+    same_output(pipe(rt.daemon_command("d", &args), "return 23"), pipe(local(&args), "return 23"));
+
+    // A daemon that died is recovered by the caller: the warm process hands the command back.
+    let pid = |out| value(out)["pid"].as_i64().unwrap();
+    let ping = || rt.daemon_command("d", &["session.ping"]).output().unwrap();
+    let first = pid(ping());
+    // SAFETY: the test's own daemon.
+    assert_eq!(unsafe { libc::kill(first as i32, libc::SIGKILL) }, 0);
+    // SAFETY: signal 0 only asks whether the process is gone.
+    wait_until(|| unsafe { libc::kill(first as i32, 0) } != 0);
+    let mut caller = rt.daemon_command("d", &args);
+    caller.env("RECOVERED_BY", "caller");
+    assert_eq!(value(pipe(caller, "return 45"))["result"], 45);
+    let second = pid(ping());
+    assert_ne!(first, second);
+    #[cfg(target_os = "linux")]
+    assert!(
+        fs::read(format!("/proc/{second}/environ")).unwrap()
+            .split(|&b| b == 0).any(|entry| entry == b"RECOVERED_BY=caller"),
+        "the daemon must start from the caller's environment"
+    );
+    // A stopped session starts again from the caller too.
+    value(rt.daemon_command("d", &["daemon", "stop"]).output().unwrap());
+    assert_eq!(value(rt.daemon_command("d", SIMPLE).output().unwrap())["result"], 1);
+}
+
+#[test]
 fn independently_warm_sessions_do_not_block_or_share_documents() {
     let rt = Runtime::new();
     value(rt.command("a", &["script.run", "--code", "ba.mesh.cube({name:'A'}); return 1"]).output().unwrap());

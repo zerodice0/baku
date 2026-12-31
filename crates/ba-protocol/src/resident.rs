@@ -31,6 +31,8 @@ pub const SERVE: &str = "__resident_serve";
 pub const LOCAL: &str = "__resident_local";
 pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(1);
 const EPHEMERAL_SLOTS: u8 = 8;
+/// Forwarding holds no document, so concurrent daemon calls rarely need more warm processes.
+const FORWARD_SLOTS: u8 = 2;
 
 static PROCESS: OnceLock<(&str, libc::mode_t, u64)> = OnceLock::new();
 
@@ -180,6 +182,25 @@ struct Selection<'a> {
     runtime: Option<&'a str>,
     session: String,
     explicit: bool,
+    /// The session's daemon runs the command; the resident only forwards it.
+    daemon: bool,
+}
+
+impl Selection<'_> {
+    /// Any warm process serves these: none of them keeps a document.
+    fn ephemeral(&self) -> bool {
+        self.daemon || self.command == "run" && !self.explicit
+    }
+}
+
+/// Commands whose default route is one request to the session's daemon. The others run in the
+/// CLI itself, compile Blood scripts, or stop the daemon.
+fn forwards(command: &str, argv: &[String]) -> bool {
+    match command {
+        "script" => !argv.iter().any(|arg| arg == "--blood" || arg.ends_with(".blood")),
+        "session.list" | "session.shutdown" | "program.run" | "diff.visual" => false,
+        _ => command.contains('.') && !command.starts_with("macro.") && !command.starts_with("image."),
+    }
 }
 
 // This is only a conservative transport filter, never CLI validation. Preserve
@@ -231,17 +252,23 @@ fn select_args(argv: &[String]) -> Option<Selection<'_>> {
         }
     }
     let command = command?;
-    if (!native && command != "run") || command == "spatial.visual_diff" {
-        return None;
-    }
-    if !(matches!(command, "run" | "script" | "script.run" | "export.glb" | "session.save"
-        | "session.open" | "session.reset" | "session.info" | "asset.import" | "asset.export"
-        | "render.frame"
-        | "render.contact_sheet" | "bake")
-        || command == "render.sequence" && !argv.iter().any(|arg| {
+    let daemon = !native && command != "run";
+    if command == "spatial.visual_diff"
+        || command == "render.sequence" && argv.iter().any(|arg| {
             matches!(arg.split('=').next(), Some("--provider" | "--invite" | "--cloud-only"
                 | "--force-cloud" | "--cloud-region" | "--cloud-volume"))
         })
+    {
+        return None;
+    }
+    if daemon {
+        if !forwards(command, argv) {
+            return None;
+        }
+    } else if !(matches!(command, "run" | "script" | "script.run" | "export.glb" | "session.save"
+        | "session.open" | "session.reset" | "session.info" | "asset.import" | "asset.export"
+        | "render.frame" | "render.sequence"
+        | "render.contact_sheet" | "bake")
         || command == "status" && !has_args
         || command == "mesh" && subcommand.is_some_and(|s| matches!(s, "from_buffers" | "compare"
             | "evaluate" | "inspect" | "remesh" | "boolean" | "decimate"))
@@ -256,7 +283,7 @@ fn select_args(argv: &[String]) -> Option<Selection<'_>> {
     if !valid_name(&session) || runtime == Some("") {
         return None;
     }
-    Some(Selection { command, runtime, session, explicit })
+    Some(Selection { command, runtime, session, explicit, daemon })
 }
 
 fn valid_name(name: &str) -> bool {
@@ -372,7 +399,8 @@ impl Slot {
 
     fn for_selection(selection: Selection<'_>, cwd: &Path, identity: &SlotIdentity) -> Option<Self> {
         let (build, umask, secrets) = *PROCESS.get()?;
-        let Selection { command, runtime, session, explicit } = selection;
+        let ephemeral = selection.ephemeral();
+        let Selection { runtime, session, daemon, .. } = selection;
         let root = runtime.map(|p| cwd.join(platform::expand_home(p))).unwrap_or_else(|| {
             [platform::ENV_RUNTIME_DIR, platform::ENV_STATE_DIR].into_iter().enumerate()
                 .find_map(|(i, key)| env::var_os(key).filter(|s| !s.is_empty()).map(|dir| {
@@ -381,8 +409,11 @@ impl Slot {
                 }))
                 .unwrap_or_else(platform::runtime_dir)
         });
-        let ephemeral = command == "run" && !explicit;
-        if !ephemeral && daemon_owned(&root, &session) {
+        if daemon {
+            if !daemon_serves(&root, &session, build) {
+                return None;
+            }
+        } else if !ephemeral && daemon_owned(&root, &session) {
             return None;
         }
         let dir = exec_dir(&root);
@@ -396,7 +427,7 @@ impl Slot {
         let named = (!ephemeral).then_some(session.as_str());
         let key = hash(&(&identity.executable, build, umask, secrets, identity.env, generation, named));
         let prefix = named.map(session_prefix).unwrap_or_default();
-        for index in 0..if ephemeral { EPHEMERAL_SLOTS } else { 1 } {
+        for index in 0..if daemon { FORWARD_SLOTS } else if ephemeral { EPHEMERAL_SLOTS } else { 1 } {
             let name = if ephemeral { format!("e{index}-{key:016x}") } else { format!("{prefix}{key:016x}") };
             if let Ok(guard) = claim(&dir.join(format!("{name}.use"))) {
                 return Some(Self {
@@ -449,6 +480,14 @@ impl Slot {
     }
 }
 
+/// A daemon of this build has recorded that it serves the session. The resident checks that it
+/// is alive; any other session starts or resumes from the caller's own process.
+fn daemon_serves(root: &Path, session: &str, build: &str) -> bool {
+    fs::read(root.join("sessions").join(format!("{session}.json"))).ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        .is_some_and(|record| record["build"] == build)
+}
+
 fn daemon_owned(root: &Path, session: &str) -> bool {
     if root.join("sessions").join(format!("{session}.json")).is_file() {
         return true;
@@ -496,7 +535,7 @@ pub enum Request {
 impl Request {
     pub fn check_slot(argv: &[String], name: Option<&str>) -> bool {
         select(argv).is_some_and(|s| {
-            if s.command == "run" && !s.explicit { name.is_none() } else { name == Some(&s.session) }
+            if s.ephemeral() { name.is_none() } else { name == Some(&s.session) }
         })
     }
 

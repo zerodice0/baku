@@ -1412,6 +1412,14 @@ fn daemon_command(
     spec: &ba_spec::CommandSpec,
     status: bool,
 ) -> i32 {
+    // A resident only passes the command on to a live daemon. Starting, resuming or recovering
+    // one needs the caller's own environment; until the daemon has run the command, handing it
+    // back is safe.
+    let forwarding = resident::reroute().is_err();
+    #[cfg(unix)]
+    if forwarding && !session::is_serving(globals) {
+        return resident::REROUTE_EXIT;
+    }
     let annotate = |value: &mut Value| -> Result<(), CliError> {
         if status {
             let owner = session::resolve_for_call(globals, session::Start::Disabled)?;
@@ -1490,6 +1498,9 @@ fn daemon_command(
     let mut connection = match client::Client::connect(&resolved.socket_path) {
         Ok(connection) => connection,
         Err(_first_err) if can_recover => {
+            if forwarding {
+                return resident::REROUTE_EXIT;
+            }
             recovered = true;
             match recover_session(globals) {
                 Ok((fresh, conn)) => {
@@ -1548,6 +1559,9 @@ fn daemon_command(
             && matches!(&result, Some(Ok(response)) if response.error.as_ref().is_some_and(|e|
             e.code==ba_protocol::ErrorCode::InvalidState && ba_supervisor::parking::refused(e.details.as_ref()))))
     {
+        if forwarding {
+            return resident::REROUTE_EXIT;
+        }
         drop(connection);
         let name = &resolved.session_id;
         let root = session::runtime_root(globals);
@@ -1602,6 +1616,9 @@ fn daemon_command(
     // Done with this connection: recovery, or the wait for a shut-down daemon's exit, may need
     // the daemon to answer on a connection of its own.
     drop(connection);
+    if retry_attempted && forwarding {
+        return resident::REROUTE_EXIT;
+    }
     if retry_attempted {
         match recover_session(globals) {
             Ok((fresh, mut connection)) => {
