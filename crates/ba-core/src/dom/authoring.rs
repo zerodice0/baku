@@ -1680,6 +1680,20 @@ impl NativeEngine {
                 return Err(ShimError::invalid("replacement needs a distinct data-block of the same ID type"));
             }
         }
+        let source_adt = src_val.ptr("adt");
+        let local_adt = if let Some((target, _)) = target
+            && let Some(overrides) = overrides
+            && let Some(adt) = self.value(target)?.follow("adt")
+        {
+            let source_action = src_val.follow("adt").map_or(0, |adt| adt.ptr("action"));
+            let reference_action = overrides.get(&source_action).copied().unwrap_or(source_action);
+            let local_action = adt.ptr("action");
+            (source_adt == 0 || (local_action != reference_action
+                && adt.follow("action").is_some_and(|action| action.ptr("id.lib") == 0)))
+                .then_some(adt.old())
+        } else {
+            None
+        };
         let new_key = self.edit(move |e| {
             let file = e.file;
             let source_file = evaluated.map_or(file, NativeEngine::document);
@@ -1700,7 +1714,7 @@ impl NativeEngine {
             let mut cloned_data = Vec::new();
             // Blocks mostly arrive in address order, so try the next omitted one first.
             let mut next_omitted = 0;
-            let kept = |old| {
+            let mut kept = |old| {
                 let Some(omit) = omit else { return true };
                 let at = if omit.get(next_omitted) == Some(&old) {
                     next_omitted
@@ -1713,7 +1727,14 @@ impl NativeEngine {
                 next_omitted = at + 1;
                 false
             };
-            for (b, payload) in source_file.shared_owned_data(src_old, kept) {
+            let superseded_adt: HashSet<_> = if local_adt.is_some() && source_adt != 0 {
+                ba_blend::linker::owned_data_subgraph(source_file, src_old, source_adt).collect()
+            } else {
+                HashSet::new()
+            };
+            for (b, payload) in source_file.shared_owned_data(src_old, |old| {
+                !superseded_adt.contains(&old) && kept(old)
+            }) {
                 let dk = if b.sdna == 0 && b.len.is_multiple_of(4) {
                     e.add_shared_data(new_id.old, 0, 1, payload)?
                 } else if b.sdna == 0 {
@@ -1823,8 +1844,14 @@ impl NativeEngine {
                 });
                 e.field(new_id,"id")?.copy_from_slice(&old_header);
                 for (field, address) in properties.into_iter().flatten() { e.ptr(new_id,field,address)?; }
+                let local_anim_data: HashSet<_> = if let Some(adt) = local_adt {
+                    e.ptr(new_id, "adt", adt)?;
+                    ba_blend::linker::owned_data_subgraph(file, new_id.old, adt).collect()
+                } else {
+                    HashSet::new()
+                };
                 for (block, _) in file.owned_data(new_id.old) {
-                    if block.old != 0 && !keep.contains(&block.old) {
+                    if block.old != 0 && !keep.contains(&block.old) && !local_anim_data.contains(&block.old) {
                         e.delete(Key::data(new_id.old,block.old))?;
                     }
                 }

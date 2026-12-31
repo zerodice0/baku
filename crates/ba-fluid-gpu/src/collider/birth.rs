@@ -1,11 +1,9 @@
 //! Birth clearance against a triangle mesh without a walk over every
 //! triangle for every particle.
 //!
-//! `signed distance >= skin` holds when no triangle is within `skin` and the
-//! point is not inside. The first is a range query. For the second, the
-//! generalized winding number is the signed number of times a ray leaves the
-//! mesh, less the solid angle of a cap that closes its rim. A closed mesh has
-//! no rim, and only the ray is left.
+//! For a two-sided wall, the clearance check is a range query against its
+//! triangles. For closed solids it also tests whether the point is inside
+//! using a winding number.
 
 use std::f64::consts::PI;
 use std::sync::{Mutex, OnceLock};
@@ -32,7 +30,11 @@ impl DeformingClearance {
         let interval_dt = if span > 0.0 { span * frame_dt } else { frame_dt };
         self.bvh.refit_interval(mesh, i0, i1, interval_dt);
         let (n, d) = self.bvh.evaluate_sdf_at(p.to_array(), alpha);
-        (Vec3::from(n), d)
+        if d < 0.0 && self.bvh.is_open() {
+            (-Vec3::from(n), -d)
+        } else {
+            (Vec3::from(n), d)
+        }
     }
 }
 
@@ -148,6 +150,7 @@ struct MeshClearance {
     reach: f32,
     /// Whether any triangle has an area: there is no surface without one.
     solid: bool,
+    open: bool,
 }
 
 /// The distance and the brute-force winding sum skip the same triangles.
@@ -173,12 +176,14 @@ impl MeshClearance {
         let (lo, hi) = nodes
             .first()
             .map_or((Vec3::ZERO, Vec3::ZERO), |root| (root.lo, root.hi));
-        let cap = cap(vertices, &triangles, (0.5 * (lo + hi)).as_dvec3());
+        let open = super::deforming::mesh_is_open(&triangles);
+        let cap = (!open).then(|| cap(vertices, &triangles, (0.5 * (lo + hi)).as_dvec3()));
         Self {
             // A cap triangle costs about four solid angles in single precision.
-            cap: (4 * cap.len() <= corners.len()).then_some(cap),
+            cap: cap.filter(|cap| 4 * cap.len() <= corners.len()),
             reach: lo.abs().max(hi.abs()).max_element(),
             solid: corners.iter().any(|t| has_area(*t)),
+            open,
             nodes,
             corners,
         }
@@ -188,7 +193,7 @@ impl MeshClearance {
         if !self.solid {
             return SDF_FAR >= skin;
         }
-        !self.within(p, skin) && !self.inside(p)
+        !self.within(p, skin) && (self.open || !self.inside(p))
     }
 
     /// Whether the closest point of the mesh is nearer than `skin`.

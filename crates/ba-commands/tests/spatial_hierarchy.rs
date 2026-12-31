@@ -186,6 +186,7 @@ return true;"#,
     // Without the option the armature's own bounds are projected.
     let own = t.ok("camera.project", json!({"objects": ["Rig"]}));
     assert_eq!(own["objects"][0]["source"], "bounds");
+    assert_eq!(own["objects"][0]["bounds"], json!([0.5, 0.5, 0.5, 0.5]));
     assert!(own["objects"][0].get("included_count").is_none());
     // A range keeps the hierarchy source and count in its summary row.
     let r = t.ok(

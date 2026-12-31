@@ -2,7 +2,7 @@
 //! checkpoint so callers restore exact visibility on exit (including errors).
 use super::{invalid, wildcard_match};
 use ba_blend::scene::ObjectType;
-use ba_core::dom::{Checkpoint, Kind, NativeEngine};
+use ba_core::dom::{Checkpoint, Handle, NativeEngine, Result as DomResult};
 use ba_protocol::{CommandError, ErrorCode};
 use serde_json::Value;
 
@@ -64,6 +64,43 @@ fn failed(why: impl std::fmt::Display) -> CommandError {
     CommandError::new(ErrorCode::BlenderError, format!("Render isolation: {why}"))
 }
 
+fn mute_visibility_curves(engine: &mut NativeEngine, object: Handle) -> DomResult<()> {
+    let Some(anim) = engine.ptr(object, "animation_data")? else {
+        return Ok(());
+    };
+    let mut curves = engine.collection_items(anim, "drivers")?;
+    let mut bindings = vec![anim];
+    for track in engine.collection_items(anim, "nla_tracks")? {
+        bindings.extend(engine.collection_items(track, "strips")?);
+    }
+    while let Some(binding) = bindings.pop() {
+        if binding != anim {
+            bindings.extend(engine.collection_items(binding, "strips")?);
+        }
+        let Some(action) = engine.action_binding_get(binding, false)? else {
+            continue;
+        };
+        if let Some(slot) = engine.action_binding_get(binding, true)? {
+            let slot = engine.value(slot)?.int("handle");
+            for bag in engine.collection_items(action, "channelbags")? {
+                if engine.value(bag)?.int("slot_handle") == slot {
+                    curves.extend(engine.collection_items(bag, "fcurves")?);
+                }
+            }
+        } else if engine.value(action)?.int("layer_array_num") == 0 {
+            curves.extend(engine.collection_items(action, "fcurves")?);
+        }
+    }
+    for curve in curves {
+        if engine.get_json(curve, "data_path")? == "hide_render"
+            && engine.get_json(curve, "mute")? == false
+        {
+            engine.set_bool(curve, "mute", true)?;
+        }
+    }
+    Ok(())
+}
+
 pub(super) struct IsolateGuard {
     checkpoint: Option<Checkpoint>,
     pub targets: Vec<String>,
@@ -80,7 +117,9 @@ impl IsolateGuard {
         let patterns = patterns
             .as_array()
             .ok_or_else(|| invalid("Expected an isolate array", "Pass isolate:[\"Cube\"]."))?;
-        let objects = eng.items(Kind::Object);
+        let objects = eng
+            .collection_items(eng.active_scene().map_err(failed)?, "objects")
+            .map_err(failed)?;
         let mut names = Vec::with_capacity(objects.len());
         for &h in &objects {
             let v = eng.value(h).map_err(failed)?;
@@ -90,24 +129,26 @@ impl IsolateGuard {
         let selected = select(patterns, &names)?;
         let checkpoint = eng.checkpoint();
         let mut targets = Vec::new();
-        for ((handle, (name, is_geom)), keep) in objects.into_iter().zip(names).zip(selected) {
-            if !is_geom {
-                continue;
+        let setup = eng.defer_edit_no_flush(|engine| {
+            for ((handle, (name, is_geom)), keep) in objects.into_iter().zip(names).zip(selected) {
+                if !is_geom {
+                    continue;
+                }
+                if keep {
+                    targets.push(name);
+                }
+                // Frame evaluation would otherwise reveal an excluded mesh (or
+                // hide a selected one) even if the render does not change frame.
+                mute_visibility_curves(engine, handle)?;
+                if engine.get_json(handle, "hide_render")? == keep {
+                    engine.set_bool(handle, "hide_render", !keep)?;
+                }
             }
-            if keep {
-                targets.push(name);
-            }
-            let hidden = eng
-                .get_json(handle, "hide_render")
-                .ok()
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            if hidden == keep
-                && let Err(err) = eng.set_bool(handle, "hide_render", !keep)
-            {
-                let _ = eng.restore(&checkpoint);
-                return Err(failed(err));
-            }
+            Ok(())
+        });
+        if let Err(err) = setup {
+            let _ = eng.restore(&checkpoint);
+            return Err(failed(err));
         }
         if crate::handlers::jobs::is_cancelled() {
             let _ = eng.restore(&checkpoint);

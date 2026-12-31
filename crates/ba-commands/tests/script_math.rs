@@ -788,6 +788,31 @@ return { length, mul, primitive, byTranslation, byTranslationX, byElement, rerea
     });
 }
 
+#[test]
+fn inactive_euler_order_is_local_to_the_wrapper() {
+    shared_engine(|eng| {
+        let mut s = Session::new(eng, "teartest-inactive-euler-order");
+        let out = s.script(
+            r#"
+            const ob = D.objects.new("Euler", null);
+            C.scene.collection.objects.link(ob);
+            ob.rotation_mode = "AXIS_ANGLE";
+            const held = ob.rotation_euler;
+            held.order = "YZX";
+            held.x = 0.25;
+            const inactive = [held.order, ob.rotation_euler.order, ob.rotation_mode, ob.rotation_euler.x];
+            ob.rotation_mode = "XYZ";
+            held.order = "ZXY";
+            return [inactive, [held.order, ob.rotation_euler.order, ob.rotation_mode]];
+            "#,
+        );
+        assert_eq!(
+            out,
+            json!([["YZX", "XYZ", "AXIS_ANGLE", 0.25], ["ZXY", "ZXY", "ZXY"]])
+        );
+    });
+}
+
 /// The rest of bpy's operand rules: Quaternion.mul is component-wise (or by a number) and
 /// matmul the product (or a 3D Vector rotated), Vector.add/sub take Vectors only (a live
 /// vector or a matrix row is one), Euler.rotate and rotate_axis compose in bpy's order,

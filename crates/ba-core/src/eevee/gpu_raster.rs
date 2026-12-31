@@ -1,12 +1,9 @@
-use super::{ComputePipeline,FilmStorage,GpuContext,Usage,storage,upload};
+use super::{ComputePipeline,FilmStorage,GpuContext,Slot,Usage,storage,upload};
 use crate::preview_raster::{DeviceTriangle,SurfaceRaster};
 use anyhow::Result;
 use glam::Vec2;
-use std::cell::RefCell;
 
-thread_local! {
-    static KERNEL: RefCell<Option<ComputePipeline>> = const { RefCell::new(None) };
-}
+static KERNEL: Slot<ComputePipeline> = Slot::new();
 
 pub(super) fn release() { KERNEL.with_borrow_mut(|cache| { cache.take(); }); }
 

@@ -116,6 +116,8 @@ pub use ops::sculpt_paint::stroke::{InteractiveStroke, StrokeBegin, StrokeContex
 #[path = "ops/python_host/runtime.rs"]
 mod python_runtime;
 #[cfg(feature = "script")]
+pub(crate) use python_runtime::python_operator_poll_error;
+#[cfg(feature = "script")]
 pub use scope::PythonSession;
 #[cfg(feature = "script")]
 mod post;
@@ -266,8 +268,13 @@ pub trait CommandHost {
         None
     }
 
+    fn before_media_import(&mut self, _engine: &NativeEngine) {}
+
     /// Stamp newly imported external media files at load time before later script writes.
     fn media_imported(&mut self, _engine: &NativeEngine, _path: Option<&Path>) {}
+
+    /// Stamp just the ID that the load or reload read, including its sequence siblings.
+    fn media_id_loaded(&mut self, _engine: &NativeEngine, _media: ba_core::dom::Handle) {}
 
     /// Re-stamp reloaded external media (e.g. `Image.reload()`).
     fn media_reloaded(&mut self, _engine: &NativeEngine, _path: Option<&Path>) {}

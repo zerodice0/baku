@@ -189,7 +189,7 @@ fn bake(
             .transpose()?
             .unwrap_or_default();
         if !overwrite && (target.packed || !existing.is_empty()) {
-            skipped.push(json!({"object":name,"kind":"GEONODES","reason":"already baked"}));
+            skipped.push(json!({"object":name,"kind":"GEONODES","reason":"already_baked"}));
         } else {
             old.extend(existing);
             pending.push(target);

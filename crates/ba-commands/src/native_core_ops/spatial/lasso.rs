@@ -278,7 +278,7 @@ mod tests {
     }
 
     #[test]
-    fn perspective_raycast_on_cube_and_uv_sphere_matches_ground_truth_under_15ms() {
+    fn perspective_raycast_on_cube_and_uv_sphere_matches_ground_truth_with_bounded_sampling() {
         let mut env = TestEnv::new(false);
         // 2m cube centered at (0, 0, 0): front face facing -Y is at y = -1.0.
         author::create_mesh_object(
@@ -324,11 +324,11 @@ mod tests {
                 "note": "smooth front panel"
             }))
             .unwrap();
-        let cube_ms = cube_hit["elapsed_ms"].as_f64().unwrap();
-        assert!(
-            cube_ms < 15.0,
-            "expected cube spatial.lasso < 15 ms, took {cube_ms:.2} ms"
-        );
+        // The larger rectangle uses the 48×48 grid limit plus the centre and
+        // four edge anchors. Count rays rather than timing a debug build.
+        assert_eq!(cube_hit["rays_cast"], 48 * 48 + 5);
+        #[cfg(not(debug_assertions))]
+        assert!(cube_hit["elapsed_ms"].as_f64().unwrap() < 15.0, "{cube_hit}");
         assert_eq!(cube_hit["hit"], true);
         assert_eq!(cube_hit["panel"], "FrontCam");
         assert_eq!(cube_hit["hit_objects"][0]["name"], "TargetCube");
@@ -388,11 +388,9 @@ Surface Hit Radius: "), "{cube_prompt}");
                 "cam_meta": cam_sphere
             }))
             .unwrap();
-        let sphere_ms = sphere_hit["elapsed_ms"].as_f64().unwrap();
-        assert!(
-            sphere_ms < 15.0,
-            "expected sphere spatial.lasso < 15 ms, took {sphere_ms:.2} ms"
-        );
+        assert_eq!(sphere_hit["rays_cast"], 16 * 16 + 5);
+        #[cfg(not(debug_assertions))]
+        assert!(sphere_hit["elapsed_ms"].as_f64().unwrap() < 15.0, "{sphere_hit}");
         assert_eq!(sphere_hit["hit"], true);
         assert_eq!(sphere_hit["hit_objects"][0]["name"], "TargetSphere");
         assert_vec3_close(

@@ -826,6 +826,9 @@ pub fn Scene.snow_materialize(s: Scene, snow_index: u32, frame: u32, name: str) 
 }
 
 /// Bake snow height, normal, delta, stain and soak maps.
+/// Height is in world metres in EXR32. For PNG16/PNG8, decode a normalized
+/// sample v as height_min + v * (height_max - height_min), using the range
+/// reported by bake.snow. Flat snow encodes as 1; background outside the margin is 0.
 pub fn Scene.snow_bake_maps(s: Scene, snow_index: u32, frame: u32, opts: SnowBakeOptions) needs { Baku } fails { BaError } {
     let json = snow_bake_options_json(opts)
     provide { std.mem.Arena } {

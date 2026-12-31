@@ -1106,6 +1106,15 @@ impl NativeEngine {
                 join_rna_path(prefix, path)
             }
         };
+        if ty == "KeyBlock" {
+            let owner = h.owner();
+            let prefix = format!("key_blocks[\"{}\"]", escape_rna_name(value.string("name")));
+            return Ok(DriverTargetInfo {
+                namespace_owner: owner,
+                target_key: Key::id(owner),
+                full_path: join(&prefix),
+            });
+        }
         if ty == "Bone" {
             let armature_old = h.owner();
             let object = self
@@ -2514,7 +2523,11 @@ impl NativeEngine {
         // Only a differing sample reaches this path, so there is no active
         // whole-property hold to replace. Discard the setter's new write note.
         let previous = self.doc.pending_writes.len();
-        let result = self.set_json(h, path, value);
+        let result = if let Some(key) = simple_custom_property_path(path) {
+            self.idprop_set(h, &key, value)
+        } else {
+            self.set_json(h, path, value)
+        };
         self.doc.pending_writes.truncate(previous);
         result
     }

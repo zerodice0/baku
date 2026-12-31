@@ -59,7 +59,7 @@ pub use band::BandStats;
 pub use coupling::{DynamicSolidBuffers, LiquidCouplingView};
 use bytemuck::{bytes_of, cast_slice};
 
-use crate::collider::{Collider, ColliderShape, SDF_FAR, voxelize_triangle_meshes_cpu};
+use crate::collider::{Collider, ColliderShape, OPEN_MESH_FLAG, SDF_FAR, voxelize_triangle_meshes_cpu};
 use crate::config::{BoundaryMask, DomainConfig, LiquidConfig, SolverMode};
 use crate::error::{FluidError, FluidResult};
 use crate::gpu_context::GpuContext;
@@ -321,8 +321,8 @@ pub struct GpuLiquidSolver {
     whitewater_capacity: u32,
     counters: wgpu::Buffer,
     collider_prims: wgpu::Buffer,
-    // Descriptor slot -> root in the tail of collider_prims.
-    mesh_roots: Vec<(usize, u32)>,
+    // Descriptor slot, root in the tail of collider_prims, and mesh flags.
+    mesh_roots: Vec<(usize, u32, u32)>,
     // Reusable per-frame refitted BVHs for deforming triangle-mesh colliders.
     deforming_meshes: Vec<DeformingMeshSlot>,
     collider_count: u32,
@@ -1200,7 +1200,7 @@ impl GpuLiquidSolver {
             .enumerate()
         {
             if let Some(mesh) = collider.keyed_mesh() {
-                let nodes = crate::collider::collision_nodes(mesh, base);
+                let (nodes, open) = crate::collider::collision_nodes(mesh, base);
                 if nodes.is_empty() {
                     return Err(FluidError::InvalidGeometry("empty moving mesh BVH".into()));
                 }
@@ -1209,7 +1209,9 @@ impl GpuLiquidSolver {
                     u64::from(base) * stride,
                     cast_slice(&nodes),
                 );
-                self.mesh_roots.push((slot, base));
+                let flags = if open { OPEN_MESH_FLAG } else { 0 };
+                self.mesh_roots.push((slot, base, flags));
+                prims[slot].kind_flags[1] |= flags;
                 prims[slot].kind_flags[2] = base;
                 base += nodes.len() as u32;
             } else if let Some(mesh) = collider.deforming_mesh() {
@@ -1233,7 +1235,9 @@ impl GpuLiquidSolver {
                     u64::from(base) * stride,
                     cast_slice(&scratch),
                 );
-                self.mesh_roots.push((slot, base));
+                let flags = if bvh.is_open() { OPEN_MESH_FLAG } else { 0 };
+                self.mesh_roots.push((slot, base, flags));
+                prims[slot].kind_flags[1] |= flags;
                 prims[slot].kind_flags[2] = base;
                 self.deforming_meshes.push(DeformingMeshSlot {
                     collider_index,
@@ -2221,8 +2225,10 @@ impl GpuLiquidSolver {
                         .iter()
                         .filter_map(|c| c.primitive_at(end, frame_dt)),
                 );
-                for &(slot, root) in &self.mesh_roots {
-                    prims[base as usize + slot].kind_flags[2] = root;
+                for &(slot, root, flags) in &self.mesh_roots {
+                    let prim = &mut prims[base as usize + slot];
+                    prim.kind_flags[1] |= flags;
+                    prim.kind_flags[2] = root;
                 }
                 for entry in &self.deforming_meshes {
                     let p = &mut prims[base as usize + entry.prim_slot];

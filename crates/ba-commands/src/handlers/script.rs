@@ -91,6 +91,7 @@ impl SessionCommands<'_> {
             })?;
         }
         let before = engine.checkpoint();
+        let _ = self.state.inputs.refresh(engine);
         let result = physics::run(&mut self.context(engine), name, &params);
         if engine.authored_changed_since(&before) {
             self.state.dirty = true;
@@ -268,18 +269,28 @@ impl CommandHost for SessionCommands<'_> {
         Some(self.state.dirty || engine.authored_changed_since(&self.clean))
     }
 
+    fn before_media_import(&mut self, engine: &NativeEngine) {
+        let _ = self.state.inputs.refresh(engine);
+    }
+
     fn media_imported(&mut self, engine: &NativeEngine, path: Option<&Path>) {
         if let Some(p) = path {
-            self.state.inputs.loaded(p);
+            self.state.inputs.file_loaded(p);
+            let _ = self.state.inputs.refresh(engine);
+        } else {
+            let _ = self.state.inputs.imported(engine);
         }
-        let _ = self.state.inputs.imported(engine);
+    }
+
+    fn media_id_loaded(&mut self, engine: &NativeEngine, media: ba_core::dom::Handle) {
+        self.state.inputs.media_loaded(engine, media);
     }
 
     fn media_reloaded(&mut self, engine: &NativeEngine, path: Option<&Path>) {
         if let Some(p) = path {
-            self.state.inputs.loaded(p);
+            self.state.inputs.file_loaded(p);
         }
-        let _ = self.state.inputs.rebase(engine);
+        let _ = self.state.inputs.refresh(engine);
     }
 }
 
@@ -477,6 +488,7 @@ fn with_session<T>(
         clipboard_input,
         clipboard_output: None,
     };
+    let _writes = crate::render_inputs::ScriptWrites::track();
     let out = f(&mut Session {
         engine: &mut *ctx.engine,
         config: &config,

@@ -688,6 +688,12 @@ fn with_frames(test: impl FnOnce(&mut Session<'_>, &[PathBuf; 3]) + Send + 'stat
         ba_commands::render_executor::install(Some(Box::new(Lane)));
         let _installed = Installed;
         let mut s = Session::new(eng, "teartest-input-sequence");
+        s.script(
+            "bpy.ops.object.camera_add({location: [0, 0, 5]});
+             C.scene.camera = C.active_object;
+             C.scene.render.engine = 'CYCLES';
+             C.scene.cycles.device = 'GPU';",
+        );
         let frames = [1, 2, 3].map(|n| {
             let path = s.state.scratch_dir.join(format!("f_{n:04}.png"));
             png(&path, 4, [n, 0, 0]);
@@ -873,6 +879,30 @@ fn sequence_load_does_not_trust_a_script_write_before_the_first_scan() {
             err.message.contains("f_0002.png") && err.message.contains("changed"),
             "{err:?}"
         );
+    });
+}
+
+#[test]
+fn native_render_refuses_a_file_written_and_reloaded_by_its_script() {
+    with_frames(|s, frames| {
+        s.script(&format!(
+            "D.images.load({});",
+            js(&frames[0])
+        ));
+        let other = frames[0].with_file_name("replacement.png");
+        png(&other, 8, [9, 8, 7]);
+        s.ok(
+            "script.run",
+            json!({
+                "root": s.state.scratch_dir,
+                "code": "fs.write_bytes('f_0001.png', fs.read_bytes('replacement.png'));
+                         D.images.get('f_0001.png').reload();"
+            }),
+        );
+        let err = s.call("render.frame", json!({"device":"CPU","frame":1})).unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidState);
+        assert!(err.message.contains("f_0001.png"), "{err:?}");
+        assert!(err.message.contains("unverified"), "{err:?}");
     });
 }
 

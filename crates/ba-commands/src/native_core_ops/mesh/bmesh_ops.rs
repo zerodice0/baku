@@ -1626,8 +1626,10 @@ mod tests {
             assert!(error.message.contains(says), "{}", error.message);
             assert_eq!(bytes(&h), before);
         }
+    }
 
-        // An operation the geometry does not allow: three faces on one edge have no outside.
+    #[test]
+    fn recalc_normals_keeps_nonmanifold_fins() {
         let mut h = Harness::empty();
         author::create_mesh_object(
             &mut h.engine,
@@ -1645,19 +1647,15 @@ mod tests {
             None,
         )
         .unwrap();
-        let before = bytes(&h);
-        let error = fail(
+        let out = run(
             &mut h,
             "Fins",
             json!([{"op": "scale_verts", "scale": 2}, {"op": "recalc_normals"}]),
         );
-        assert_eq!(error.code, ErrorCode::InvalidState);
-        assert_eq!(
-            error.message,
-            "ops[1] recalc_normals failed: nonmanifold edge"
-        );
-        assert_eq!(error.details.as_ref().unwrap()["index"], 1);
-        assert_eq!(bytes(&h), before);
+        assert_eq!(counts(&out), (5, 7, 3));
+        let mesh = author::read_mesh(&h.engine, "Fins").unwrap();
+        assert_eq!(mesh.positions[1], [2.0, 0.0, 0.0]);
+        check(&h, "Fins", &out);
     }
 
     #[test]

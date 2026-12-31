@@ -35,6 +35,40 @@ pub struct SnowMesh {
     /// Optional per-vertex refrozen ice glaze fraction in `0..1`.
     /// Empty when snow-liquid coupling is not active (zero overhead).
     pub glaze: Vec<f32>,
+    /// World-column thermal melt history, independent of surface geometry.
+    pub melt_columns: Option<SnowMeltColumns>,
+}
+
+/// Cumulative snow-equivalent depth melted from each world XY column.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SnowMeltColumns {
+    /// World XY corner of column (0, 0), in metres.
+    pub origin: [f32; 2],
+    pub cell: f32,
+    pub size: [u32; 2],
+    /// Depth in metres, with X varying fastest.
+    pub depth_m: Vec<f32>,
+}
+
+impl SnowMeltColumns {
+    pub(crate) fn is_valid(&self) -> bool {
+        self.origin.iter().all(|v| v.is_finite())
+            && self.cell.is_finite()
+            && self.cell > 0.0
+            && self.size.iter().all(|&n| n != 0)
+            && (self.size[0] as usize).checked_mul(self.size[1] as usize) == Some(self.depth_m.len())
+            && self.depth_m.iter().all(|&v| v.is_finite() && v >= 0.0)
+    }
+
+    pub(crate) fn depth_at(&self, x: f32, y: f32) -> f32 {
+        let x = (x - self.origin[0]) / self.cell;
+        let y = (y - self.origin[1]) / self.cell;
+        if x >= 0.0 && x < self.size[0] as f32 && y >= 0.0 && y < self.size[1] as f32 {
+            self.depth_m[x as usize + y as usize * self.size[0] as usize]
+        } else {
+            0.0
+        }
+    }
 }
 
 /// Airborne crystal, aggregate or powder grain.

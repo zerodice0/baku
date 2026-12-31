@@ -187,6 +187,8 @@ pub(super) fn reflections(snapshot: &Snapshot, sidecar: &crate::blend_bridge::Bl
 }
 
 impl Reflection {
+    pub(super) fn is_planar(&self) -> bool { matches!(self.kind,ReflectionKind::Plane { .. }) }
+
     pub(super) fn contains(&self, group: u32) -> bool {
         self.visibility.as_ref().is_none_or(|(groups,invert)| groups.contains(&group) != *invert)
     }
@@ -298,7 +300,7 @@ impl<'a> ProbeEvaluator<'a> {
             }
             let count = points.len();
             let frame = program::Frame { world:Mat4::IDENTITY, orthographic:false, material_index:0., vertex:true,
-                attributes:None,point_attributes:None,lighting:None };
+            attributes:None,point_attributes:None,point_clouds:None,lighting:None };
             program.run(&mut self.scratch,&hits[..count],&uv[..count],&[],&mut result[..count],frame,coords);
             for (dst,&src) in output.iter_mut().zip(&result[..count]) { *dst = src.into(); }
         }

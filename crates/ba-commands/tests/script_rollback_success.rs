@@ -83,10 +83,12 @@ fn project_temporary_geometry_and_text_without_changing_a_clean_or_dirty_file() 
                 const projection = await ba.camera.project({objects:['Probe']});
                 console.log('measured');
                 return {bounds: projection.objects[0].bounds, width: label.dimensions[0],
-                        size: D.objects.get('Probe').dimensions[0], frame: C.scene.frame_current};
+                        size: D.objects.get('Probe').dimensions[0], frame: C.scene.frame_current,
+                        app: bpy.app.debug_value};
             "#}));
             let result = &reply["result"];
             assert_eq!(result["frame"], 8);
+            assert_eq!(result["app"], 23);
             assert_eq!(result["size"].as_f64(), Some(2.0));
             assert!(result["width"].as_f64().unwrap() > 0.0);
             assert!(result["bounds"][0].as_f64().unwrap() < 0.5);

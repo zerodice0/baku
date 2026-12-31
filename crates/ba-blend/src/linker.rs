@@ -2460,6 +2460,14 @@ fn collect_data_subgraph(
     order
 }
 
+/// DATA addresses owned by `owner` and reachable from one of its pointers.
+pub fn owned_data_subgraph<'a>(file: &'a Blend<'_>, owner: u64, root: u64) -> impl Iterator<Item = u64> + 'a {
+    let blocks = file.blocks();
+    let indices = blocks.iter().position(|block| block.old == owner && block.code != *b"DATA")
+        .map_or_else(Vec::new, |index| collect_data_subgraph(file, index, root, &mut HashMap::new()));
+    indices.into_iter().map(|index| blocks[index].old)
+}
+
 fn data_subgraphs_equal(
     file: &Blend<'_>,
     owner_a: usize,

@@ -1858,6 +1858,7 @@ mod tests {
             velocities: vec![[0.0; 3]; 3],
             stain: Vec::new(),
             glaze: Vec::new(),
+            melt_columns: None,
         };
         for frame in [1, 2] {
             cache::write_frame(

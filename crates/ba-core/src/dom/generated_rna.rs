@@ -915,6 +915,7 @@ impl NativeEngine {
             return Ok(true);
         }
         let label = (!s.silent).then(|| format!("{}.{}", record.ty(), path));
+        let mut updated_sockets = false;
         let dna_path = b.path.clone();
         let key = b.owned.map_or(h.key, |old| Key::data(h.owner(), old));
         if s.k == 's' {
@@ -978,6 +979,7 @@ impl NativeEngine {
             }
             let mut bytes = b.field.bytes().to_vec();
             let endian = b.field.header().endian;
+            let mut authored_scalar = None;
             if s.b != 0 {
                 let mut bits = b.field.int("") as u64;
                 for (i, value) in (first..).zip(items) {
@@ -995,11 +997,11 @@ impl NativeEngine {
             } else {
                 for (i, value) in (first..).zip(items) {
                     let start = (s.start + i) * b.width;
-                    store(
-                        &mut bytes[start..start + b.width],
-                        b.scalar_bits(i, value)?,
-                        endian,
-                    );
+                    let bits = b.scalar_bits(i, value)?;
+                    if b.len == 0 {
+                        authored_scalar = Some((&*dna_path, bits as i64));
+                    }
+                    store(&mut bytes[start..start + b.width], bits, endian);
                 }
             }
             let changed = bytes != b.field.bytes();
@@ -1096,11 +1098,16 @@ impl NativeEngine {
                         }
                     }
                 }
+                if record.ty() == "bNode" {
+                    updated_sockets = super::shader_nodes::update_socket_availability(
+                        e, h.key, path, value, authored_scalar,
+                    )?;
+                }
                 Ok(())
             })?;
         }
         self.note_animated_write(h, path, index.unwrap_or(-1));
-        if let Some(label) = label {
+        if !updated_sockets && let Some(label) = label {
             self.warn_generated_rna(label, s);
         }
         Ok(true)

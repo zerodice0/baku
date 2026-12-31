@@ -1530,6 +1530,18 @@ pub fn handle_export_bmot(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn check_result(specs: &SpecRegistry, command: &str, result: &Value) {
+        let spec = specs.get(command).unwrap();
+        let errors = ba_spec::validate_params(result, &spec.result_schema);
+        assert!(errors.is_empty(), "{command}: {errors:?}: {result}");
+        let tool_result = ba_mcp::result::tool_result(spec, result);
+        let errors = ba_spec::validate_params(
+            &tool_result["structuredContent"],
+            &ba_mcp::tools::output_schema(spec),
+        );
+        assert!(errors.is_empty(), "{command} MCP output: {errors:?}: {result}");
+    }
     use crate::SessionState;
     use ba_anim::retarget::{MHR_127_DEFS, MHR_PLUS6_METACARPALS};
     use ba_protocol::BaConfig;
@@ -1755,10 +1767,7 @@ Frame Time: 0.0333333
                 &specs,
             )
             .expect("mocap.import_bvh");
-        assert!(
-            ba_spec::validate_params(&imp, &specs.get("mocap.import_bvh").unwrap().result_schema).is_empty(),
-            "import_bvh result schema mismatch: {imp}"
-        );
+        check_result(&specs, "mocap.import_bvh", &imp);
         assert_eq!(imp["ok"], true);
         assert_eq!(imp["frame_count"], 30);
         let applied = &imp["applied"];
@@ -1791,10 +1800,7 @@ Frame Time: 0.0333333
                 &specs,
             )
             .expect("mocap.info");
-        assert!(
-            ba_spec::validate_params(&info, &specs.get("mocap.info").unwrap().result_schema).is_empty(),
-            "info result schema mismatch: {info}"
-        );
+        check_result(&specs, "mocap.info", &info);
         assert_eq!(info["version"], 1);
         assert_eq!(info["frame_count"], 30);
         assert_eq!(info["looping"], true);
@@ -1855,10 +1861,7 @@ Frame Time: 0.0333333
                 &specs,
             )
             .expect("re-apply preserving animator keys");
-        assert!(
-            ba_spec::validate_params(&reapplied, &specs.get("mocap.apply_bmot").unwrap().result_schema).is_empty(),
-            "apply_bmot result schema mismatch: {reapplied}"
-        );
+        check_result(&specs, "mocap.apply_bmot", &reapplied);
         assert_eq!(reapplied["preserved_animator_frames"], 1);
         assert_eq!(reapplied["agent_frames"], 29);
 
@@ -1879,10 +1882,7 @@ Frame Time: 0.0333333
                 &specs,
             )
             .expect("mocap.export_bmot");
-        assert!(
-            ba_spec::validate_params(&exp, &specs.get("mocap.export_bmot").unwrap().result_schema).is_empty(),
-            "export_bmot result schema mismatch: {exp}"
-        );
+        check_result(&specs, "mocap.export_bmot", &exp);
         assert_eq!(exp["joint_count"], 133);
         assert_eq!(exp["frame_count"], 30);
         assert_eq!(exp["animator_frames"], 1);
@@ -1941,10 +1941,7 @@ Frame Time: 0.0333333
                 &specs,
             )
             .expect("mocap.import_smpl");
-        assert!(
-            ba_spec::validate_params(&smpl_res, &specs.get("mocap.import_smpl").unwrap().result_schema).is_empty(),
-            "import_smpl result schema mismatch: {smpl_res}"
-        );
+        check_result(&specs, "mocap.import_smpl", &smpl_res);
         assert_eq!(smpl_res["ok"], true);
         assert_eq!(smpl_res["rig_kind"], "smpl");
         assert_eq!(smpl_res["applied"]["anatomy_qa"]["pass"], true);

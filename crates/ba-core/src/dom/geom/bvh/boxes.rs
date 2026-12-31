@@ -108,6 +108,17 @@ impl BoxBvh {
         best
     }
 
+    /// Visit intersected leaf boxes without allocating; stop at an accepted leaf.
+    pub(crate) fn ray_any(&self, origin: V3, direction: V3, limit: f64, mut accept: impl FnMut(usize) -> bool) -> bool {
+        fn visit(nodes: &[Node], i: usize, origin: V3, dir: V3, limit: f64, accept: &mut impl FnMut(usize) -> bool) -> bool {
+            let node = &nodes[i];
+            if ray_box(origin,dir,limit,node.bounds.0,node.bounds.1).is_none() { return false; }
+            if node.left == NONE { accept(node.right) }
+            else { visit(nodes,node.left,origin,dir,limit,accept) || visit(nodes,node.right,origin,dir,limit,accept) }
+        }
+        !self.nodes.is_empty() && visit(&self.nodes,0,origin,direction,limit,&mut accept)
+    }
+
     /// Append candidate leaf indices in their original order.
     pub fn ray_candidates(&self, origin: V3, direction: V3, limit: f64, out: &mut Vec<usize>) {
         let start = out.len();

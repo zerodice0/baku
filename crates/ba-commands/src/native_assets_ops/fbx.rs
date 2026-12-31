@@ -1388,10 +1388,9 @@ fn read_skin(
     if deformer.clusters.iter().any(|cluster| cluster.bone_node.is_none() && cluster.num_weights != 0) {
         return Err(format!("skin '{name}' has a weighted cluster without a bone"));
     }
-    let mut bones: Vec<_> = clusters.iter().map(|(_, bone)| node_index(bone)).collect();
-    let cluster_count = bones.len();
-    let mut slots: HashMap<_, _> = bones.iter().copied().enumerate().map(|(i, n)| (n, i)).collect();
-    if slots.len() != cluster_count {
+    let bones: Vec<_> = clusters.iter().map(|(_, bone)| node_index(bone)).collect();
+    let slots: HashMap<_, _> = bones.iter().copied().enumerate().map(|(i, n)| (n, i)).collect();
+    if slots.len() != bones.len() {
         return Err(format!("skin '{name}' binds more than one cluster to the same bone"));
     }
     let armature_of = |node: &ufbx::Node| {
@@ -1410,6 +1409,33 @@ fn read_skin(
     let mut roots = clusters.iter().map(|(_, bone)| armature_of(bone));
     let candidate = roots.next().flatten();
     let armature = candidate.filter(|&root| roots.all(|other| other == Some(root)));
+    let bind_overrides = clusters.iter().map(|(cluster, bone)| (node_index(bone), dmat(&cluster.bind_to_world)));
+    let (skin, armature_inverse, source) =
+        read_skeleton(scene, format!("{name}_Armature"), bones, slots, armature, bind_overrides)?;
+    let mut weights = vec![Vec::new(); vertices];
+    for (slot, (cluster, _)) in clusters.iter().enumerate() {
+        for (&vertex, &weight) in cluster.vertices.iter().zip(cluster.weights.iter()) {
+            let held = weights.get_mut(vertex as usize)
+                .ok_or_else(|| format!("the skin of '{name}' weights a vertex it has not got"))?;
+            if weight.is_finite() && weight > 0. {
+                held.push((slot as u32, weight.min(1.) as f32));
+            }
+        }
+    }
+    let bound = clusters.iter().map(|(cluster, _)| {
+        armature_inverse * dmat(&cluster.bind_to_world) * dmat(&cluster.geometry_to_bone)
+    }).collect();
+    Ok((skin, weights, bound, source))
+}
+
+fn read_skeleton(
+    scene: &ufbx::Scene,
+    name: String,
+    mut bones: Vec<usize>,
+    mut slots: HashMap<usize, usize>,
+    armature: Option<usize>,
+    bind_overrides: impl Iterator<Item = (usize, DMat4)>,
+) -> Result<(Skin, DMat4, RigSource), String> {
     let armature_node = armature.map(|i| &scene.nodes[i]);
     let orphan_unit = if armature.is_none() { scene.metadata.root_scale } else { 1. };
     let armature_world = armature_node
@@ -1421,16 +1447,15 @@ fn read_skin(
         }
     }
     // Cluster TransformLink overrides the corresponding entry in a bind Pose.
-    for (cluster, bone) in &clusters {
-        bind_pose.insert(node_index(bone), dmat(&cluster.bind_to_world));
-    }
+    bind_pose.extend(bind_overrides);
     let armature_bind = armature.and_then(|i| bind_pose.get(&i).copied()).unwrap_or(armature_world);
     let armature_inverse = armature_bind.inverse();
     if !armature_inverse.is_finite() {
         return Err(format!("skin '{name}' has a singular armature bind"));
     }
     // The cluster list may omit unweighted limbs and hierarchy nodes.
-    for slot in 0..cluster_count {
+    let supplied_bones = bones.len();
+    for slot in 0..supplied_bones {
         let mut node = scene.nodes[bones[slot]].parent.as_ref();
         while let Some(parent) = node.filter(|p| !p.is_root && Some(node_index(p)) != armature) {
             let id = node_index(parent);
@@ -1500,7 +1525,7 @@ fn read_skin(
         };
     }
     let mut skin = Skin {
-        name: format!("{name}_Armature"),
+        name,
         joints: bones.iter().enumerate().map(|(joint, &node)| {
             let label: &str = scene.nodes[node].element.name.as_ref();
             let label = if label.is_empty() { format!("Bone_{joint}") } else { label.to_owned() };
@@ -1515,20 +1540,7 @@ fn read_skin(
         let local = parent_pose(scene, &source, &skin, joint)?;
         skin.joints[joint].pose_local = local.as_mat4();
     }
-    let mut weights = vec![Vec::new(); vertices];
-    for (slot, (cluster, _)) in clusters.iter().enumerate() {
-        for (&vertex, &weight) in cluster.vertices.iter().zip(cluster.weights.iter()) {
-            let held = weights.get_mut(vertex as usize)
-                .ok_or_else(|| format!("the skin of '{name}' weights a vertex it has not got"))?;
-            if weight.is_finite() && weight > 0. {
-                held.push((slot as u32, weight.min(1.) as f32));
-            }
-        }
-    }
-    let bound = clusters.iter().map(|(cluster, _)| {
-        armature_inverse * dmat(&cluster.bind_to_world) * dmat(&cluster.geometry_to_bone)
-    }).collect();
-    Ok((skin, weights, bound, source))
+    Ok((skin, armature_inverse, source))
 }
 fn local_object_transform(target: Target, node: &ufbx::Node, parented: bool) -> [f32; 12] {
     let transform = match target {
@@ -2078,6 +2090,35 @@ fn decode(
         }
         None => false,
     });
+    if model.meshes.is_empty() && rigs.is_empty() {
+        let mut skeletons = BTreeMap::<Option<usize>, Vec<usize>>::new();
+        for (index, node) in scene.nodes.iter().enumerate() {
+            if node.bone.is_some() {
+                let mut owner = parent(index);
+                while let Some(bone) = owner.filter(|&node| scene.nodes[node].bone.is_some()) {
+                    owner = parent(bone);
+                }
+                skeletons.entry(owner).or_default().push(index);
+            }
+        }
+        for (armature, bones) in skeletons {
+            let name = armature.map(|index| scene.nodes[index].element.name.as_ref() as &str)
+                .filter(|name| !name.is_empty()).unwrap_or("Armature").to_owned();
+            let slots = bones.iter().copied().enumerate().map(|(slot, node)| (node, slot)).collect();
+            let (mut skin, _, rig) = read_skeleton(
+                &scene, name, bones, slots, armature, std::iter::empty(),
+            )?;
+            if let Some(source) = armature.and_then(parent) {
+                skin.parent = Some(model.import_parent(source, &mut import_parents, |index| {
+                    let node = &scene.nodes[index];
+                    let name: &str = node.element.name.as_ref();
+                    (name.to_owned(), dmat(&node.node_to_parent).as_mat4(), parent(index))
+                }));
+            }
+            model.skins.push(skin);
+            rigs.push(rig);
+        }
+    }
     let armatures: HashSet<_> = rigs.iter().filter_map(|rig| rig.armature).collect();
     let is_empty = |index: usize| {
         let node = &scene.nodes[index];
@@ -2104,9 +2145,9 @@ fn decode(
         }
     }
     if model.meshes.is_empty() && model.cameras.is_empty() && model.lights.is_empty()
-        && model.import_parents.is_empty()
+        && model.import_parents.is_empty() && model.skins.is_empty()
     {
-        return Err("the FBX file has no polygon mesh, camera, light or empty node".into());
+        return Err("the FBX file has no polygon mesh, camera, light, empty node or armature".into());
     }
     if use_anim && !scene.anim_stacks.is_empty() {
         let source_rate = scene.settings.frames_per_second;

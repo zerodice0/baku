@@ -406,7 +406,7 @@ impl Jail {
             let full = base.join(&parts);
             if !Self::inside(base, &full) {
                 return Err(format!(
-                    "fs.{op} '{path}' leaves {} through a symbolic link and is refused",
+                    "fs.{op} '{path}' resolves outside {} through a symbolic link and is refused",
                     self.bases_text(write)
                 ));
             }
@@ -501,7 +501,7 @@ impl Jail {
         };
         let leaves = || {
             invalid(format!(
-                "fs.{op} '{path}' leaves {} through a symbolic link and is refused",
+                "fs.{op} '{path}' resolves outside {} through a symbolic link and is refused",
                 self.bases_text(true)
             ))
         };
@@ -582,7 +582,7 @@ impl Jail {
         };
         let leaves = || {
             invalid(format!(
-                "fs.{op} '{path}' leaves {} through a symbolic link and is refused",
+                "fs.{op} '{path}' resolves outside {} through a symbolic link and is refused",
                 self.bases_text(true)
             ))
         };
@@ -797,6 +797,19 @@ mod tests {
         assert!(Jail::default().resolve("read", "a.txt", false).is_err());
         assert!(Jail::root_param("relative").is_err());
         assert!(Jail::root_param(&base.join("secret.txt").to_string_lossy()).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn module_link_escape_names_the_module_boundary() {
+        let (dir, _) = jail();
+        let base = plain(dir.path().canonicalize().unwrap());
+        let modules = base.join("modules");
+        std::os::unix::fs::symlink(base.join("secret.txt"), modules.join("alias.txt")).unwrap();
+        let jail = Jail::new(None, vec![modules], 64);
+        let error = jail.read("alias.txt").unwrap_err();
+        assert!(error.message.contains("outside the module paths"), "{error:?}");
+        assert!(error.message.contains("symbolic link"), "{error:?}");
     }
 
     #[cfg(unix)]

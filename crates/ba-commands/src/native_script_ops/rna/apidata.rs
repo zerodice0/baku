@@ -505,10 +505,13 @@ fn cycles_member(args: Vec<HostValue>) -> Host {
                 ));
             }
         };
-        if args.get(4).is_some() {
-            return Ok(HostValue::Bool(
-                run.engine.settings_member(owner, &group, &key)?.is_some(),
-            ));
+        if let Some(mode) = args.get(4) {
+            let stored = run.engine.settings_member(owner, &group, &key)?;
+            return Ok(if mode.as_str() == Some("raw") {
+                stored.as_ref().map_or(HostValue::Undefined, HostValue::from_json)
+            } else {
+                HostValue::Bool(stored.is_some())
+            });
         }
         let property = CYCLES_TYPES[label]["properties"]
             .get(&key)
@@ -1338,6 +1341,21 @@ pub(super) fn call(args: Vec<HostValue>) -> Host {
         if op.starts_with("project_") { return super::project::dispatch(run,&op,&args); }
         if op == "background" {
             return Ok(HostValue::Bool(run.background));
+        }
+        if op == "debug_value" {
+            if args.len() == 1 {
+                return Ok(HostValue::Number(f64::from(run.engine.screen_debug_value())));
+            }
+            if run.policy.confined() {
+                return Err(ShimError::read_only("debug_value is not editable by a file program"));
+            }
+            let value = number(&args, 1)?;
+            if value.fract() != 0.0 || value < f64::from(i32::MIN) || value > f64::from(i32::MAX) {
+                return Err(ShimError::rna_type("debug_value expects an integer"));
+            }
+            run.engine.screen_set_debug_value(value as i32);
+            run.touched = true;
+            return Ok(HostValue::Undefined);
         }
         if op=="keyconfigs" {
             if run.policy.confined() { return Ok(HostValue::Undefined); }

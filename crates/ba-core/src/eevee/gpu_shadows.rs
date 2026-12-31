@@ -1,13 +1,10 @@
-use super::{Buffer, ComputePipeline, FilmBackend, FilmStorage, GpuContext, Usage, storage, upload};
+use super::{Buffer, ComputePipeline, FilmBackend, FilmStorage, GpuContext, Slot, Usage, storage, upload};
 use crate::eevee::{CaptureGeometry,radical_inverse};
 use anyhow::Result;
 use glam::Mat4;
-use std::cell::RefCell;
 
-thread_local! {
-    static KERNEL: RefCell<Option<ComputePipeline>> = const { RefCell::new(None) };
-    static GEOMETRY: RefCell<Option<(u64,u32,Buffer)>> = const { RefCell::new(None) };
-}
+static KERNEL: Slot<ComputePipeline> = Slot::new();
+static GEOMETRY: Slot<(u64,u32,Buffer)> = Slot::new();
 
 pub(super) fn release() {
     GEOMETRY.with_borrow_mut(|cache| { cache.take(); });

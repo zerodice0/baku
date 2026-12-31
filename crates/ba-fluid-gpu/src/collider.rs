@@ -17,9 +17,8 @@
 //!   closest-point distance and an angle-weighted pseudonormal sign test, so the
 //!   mesh and analytic paths can be unioned without seams.
 //!
-//! Triangle meshes must be closed (or at least locally well behaved) and
-//! outward oriented with counter-clockwise winding; the pseudonormal and winding
-//! sign tests rely on that orientation.
+//! Closed triangle meshes describe solids and require counter-clockwise outward
+//! winding. Open meshes describe two-sided walls regardless of winding.
 //!
 //! Example:
 //! ```
@@ -512,7 +511,11 @@ impl ColliderShape {
             Self::DeformingMesh(mesh) => {
                 let f0 = mesh.frames.first().map_or(0.0, |f| f64::from(f.frame));
                 let (n, d, _) = mesh.evaluate_sdf_and_velocity(p, f0, 1.0);
-                (n, d)
+                if d < 0.0 && mesh.is_open() {
+                    (scale(n, -1.0), -d)
+                } else {
+                    (n, d)
+                }
             }
         }
     }
@@ -1157,7 +1160,8 @@ fn mesh_sdf_point(mesh: &TriangleMeshData, p: [f32; 3]) -> ([f32; 3], f32) {
     }
 
     let dist = best_dist2.sqrt();
-    let inside = winding / (4.0 * std::f32::consts::PI) > 0.5;
+    let inside = winding / (4.0 * std::f32::consts::PI) > 0.5
+        && !deforming::mesh_is_open(&mesh.triangles);
     if dist <= 1.0e-7 {
         let n = normalize_or(best_normal, [0.0, 1.0, 0.0]);
         return (n, if inside { -dist } else { dist });
@@ -1322,13 +1326,16 @@ pub(crate) fn mesh_bvh(vertices: &[[f32; 3]], triangles: &[[u32; 3]]) -> Vec<Nod
     nodes
 }
 
+/// Mark two-sided mesh descriptors in the GPU primitive flags.
+pub(crate) const OPEN_MESH_FLAG: u32 = 1 << 2;
+
 /// Reuse the immutable tail of the primitive binding: drift already uses
 /// all eight portable storage slots. Each node is one 128-byte record.
 /// Only the sign uses the vertex pseudonormals, packed as 3 x 10 bits.
 /// The closest point and contact normal are evaluated at full precision.
-pub(crate) fn collision_nodes(mesh: &TriangleMeshData, base: u32) -> Vec<GpuColliderPrim> {
+pub(crate) fn collision_nodes(mesh: &TriangleMeshData, base: u32) -> (Vec<GpuColliderPrim>, bool) {
     let accel = MeshAccel::build(mesh);
-    mesh_bvh(&accel.positions, &accel.indices)
+    let nodes = mesh_bvh(&accel.positions, &accel.indices)
         .into_iter()
         .map(|node| {
             let i = node.tri as usize;
@@ -1358,7 +1365,8 @@ pub(crate) fn collision_nodes(mesh: &TriangleMeshData, base: u32) -> Vec<GpuColl
                 translation: edge(1).extend(0.).to_array(),
             }
         })
-        .collect()
+        .collect();
+    (nodes, accel.open)
 }
 
 /// Precomputed per-mesh data: face normals, angle-weighted vertex pseudonormals,
@@ -1372,6 +1380,7 @@ struct MeshAccel {
     /// Sorted `(edge_key, accumulated face normal)` pairs (manifold edge pseudo).
     edges: Vec<(u64, [f32; 3])>,
     centroid: [f32; 3],
+    open: bool,
 }
 
 impl MeshAccel {
@@ -1422,13 +1431,14 @@ impl MeshAccel {
 
         edge_entries.sort_by_key(|(key, _)| *key);
         let mut edges: Vec<(u64, [f32; 3])> = Vec::with_capacity(edge_entries.len());
-        for (key, n) in edge_entries {
-            match edges.last_mut() {
-                Some((last_key, acc)) if *last_key == key => {
-                    accumulate(acc, n);
-                }
-                _ => edges.push((key, n)),
+        let mut open = false;
+        for run in edge_entries.chunk_by(|a, b| a.0 == b.0) {
+            open |= run.len() != 2;
+            let (key, mut normal) = run[0];
+            for &(_, n) in &run[1..] {
+                accumulate(&mut normal, n);
             }
+            edges.push((key, normal));
         }
 
         let centroid = mesh.area_weighted_centroid();
@@ -1439,6 +1449,7 @@ impl MeshAccel {
             vertex_pseudo,
             edges,
             centroid,
+            open,
         }
     }
 
@@ -1675,6 +1686,7 @@ impl GridSpec {
         adhesion: f32,
         band: &mut MeshBand,
     ) {
+        let shell = 0.866_025_4 * self.dx;
         for (t, tri) in accel.indices.iter().enumerate() {
             let (ia, ib, ic) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
             if ia >= accel.positions.len()
@@ -1719,12 +1731,23 @@ impl GridSpec {
                             continue;
                         }
                         let pseudo = accel.feature_normal(t, feature);
-                        let signed = if dot(rel, pseudo) >= 0.0 { dist } else { -dist };
+                        let (n, signed) = if accel.open {
+                            // A sub-voxel sheet still needs solid stencil samples.
+                            // Half the voxel diagonal covers every intersected cell.
+                            (
+                                normalize_or(rel, normalize_or(pseudo, accel.face_normals[t])),
+                                dist - shell,
+                            )
+                        } else {
+                            (
+                                normalize_or(pseudo, accel.face_normals[t]),
+                                if dot(rel, pseudo) >= 0.0 { dist } else { -dist },
+                            )
+                        };
                         let slot = self.index(i, j, k);
                         if slot >= band.slot_of.len() {
                             continue;
                         }
-                        let n = normalize_or(pseudo, accel.face_normals[t]);
                         let v = motion.velocity(p);
                         let value = [n[0], n[1], n[2], signed];
                         let velocity = [v[0], v[1], v[2], adhesion];
@@ -1741,7 +1764,11 @@ impl GridSpec {
                             band.sdf.push(value);
                             band.vel.push(velocity);
                         } else if let Some(entry) = band.sdf.get_mut(position as usize)
-                            && signed.abs() < entry[3].abs()
+                            && (if accel.open {
+                                signed < entry[3]
+                            } else {
+                                signed.abs() < entry[3].abs()
+                            })
                         {
                             // Strictly closer surfaces win inside one mesh; equal
                             // distances keep the first triangle.
@@ -2047,9 +2074,11 @@ pub fn voxelize_triangle_meshes_cpu(
             );
         }
 
-        // 2) Its own enclosed interior, so overlapping closed meshes union to
-        //    one solid instead of leaving positive pockets.
-        grid.accumulate_solid_interior(&band, &motion, wall_mat, &mut state, &mut union);
+        // 2) Only closed solids have an interior. The voxel support of an open
+        //    sheet could seal a narrow rim even though the mesh is open.
+        if !accel.open {
+            grid.accumulate_solid_interior(&band, &motion, wall_mat, &mut state, &mut union);
+        }
     }
     union.finish();
     drop(union);
@@ -2690,14 +2719,118 @@ mod tests {
 
         let (i, j, k) = (8usize, 8usize, 8usize);
         let index = i + j * nx + k * nx * nx;
-        // Cell centre sits at +0.03125 above the plane.
-        near(sdf[index][3], 0.03125, dx);
-        assert!(sdf[index][3] > 0.0);
+        // The cell straddles the wall; the two-sided stencil has a solid core.
+        near(sdf[index][3], 0.5 * dx - 0.866_025_4 * dx, 1e-6);
         near3(
             [sdf[index][0], sdf[index][1], sdf[index][2]],
             [0.0, 0.0, 1.0],
             1e-4,
         );
+    }
+
+    #[test]
+    fn animated_open_vessel_retains_the_same_liquid_as_static() {
+        use crate::config::{LiquidConfig, LiquidPreset};
+        use crate::emitter::{LiquidEmitter, LiquidEmitterShape};
+        use crate::{gpu_context::GpuContext, session::FluidSession};
+
+        // A single-walled square cup, outward wound and intentionally uncapped.
+        let mesh = TriangleMeshData {
+            vertices: vec![
+                [-0.5, -0.5, -0.3], [0.5, -0.5, -0.3],
+                [0.5, 0.5, -0.3], [-0.5, 0.5, -0.3],
+                [-0.5, -0.5, 0.6], [0.5, -0.5, 0.6],
+                [0.5, 0.5, 0.6], [-0.5, 0.5, 0.6],
+            ],
+            triangles: vec![
+                [0, 2, 1], [0, 3, 2], [0, 1, 5], [0, 5, 4], [1, 2, 6],
+                [1, 6, 5], [2, 3, 7], [2, 7, 6], [3, 0, 4], [3, 4, 7],
+            ],
+        };
+        let mut domain = test_domain(32);
+        domain.liquid = LiquidConfig::from_preset(LiquidPreset::Water);
+        domain.liquid.max_particles = 8_192;
+        domain.liquid.whitewater.enabled = false;
+        let cup = base_collider(ColliderShape::TriangleMesh(mesh.clone()));
+        let mut moved = cup.clone();
+        moved.pivot = Some([0.0; 3]);
+        moved.keyframes = vec![
+            ColliderKeyframe {
+                frame: 1,
+                translation: [0.0; 3],
+                rotation: Quat::IDENTITY.to_array(),
+            },
+            ColliderKeyframe {
+                frame: 12,
+                translation: [0.25, 0.12, 0.0],
+                rotation: Quat::from_euler(glam::EulerRot::XYZ, 0.0, 0.20, 0.17).to_array(),
+            },
+        ];
+        let mut deform = cup.clone();
+        deform.shape = ColliderShape::DeformingMesh(DeformingMeshData::new(
+            mesh.triangles,
+            (1..=12).map(|frame| {
+                let pose = moved.pose(f64::from(frame), domain.frame_dt());
+                DeformingMeshFrame {
+                    frame,
+                    vertices: mesh.vertices.iter().map(|&v| pose.world(v.into()).to_array()).collect(),
+                }
+            }).collect(),
+        ));
+
+        let setup = |collider: &Collider| {
+            let mut s = FluidSession::new();
+            s.init_domain(domain.clone()).unwrap();
+            s.add_obstacle(collider.clone()).unwrap();
+            s.add_emitter(LiquidEmitter {
+                id: "fill".into(),
+                shape: LiquidEmitterShape::Sphere { center: [0.0, 0.0, -0.03], radius: 0.15 },
+                initial_velocity: [0.0; 3],
+                continuous: false,
+                particles_per_cell: 2,
+                start_frame: 0,
+                end_frame: Some(0),
+                jitter: 0.0,
+                enabled: true,
+                keyframes: Vec::new(),
+                phase: None,
+            }).unwrap();
+            s.validate_scene_strict().expect("the fill does not touch the wall");
+            s
+        };
+        let mut static_run = setup(&cup);
+        let mut rigid_run = setup(&moved);
+        let mut deform_run = setup(&deform);
+        if GpuContext::acquire().is_err() {
+            return;
+        }
+
+        let measure = |s: &mut FluidSession, pose: ColliderPose| {
+            s.step_frame().unwrap();
+            let mut total = 0.0_f64;
+            let mut escaped = 0.0_f64;
+            for p in s.read_particles().unwrap() {
+                if p.c2_flags[3].to_bits() & 1 != 0 {
+                    let volume = f64::from(p.vel_vol[3]);
+                    total += volume;
+                    let [x, y, z] = pose.local(Vec3::new(p.pos_mass[0], p.pos_mass[1], p.pos_mass[2])).to_array();
+                    if x.abs() > 0.5 || y.abs() > 0.5 || !(-0.3..=0.6).contains(&z) {
+                        escaped += volume;
+                    }
+                }
+            }
+            (total, escaped)
+        };
+        for frame in 1..=12 {
+            let (baseline, static_loss) = measure(&mut static_run, cup.pose(0.0, domain.frame_dt()));
+            assert!(baseline > 0.0, "static vessel lost its entire fill");
+            let pose = moved.pose(f64::from(frame), domain.frame_dt());
+            for run in [&mut rigid_run, &mut deform_run] {
+                let (total, escaped) = measure(run, pose);
+                let loss = (baseline - total).max(0.0) + escaped;
+                assert!(loss <= static_loss + 1e-9, "frame {frame}: loss {loss} > static {static_loss}");
+            }
+        }
     }
 
     #[test]

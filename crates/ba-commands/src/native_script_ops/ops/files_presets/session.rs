@@ -387,10 +387,27 @@ fn save_impl<const MODE: u8>(run: &mut Run<'_>, k: &Kw, t: &Targets, w: &mut Vec
     {
         w.push(error.message);
     }
-    let status = result(run,"session.save",json!({
+    let args = json!({
         "path":path,"copy":copy,"compress":compress,"relative_remap":remap,
         "check_existing":incremental,"recovery":MODE==2,
-    }),w);
+    });
+    let status = if matches!(MODE, 0 | 3) {
+        // A rejected save is an operator error, not a silent cancellation.
+        let saved = dispatch(run, "session.save", args).map_err(|error| {
+            let code = match error.code {
+                ba_protocol::ErrorCode::InvalidState => ba_core::dom::BA_ERR_INVALID_STATE,
+                ba_protocol::ErrorCode::ValidationError => ba_core::dom::BA_ERR_INVALID_ARG,
+                _ => ba_core::dom::BA_ERR_BLENDER,
+            };
+            ShimError::new(code, ba_core::dom::RNA_ERROR, error.message)
+        })?;
+        if let Some(reports) = saved["warnings"].as_array() {
+            w.extend(reports.iter().filter_map(Value::as_str).map(str::to_owned));
+        }
+        FINISHED
+    } else {
+        result(run, "session.save", args, w)
+    };
     if status==FINISHED && !copy {
         let filepath = run.engine.file_path();
         if let Err(e) = remember_file(run.engine,&filepath) { w.push(e.message); }

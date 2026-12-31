@@ -1,8 +1,7 @@
 //! Native dependency scan behind `super::Inputs`.
 //!
-//! Reads external libraries, images and external paths straight from the native
-//! `NativeEngine` document and `external_paths_json()`. Only a load boundary
-//! (`rebase` / `imported`) stamps newly discovered files; `refresh` leaves
+//! Reads external dependencies straight from the native `NativeEngine` document.
+//! Only an open, import or targeted media load stamps newly discovered files; `refresh` leaves
 //! unseen paths unverified so a render fails closed if a script wrote a path it
 //! never loaded.
 use super::*;
@@ -16,13 +15,15 @@ const LIBRARIES_VERSION: u32 = 1;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Boundary {
     Import,
+    Media(MediaId),
     Refresh,
 }
 
 #[derive(Default)]
 struct Found {
     libraries: BTreeSet<PathBuf>,
-    files: Vec<(String, PathBuf)>,
+    files: Vec<(String, PathBuf, Option<MediaId>)>,
+    numbered: Vec<(MediaId, PathBuf, Option<(String, i64)>)>,
     unverified: BTreeSet<String>,
     has_cache: bool,
     live_cache: Option<String>,
@@ -30,6 +31,9 @@ struct Found {
 }
 
 fn library_hash(path: &Path) -> Option<String> {
+    if !std::fs::symlink_metadata(path).ok()?.is_file() {
+        return None;
+    }
     let mut file = std::fs::File::open(path).ok()?;
     let mut hasher = blake3::Hasher::new();
     let mut buf = [0u8; 64 * 1024];
@@ -101,19 +105,35 @@ pub fn library_owners<T>(
 /// Return the raw filepath chain from the root `.blend` down to `lib_old`
 /// (outermost parent first).
 pub(crate) fn library_chain(file: &Blend<'_>, lib_old: u64) -> Result<Vec<String>, String> {
+    let library = |addr| {
+        file.get(addr)
+            .filter(|rec| rec.ty() == "Library")
+            .ok_or_else(|| "dangling library pointer".to_owned())
+    };
     library_owners(lib_old, |addr| {
-        let Some(rec) = file.get(addr) else {
-            return Err("dangling library pointer".into());
-        };
+        let rec = library(addr)?;
         let raw = record_path(rec);
-        let parent = {
-            let p = rec.ptr("parent");
-            if p != 0 {
-                p
-            } else {
-                rec.ptr("archive_parent_library")
+        // An archive's filepath is already complete. Its archive owner is
+        // bookkeeping, not another directory in the resolution chain.
+        let mut owner = rec.ptr("archive_parent_library");
+        if owner != 0 {
+            let mut visited = BTreeSet::from([addr]);
+            while owner != 0 {
+                if !visited.insert(owner) {
+                    return Err(format!("circular archive library at {raw}"));
+                }
+                let owner_rec = library(owner)?;
+                if owner_rec.ptr("archive_parent_library") != 0
+                    || owner_rec.int("flag")
+                        & i64::from(ba_blend::linked::LIBRARY_FLAG_IS_ARCHIVE)
+                        != 0
+                {
+                    return Err(format!("circular or nested archive library at {raw}"));
+                }
+                owner = owner_rec.ptr("parent");
             }
-        };
+        }
+        let parent = rec.ptr("parent");
         Ok((addr as i64, raw, (parent != 0).then_some(parent)))
     })
 }
@@ -143,18 +163,6 @@ fn id_base(file: &Blend<'_>, rec: Record<'_>, blend: &Path) -> Result<PathBuf, S
         }
     }
     Ok(blend.to_owned())
-}
-
-fn record_root_aliases(raw: &str, blend: &Path, out: &mut BTreeSet<PathBuf>) {
-    if let Some(p) = resolve(raw, blend) {
-        out.insert(p);
-    }
-    if blend.as_os_str().is_empty()
-        && let Some(rest) = raw.strip_prefix("//")
-        && let Ok(cwd) = std::env::current_dir()
-    {
-        out.insert(normalize(cwd.join(rest)));
-    }
 }
 
 fn scan_libraries(eng: &NativeEngine, blend: &Path) -> Result<BTreeSet<PathBuf>, String> {
@@ -204,43 +212,36 @@ fn scan(
         ..Default::default()
     };
     let file = eng.document();
-    let mut root_aliases = BTreeSet::new();
-    let mut skipped_paths = BTreeSet::new();
-    for lib in file.ids("LI") {
-        if lib.ptr("packedfile") == 0 {
-            record_root_aliases(&record_path(lib), blend, &mut root_aliases);
-        }
-    }
-    let skipped = |name: &str| {
-        skip_targets
-            .and_then(serde_json::Value::as_object)
-            .is_some_and(|map| map.contains_key(name))
-    };
-
     for img in file.ids("IM") {
-        let name = img.id_name();
-        if img.ptr("packedfile") != 0 || img.list("packedfiles").next().is_some() {
-            continue;
-        }
-        // Image.source: 1=FILE, 2=SEQUENCE, 3=MOVIE, 4=GENERATED, 5=VIEWER, 6=TILED.
         let source = img.int("source");
-        if matches!(source, 0 | 4 | 5) {
+        let name = img.id_name();
+        if matches!(source, 0 | 4 | 5)
+            || (source == 1 && skip_targets.is_some_and(|targets| targets.get(name).is_some()))
+        {
             continue;
         }
         let raw = record_path(img);
-        let base = id_base(file, img, blend)?;
-        let resolved = resolve(&raw, &base);
-        if img.ptr("id.lib") != 0 || base != blend || skipped(name) {
-            record_root_aliases(&raw, blend, &mut root_aliases);
-        }
-        if skipped(name) {
-            if let Some(path) = resolved {
-                skipped_paths.insert(path);
-            }
+        if raw.is_empty() || (img.ptr("packedfile") != 0 && img.ptr("packedfiles.first") == 0) {
             continue;
         }
-        if let Some(path) = resolved {
-            found.files.push((format!("image:{name}"), path));
+        let base = id_base(file, img, blend)?;
+        let label = format!("image:{name}");
+        let id = MediaId::of(img);
+        if source == 6 {
+            let tiles = img.list("tiles");
+            if !raw.contains("<UDIM>") && !raw.contains("<UVTILE>") && tiles.count() > 1 {
+                found.unverified.insert(label);
+                continue;
+            }
+            for tile in img.list("tiles") {
+                let number = tile.int("tile_number");
+                if !img.list("packedfiles").any(|pack| pack.int("tile_number") == number) {
+                    let raw = ba_core::dom::media::image_udim_path(raw.clone(), number as u32);
+                    found.add(&label, &raw, &base, Some(id));
+                }
+            }
+        } else if img.ptr("packedfiles.first") == 0 {
+            found.media(label, &raw, &base, id, source == 1, (source == 2).then_some(1));
         }
     }
 
@@ -253,31 +254,116 @@ fn scan(
     found.has_cache = simulations != 0;
     found.simulation_objects = local.then_some(simulations);
 
-    if let Ok(raw_json) = eng.external_paths_json()
-        && let Ok(paths) = serde_json::from_str::<Vec<String>>(&raw_json)
-    {
-        for raw in paths {
-            let Some(path) = resolve(&raw, blend) else {
+    for (code, kind) in [("VO", "volume"), ("CF", "cache"), ("VF", "font"), ("SO", "sound"), ("MC", "movie clip")] {
+        for item in file.ids(code) {
+            if item.ptr("packedfile") != 0 {
+                continue;
+            }
+            let raw = record_path(item);
+            if raw.is_empty() || raw.starts_with('<') || raw == ".Bfont" {
+                continue;
+            }
+            let base = id_base(file, item, blend)?;
+            let label = format!("{kind}:{}", item.id_name());
+            if code == "VO" || code == "CF" {
+                found.has_cache = true;
+                let duration = (item.int("is_sequence") != 0).then(|| item.int("frame_duration").max(1));
+                found.media(label, &raw, &base, MediaId::of(item), code == "VO", duration);
+            } else {
+                found.add(&label, &raw, &base, None);
+            }
+        }
+    }
+
+    if simulations != 0 {
+        for object in file.ids("OB").filter(|object| object.ptr("modifiers.first") != 0) {
+            let base = id_base(file, object, blend)?;
+            for modifier in object.list("modifiers") {
+                if modifier.ty() == "MeshCacheModifierData" {
+                    found.add("mesh cache", modifier.string("filepath"), &base, None);
+                }
+                if let Some(cache) = modifier.follow("point_cache").or_else(|| modifier.list("ptcaches").next()) {
+                    found.point_cache(cache, &base);
+                }
+            }
+            for system in object.list("particlesystem") {
+                if let Some(cache) = system.follow("pointcache").or_else(|| system.list("ptcaches").next()) {
+                    found.point_cache(cache, &base);
+                }
+            }
+            if let Some(soft) = object.follow("soft")
+                && let Some(cache) = soft.follow("shared").and_then(|s| s.follow("pointcache"))
+                    .or_else(|| soft.follow("pointcache"))
+            {
+                found.point_cache(cache, &base);
+            }
+        }
+    }
+
+    for code in ["NT", "MA", "WO", "LA", "SC"] {
+        for owner in file.ids(code) {
+            let Some(tree) = (if code == "NT" { Some(owner) } else { owner.follow("nodetree") }) else {
                 continue;
             };
-            if found.libraries.contains(&path)
-                || found.files.iter().any(|(_, p)| *p == path)
-                || root_aliases.contains(&path)
-                || skipped_paths.contains(&path)
-            {
-                continue;
+            for node in tree.list("nodes") {
+                if let Some(storage) = node.follow("storage")
+                    && matches!(storage.ty(), "NodeShaderTexIES" | "NodeShaderScript")
+                    && storage.int("mode") == 1
+                {
+                    let base = id_base(file, owner, blend)?;
+                    found.add(node.string("name"), storage.string("filepath"), &base, None);
+                }
             }
-            if raw.to_ascii_lowercase().ends_with(".vdb")
-                || raw.to_ascii_lowercase().ends_with(".bphys")
-                || raw.to_ascii_lowercase().ends_with(".abc")
-            {
-                found.has_cache = true;
-            }
-            found.files.push((String::new(), path));
         }
     }
 
     Ok(found)
+}
+
+impl Found {
+    fn add(&mut self, label: &str, raw: &str, base: &Path, id: Option<MediaId>) {
+        if let Some(path) = resolve(raw, base) {
+            self.files.push((label.to_owned(), path, id));
+        }
+    }
+
+    fn media(
+        &mut self,
+        label: String,
+        raw: &str,
+        base: &Path,
+        id: MediaId,
+        remember_siblings: bool,
+        duration: Option<i64>,
+    ) {
+        let Some(path) = resolve(raw, base) else { return };
+        let numbered = path.file_stem().and_then(|stem| stem.as_encoded_bytes().last())
+            .is_some_and(u8::is_ascii_digit);
+        if duration.is_some() && (numbered || raw.contains('#')) {
+            self.numbered.push((id, path, duration.map(|duration| (label, duration))));
+        } else {
+            if remember_siblings && numbered {
+                self.numbered.push((id, path.clone(), None));
+            }
+            self.files.push((label, path, Some(id)));
+        }
+    }
+
+    fn point_cache(&mut self, cache: Record<'_>, base: &Path) {
+        const DISK: i64 = 1 << 6;
+        const EXTERNAL: i64 = 1 << 9;
+        if cache.int("flag") & (DISK | EXTERNAL) == 0 {
+            return;
+        }
+        let raw = cache.string("path");
+        if !raw.is_empty() {
+            self.add("point cache", raw, base, None);
+        } else if cache.int("flag") & EXTERNAL == 0
+            && let Some(stem) = base.file_stem().and_then(|stem| stem.to_str())
+        {
+            self.add("point cache", &format!("//blendcache_{stem}"), base, None);
+        }
+    }
 }
 
 impl Inputs {
@@ -287,6 +373,7 @@ impl Inputs {
         self.libraries.clear();
         self.files.clear();
         self.sequences.clear();
+        self.numbered_seen.clear();
         self.imported(eng)
     }
 
@@ -294,13 +381,30 @@ impl Inputs {
         self.rescan(eng, Boundary::Import, None)
     }
 
+    fn scan_is_current(&self, eng: &NativeEngine) -> bool {
+        self.scanned_generation == Some(eng.doc_generation())
+            && self.blend.as_deref().unwrap_or(Path::new("")) == Path::new(&eng.file_path())
+    }
+
     pub fn refresh(&mut self, eng: &NativeEngine) -> Result<(), CommandError> {
+        if self.scan_is_current(eng) {
+            return Ok(());
+        }
         self.rescan(eng, Boundary::Refresh, None)
+    }
+
+    pub(crate) fn media_loaded(&mut self, eng: &NativeEngine, handle: ba_core::dom::Handle) {
+        if let Ok(record) = eng.value(handle) {
+            let _ = self.rescan(eng, Boundary::Media(MediaId::of(record)), None);
+        }
     }
 
     /// The file inventory and receipts still use the normal refresh rules.
     /// Owner-local modifier lists only need inspecting on touched objects.
     pub(crate) fn refresh_after(&mut self, eng: &NativeEngine, before: &Checkpoint) -> Result<(), CommandError> {
+        if self.scan_is_current(eng) {
+            return Ok(());
+        }
         let simulations = (|| {
             let (generation, mut count) = self.simulation_objects?;
             if generation != before.doc_generation()
@@ -331,6 +435,7 @@ impl Inputs {
 
     fn rescan(&mut self, eng: &NativeEngine, boundary: Boundary, simulations: Option<usize>) -> Result<(), CommandError> {
         let blend = PathBuf::from(eng.file_path());
+        self.scanned_generation = None;
         self.simulation_objects = None;
         self.inspection_error = Some("Could not resolve external render inputs".into());
         let found = scan(eng, &blend, None, simulations)
@@ -338,6 +443,7 @@ impl Inputs {
             .inspect_err(|e| self.inspection_error = Some(e.message.clone()))?;
         self.simulation_objects = found.simulation_objects.map(|count| (eng.doc_generation(), count));
         self.adopt(blend, found, boundary);
+        self.scanned_generation = Some(eng.doc_generation());
         self.inspection_error = None;
         Ok(())
     }
@@ -456,7 +562,7 @@ impl Inputs {
         for path in paths {
             self.libraries.entry(path.clone()).or_insert_with(|| {
                 if boundary == Boundary::Import {
-                    library_hash(&path)
+                    if script_wrote(&path) { None } else { library_hash(&path) }
                 } else {
                     None
                 }
@@ -464,18 +570,59 @@ impl Inputs {
         }
     }
 
-    fn adopt(&mut self, blend: PathBuf, found: Found, boundary: Boundary) {
+    fn adopt(&mut self, blend: PathBuf, mut found: Found, boundary: Boundary) {
         self.adopt_libraries(found.libraries, boundary);
+        let mut sequences = BTreeMap::new();
+        let mut numbered_seen = BTreeSet::new();
+        for (id, path, active) in found.numbered {
+            numbered_seen.insert(id);
+            let previous = self.sequences.remove(&id).filter(|sequence| sequence.anchor == path);
+            let duration = active.as_ref().map_or(1, |(_, duration)| *duration);
+            let receipt = match boundary {
+                Boundary::Media(target) if target == id => Sequence::capture(path, duration),
+                Boundary::Import if !self.numbered_seen.contains(&id) => Sequence::capture(path, duration),
+                _ => previous,
+            };
+            if let Some(mut sequence) = receipt {
+                sequence.active = active;
+                sequences.insert(id, sequence);
+            } else if let Some((label, _)) = active {
+                found.unverified.insert(label);
+            }
+        }
+        self.sequences = sequences;
+        self.numbered_seen = numbered_seen;
         self.blend = (!blend.as_os_str().is_empty()).then_some(blend);
         let mut files = BTreeMap::new();
         let mut labels = BTreeMap::new();
-        for (label, path) in found.files {
-            let state = self.files.remove(&path).unwrap_or_else(|| match boundary {
-                Boundary::Import => load(&path),
-                Boundary::Refresh => State::Unverified,
-            });
-            files.entry(path.clone()).or_insert(state);
+        for (label, path, id) in found.files {
+            let stamp = || {
+                if script_wrote(&path) { State::Unverified } else { load(&path) }
+            };
+            if matches!(boundary, Boundary::Media(target) if Some(target) == id) {
+                files.insert(path.clone(), stamp());
+            } else if !files.contains_key(&path) {
+                let state = self.files.remove(&path).unwrap_or_else(|| match boundary {
+                    Boundary::Import => stamp(),
+                    _ => State::Unverified,
+                });
+                files.insert(path.clone(), state);
+            }
             labels.entry(path).or_insert(label);
+        }
+        for (path, hash) in &self.libraries {
+            let state = self.files.remove(path).unwrap_or_else(|| {
+                if hash.is_some()
+                    && let Ok(meta) = std::fs::symlink_metadata(path)
+                    && meta.is_file()
+                {
+                    State::Library(meta.len())
+                } else {
+                    State::Unverified
+                }
+            });
+            files.insert(path.clone(), state);
+            labels.insert(path.clone(), "linked library".to_owned());
         }
         self.files = files;
         self.labels = labels;
@@ -654,14 +801,48 @@ mod tests {
         );
     }
 
+    fn insert_libraries(raw: &mut Vec<u8>, entries: &[(u64, &str, u16, u64)]) {
+        let base = Blend::parse(raw).unwrap();
+        let (dna, header) = (base.dna(), base.header());
+        let ptr_sz = header.pointer_size;
+        let sdna = dna.find("Library").unwrap();
+        let size = dna.structure(sdna).unwrap().size;
+        let name = dna.field(dna.find("ID").unwrap(), "name").unwrap();
+        let filepath = dna.field(sdna, "filepath").unwrap();
+        let flag = dna.field(sdna, "flag").unwrap();
+        let archive_parent = dna.field(sdna, "archive_parent_library").unwrap();
+        let insert_at = base.blocks().iter().find(|b| b.code == *b"DNA1").unwrap().start
+            - header.block_size();
+        let mut inserted = Vec::new();
+        for (i, &(old, path, flags, owner)) in entries.iter().enumerate() {
+            let mut payload = vec![0; size];
+            write_cstr(
+                &mut payload[name.offset..name.offset + name.size],
+                &format!("LILibrary.{i:03}"),
+            );
+            write_cstr(&mut payload[filepath.offset..filepath.offset + filepath.size], path);
+            payload[flag.offset..flag.offset + flag.size]
+                .copy_from_slice(&flags.to_le_bytes()[..flag.size]);
+            payload[archive_parent.offset..archive_parent.offset + ptr_sz]
+                .copy_from_slice(&owner.to_le_bytes()[..ptr_sz]);
+            inserted.extend(
+                Block { code: *b"LI\0\0", old, sdna, count: 1, len: size, start: 0 }
+                    .encode(header)
+                    .unwrap(),
+            );
+            inserted.extend(payload);
+        }
+        raw.splice(insert_at..insert_at, inserted);
+    }
+
     #[test]
     fn linked_image_resolves_against_owning_library() {
+        use ba_blend::linked::LIBRARY_FLAG_IS_ARCHIVE;
+
         let dir = tempfile::tempdir().unwrap();
-        let root_blend = dir.path().join("shots").join("main.blend");
         let lib_dir = dir.path().join("assets");
         let lib_blend = lib_dir.join("rig.blend");
         let tex_path = lib_dir.join("tex").join("albedo.png");
-        std::fs::create_dir_all(root_blend.parent().unwrap()).unwrap();
         std::fs::create_dir_all(tex_path.parent().unwrap()).unwrap();
         std::fs::write(&lib_blend, b"BLENDER").unwrap();
         std::fs::write(&tex_path, b"png").unwrap();
@@ -669,56 +850,64 @@ mod tests {
         let mut eng = NativeEngine::new().unwrap();
         let img = eng.create(ba_core::dom::Kind::Image, "Albedo").unwrap();
         eng.set_image_filepath(img, "//tex/albedo.png").unwrap();
-        let mut raw = eng.document().as_bytes().to_vec();
-        let base = Blend::parse(&raw).unwrap();
-        let (dna, header) = (base.dna(), base.header());
-        let ptr_sz = header.pointer_size;
-        let lib_sdna = dna.find("Library").unwrap();
-        let lib_size = dna.structure(lib_sdna).unwrap().size;
-        let lib_old = base.blocks().iter().map(|b| b.old).max().unwrap_or(0) + 0x2000;
-        let mut lib_payload = vec![0u8; lib_size];
-        let id_sdna = dna.find("ID").unwrap();
-        let id_name = dna.field(id_sdna, "name").unwrap();
-        let id_lib = dna.field(id_sdna, "lib").unwrap();
-        write_cstr(&mut lib_payload[id_name.offset..id_name.offset + id_name.size], "LIrig.blend");
-        let path_field = dna
-            .field(lib_sdna, "filepath")
-            .or_else(|| dna.field(lib_sdna, "name"))
-            .unwrap();
-        write_cstr(
-            &mut lib_payload[path_field.offset..path_field.offset + path_field.size],
-            "//../assets/rig.blend",
-        );
-        let mut inserted = Block {
-            code: [b'L', b'I', 0, 0],
-            old: lib_old,
-            sdna: lib_sdna,
-            count: 1,
-            len: lib_size,
-            start: 0,
-        }
-        .encode(header)
-        .unwrap();
-        inserted.extend_from_slice(&lib_payload);
-        // Point Albedo's id.lib to lib_old.
-        let im_start = base
-            .block(base.ids("IM").find(|v| v.id_name() == "Albedo").unwrap().old())
-            .unwrap()
-            .start;
-        let id_lib_off = id_lib.offset;
-        let insert_at = base.blocks().iter().find(|b| b.code == *b"DNA1").unwrap().start
-            - header.block_size();
-        raw[im_start + id_lib_off..im_start + id_lib_off + ptr_sz]
-            .copy_from_slice(&lib_old.to_le_bytes()[..ptr_sz]);
-        raw.splice(insert_at..insert_at, inserted);
-        let mut patched = NativeEngine::from_bytes(&raw).unwrap();
-        patched
-            .file_set_filepath(Some(root_blend.to_str().unwrap()))
-            .unwrap();
+        let base = eng.document();
+        let owner = base.blocks().iter().map(|b| b.old).max().unwrap_or(0) + 0x2000;
+        let archive = owner + 0x2000;
+        let ptr_sz = base.header().pointer_size;
+        let id_lib = base.dna().field(base.dna().find("ID").unwrap(), "lib").unwrap();
+        let im = base.ids("IM").find(|v| v.id_name() == "Albedo").unwrap();
+        let lib_at = base.block(im.old()).unwrap().start + id_lib.offset;
+        let lib_path = "//assets/rig.blend";
+        let root_blend = dir.path().join("main.blend");
 
-        let found = scan(&patched, &root_blend, None, None).unwrap();
-        let paths: Vec<&Path> = found.files.iter().map(|(_, p)| p.as_path()).collect();
-        assert_eq!(paths, vec![normalize(tex_path).as_path()]);
+        for linked_lib in [owner, archive] {
+            let mut raw = base.as_bytes().to_vec();
+            raw[lib_at..lib_at + ptr_sz].copy_from_slice(&linked_lib.to_le_bytes()[..ptr_sz]);
+            insert_libraries(
+                &mut raw,
+                &[
+                    (owner, lib_path, 0, 0),
+                    (archive, lib_path, LIBRARY_FLAG_IS_ARCHIVE, owner),
+                ],
+            );
+            let mut patched = NativeEngine::from_bytes(&raw).unwrap();
+            patched.file_set_filepath(Some(root_blend.to_str().unwrap())).unwrap();
+            assert_eq!(library_chain(patched.document(), archive).unwrap(), [lib_path]);
+            assert_eq!(
+                scan_libraries(&patched, &root_blend).unwrap(),
+                BTreeSet::from([normalize(lib_blend.clone())]),
+            );
+            let mut inputs = Inputs::default();
+            inputs.rebase(&patched).unwrap();
+            inputs.verify_libraries().unwrap();
+            inputs.verify_render().unwrap();
+            assert_eq!(inputs.paths().collect::<Vec<_>>(), [lib_blend.as_path(), tex_path.as_path()]);
+        }
+    }
+
+    #[test]
+    fn archive_library_rejects_dangling_cyclic_and_nested_owners() {
+        use ba_blend::linked::LIBRARY_FLAG_IS_ARCHIVE as ARCHIVE;
+
+        let eng = NativeEngine::new().unwrap();
+        let base = eng.document();
+        let archive = base.blocks().iter().map(|b| b.old).max().unwrap_or(0) + 0x2000;
+        let owner = archive + 0x2000;
+        let path = "//assets/rig.blend";
+
+        for (extra, expected) in [
+            (None, "dangling"),
+            (Some((owner, path, ARCHIVE, archive)), "circular"),
+            (Some((owner, path, ARCHIVE, 0)), "nested archive"),
+        ] {
+            let mut raw = base.as_bytes().to_vec();
+            let mut entries = vec![(archive, path, ARCHIVE, owner)];
+            entries.extend(extra);
+            insert_libraries(&mut raw, &entries);
+            let file = Blend::parse(&raw).unwrap();
+            let err = library_chain(&file, archive).unwrap_err();
+            assert!(err.contains(expected), "{err}");
+        }
     }
 
     #[test]
@@ -760,7 +949,7 @@ mod tests {
         inputs.verify_libraries().unwrap();
         inputs.verify_render().unwrap();
         let tracked: Vec<&Path> = inputs.paths().collect();
-        assert_eq!(tracked, vec![normalize(tex_path).as_path()]);
+        assert_eq!(tracked, vec![lib_blend.as_path(), tex_path.as_path()]);
 
         let before = shot.checkpoint();
         let new_tex = lib_dir.join("tex").join("paint-new.png");
@@ -775,7 +964,7 @@ mod tests {
         let mut reopened = NativeEngine::new().unwrap();
         reopened.load_ids_with_source_path(&updated, lib_str, lib_str, &[img_old], ba_blend::linker::Mode::Override).unwrap();
         inputs.rebase(&reopened).unwrap();
-        assert_eq!(inputs.paths().collect::<Vec<_>>(), vec![new_tex.as_path()]);
+        assert_eq!(inputs.paths().collect::<Vec<_>>(), vec![lib_blend.as_path(), new_tex.as_path()]);
         assert!(inputs.verify_libraries().is_ok());
         assert!(inputs.verify_render().is_ok());
     }

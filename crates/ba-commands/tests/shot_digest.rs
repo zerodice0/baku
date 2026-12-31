@@ -20,7 +20,7 @@ me.materials.append(mat);
 ob.keyframe_insert("location", {frame: 1});
 ob.location.x = 2;
 ob.keyframe_insert("location", {frame: 10});
-// Evaluate frame 1 so the raw property is back at the keyed value, as the save expects.
+// Start at the first key so the test can compare the evaluated positions.
 sc.frame_set(1);
 const fc = ob.driver_add("scale", 2);
 fc.driver.expression = "1.0";
@@ -120,18 +120,21 @@ fn digest_tracks_render_inputs_and_isolates_shot_cameras() {
     }
 
     // Active camera, markers and the frame number are carried by the shot key, not the
-    // digest. (Animated values the current frame wrote back into the scene are part of it.)
+    // digest. Exact saves contain authored data; seeking only resamples evaluation.
     py!(r#"C.scene.camera = D.objects.get("CamC");
 C.scene.timeline_markers[1].frame = 12;"#);
     let moved = digest(&mut eng);
     assert_eq!(moved.global, base.global, "camera/marker edits");
     assert_eq!(moved.cameras, base.cameras);
     eng.scene_set_frame(5).unwrap();
-    assert_ne!(
-        digest(&mut eng).global,
-        base.global,
-        "animated values at frame 5"
+    let position = eng.object_inspect("Plane").unwrap()["transform"]["location"][0]
+        .as_f64()
+        .unwrap();
+    assert!(
+        position > 0.0 && position < 2.0,
+        "animation is evaluated at frame 5: {position}"
     );
+    assert_eq!(digest(&mut eng), base, "a seek must not change the authored digest");
     eng.scene_set_frame(1).unwrap();
     digest(&mut eng);
     assert_eq!(digest(&mut eng), base, "back at frame 1");

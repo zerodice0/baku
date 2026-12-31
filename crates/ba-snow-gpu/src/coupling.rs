@@ -24,7 +24,7 @@ use bytemuck::{Pod, Zeroable};
 use wgpu::{Buffer, BufferUsages as Usage};
 
 use crate::{
-    SnowError, SnowResult, SnowSession, SnowSolver, SnowStats,
+    SnowError, SnowMeltColumns, SnowResult, SnowSession, SnowSolver, SnowStats,
     gpu::{
         Access::{Read as R, Uniform as U, Write as W},
         Kernel, shader, storage,
@@ -357,8 +357,14 @@ struct CoupleParamsUniform {
     sub: [f32; 4],
 }
 
+pub(crate) struct MeltColumnsGpu {
+    pub buffer: Buffer,
+    origin: [f32; 2],
+    cell: f32,
+    size: [u32; 2],
+}
+
 /// Lazily allocated GPU state owned by [`SnowSolver`] ONLY when coupling is enabled.
-/// Overlap-grid footprint is strictly 72 bytes per overlap cell.
 pub(crate) struct CouplingGpu {
     pub params: Buffer,
     pub snow_cell: Option<Buffer>,
@@ -366,6 +372,7 @@ pub(crate) struct CouplingGpu {
     pub pore_dye: Option<[Buffer; 2]>,
     pub melt_budget: Option<Buffer>,
     pub melt_actual: Option<Buffer>,
+    pub melt_columns: Option<MeltColumnsGpu>,
     pub dead_slots: Option<Buffer>,
     pub dead_meta: Buffer,
     pub dead_cap: u32,
@@ -391,6 +398,7 @@ pub(crate) struct CouplingGpu {
     pub wake_from_liquid: Kernel,
     pub liquid_to_snow_particles: Kernel,
     pub commit_meltwater: Kernel,
+    pub accumulate_melt_columns: Kernel,
     pub collect_dead_slots: Kernel,
     pub exfiltrate_pore_liquid: Kernel,
     pub liquid_to_snow_grid: Kernel,
@@ -565,6 +573,13 @@ impl CouplingGpu {
             &[(7, U), (27, W), (33, W), (34, W)],
             None,
         );
+        let accumulate_melt_columns = Kernel::new(
+            ctx,
+            &couple_mod,
+            "accumulate_melt_columns",
+            &[(7, U), (34, W), (39, W)],
+            None,
+        );
         let collect_dead_slots = Kernel::new(
             ctx,
             &couple_mod,
@@ -667,6 +682,7 @@ impl CouplingGpu {
             pore_dye: None,
             melt_budget: None,
             melt_actual: None,
+            melt_columns: None,
             dead_slots: None,
             dead_meta,
             dead_cap: 0,
@@ -688,6 +704,7 @@ impl CouplingGpu {
             wake_from_liquid,
             liquid_to_snow_particles,
             commit_meltwater,
+            accumulate_melt_columns,
             collect_dead_slots,
             exfiltrate_pore_liquid,
             liquid_to_snow_grid,
@@ -713,6 +730,9 @@ impl CouplingGpu {
         }
         if let Some(b) = &self.melt_actual {
             total += b.size();
+        }
+        if let Some(columns) = &self.melt_columns {
+            total += columns.buffer.size();
         }
         if let Some(b) = &self.dead_slots {
             total += b.size();
@@ -961,6 +981,22 @@ impl SnowSolver {
                 [s_w, stain_amt, melt, glaze]
             })
             .collect())
+    }
+
+    pub(crate) fn read_melt_columns(&self) -> SnowResult<Option<SnowMeltColumns>> {
+        let Some(columns) = self.coupling.as_ref().and_then(|gpu| gpu.melt_columns.as_ref()) else {
+            return Ok(None);
+        };
+        let depth_m = self.ctx.read_buffer_typed::<f32>(
+            &columns.buffer,
+            columns.size[0] as usize * columns.size[1] as usize,
+        )?;
+        Ok(depth_m.iter().any(|&depth| depth > 0.0).then_some(SnowMeltColumns {
+            origin: columns.origin,
+            cell: columns.cell,
+            size: columns.size,
+            depth_m,
+        }))
     }
 
     /// Reads quantitative mass-conservation and saturation/glaze diagnostics
@@ -1234,6 +1270,29 @@ impl SnowSolver {
         );
 
         if let Some(gpu) = self.coupling.as_mut() {
+            if has_pore && cfg.melt_rate > 0.0 {
+                let cell = liq.dx;
+                let size = [ov_size[0], ov_size[1]];
+                let origin = [
+                    liq.domain_min[0] + ov_min[0] as f32 * cell,
+                    liq.domain_min[1] + ov_min[1] as f32 * cell,
+                ];
+                if !gpu.melt_columns.as_ref().is_some_and(|columns| {
+                    columns.origin == origin && columns.cell == cell && columns.size == size
+                }) {
+                    gpu.melt_columns = Some(MeltColumnsGpu {
+                        buffer: storage(
+                            &self.ctx,
+                            "snow melt columns",
+                            u64::from(size[0]) * u64::from(size[1]) * 4,
+                            Usage::empty(),
+                        )?,
+                        origin,
+                        cell,
+                        size,
+                    });
+                }
+            }
             gpu.last_ldx = liq.dx;
             gpu.last_rho_l = liq.rest_density;
             self.ctx

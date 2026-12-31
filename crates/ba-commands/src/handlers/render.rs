@@ -4349,11 +4349,22 @@ pub(crate) fn all_black_warning_from_stats(stats: &Value) -> Option<&'static str
     (w > 0 && h > 0 && is_all_black_luma(max_luma, mean_luma)).then_some(ALL_BLACK_WARNING)
 }
 
+fn verify_local_inputs(ctx: &mut CommandContext<'_>) -> Result<(), CommandError> {
+    // The submitting session already checks staged replicas. A pinned remote
+    // scene's inputs come from the worker's sealed snapshot, not this engine.
+    if !ctx.state.render_replica {
+        ctx.state.inputs.refresh(ctx.engine)?;
+        ctx.state.inputs.verify()?;
+    }
+    Ok(())
+}
+
 pub fn handle_frame(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, CommandError> {
     #[cfg(feature = "farm")]
     if ctx.state.active_remote_scene(ctx.engine).is_some() {
         return handle_frame_remote_pinned(ctx, params);
     }
+    verify_local_inputs(ctx)?;
     let checkpoint = ctx.engine.checkpoint();
     let prev_overlay_state = ctx
         .state
@@ -5107,6 +5118,7 @@ pub fn handle_contact_sheet(
     if params.get("images").is_some_and(|v| !v.is_null()) {
         return contact_sheet_from_images(ctx, params, started);
     }
+    verify_local_inputs(ctx)?;
     let checkpoint = ctx.engine.checkpoint();
     let prev_overlay_state = ctx
         .state
@@ -7369,6 +7381,13 @@ pub fn handle_sequence(
     ctx: &mut CommandContext<'_>,
     params: &Value,
 ) -> Result<Value, CommandError> {
+    #[cfg(feature = "farm")]
+    let remote_pinned = ctx.state.active_remote_scene(ctx.engine).is_some();
+    #[cfg(not(feature = "farm"))]
+    let remote_pinned = false;
+    if !remote_pinned {
+        verify_local_inputs(ctx)?;
+    }
     render_console::run_with_chunks(|console| render_sequence(ctx, params, console))
 }
 
@@ -7954,6 +7973,7 @@ pub fn render_sequence_binary(
     let remote_pinned = false;
     if !remote_pinned {
         check_scene_guard(ctx.engine, req.scene.as_deref())?;
+        verify_local_inputs(ctx)?;
     }
     let (engine_name, wireframe) = bin_engine(req.engine)?;
     let device_name = bin_device_str(req.device)?;
@@ -8065,6 +8085,7 @@ pub fn render_frame_binary(
     let remote_pinned = false;
     if !remote_pinned {
         check_scene_guard(ctx.engine, req.scene.as_deref())?;
+        verify_local_inputs(ctx)?;
     }
     let (engine_name, wireframe) = bin_engine(req.engine)?;
     let device_name = bin_device_str(req.device)?;

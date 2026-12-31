@@ -1,15 +1,15 @@
-//! Saved-frame shutter motion for transform and deformation animation.
-//! The surface hook runs before BSG1 entities and meshes exist, so bind by a
-//! content-addressed BAMOT001 asset payload consumed by the worker.
-use crate::blend_bridge::{animation, constraints, matrix, members, rigs, shapes, world_transform};
+//! Saved-frame shutter motion for transforms, camera lenses and deformation.
+//! Ordinary samples use the worker's BAMOT001 sidecar. A Vector pass also
+//! has the expanded entities, so each collection occurrence gets its own track.
+use crate::blend_bridge::{animation, constraints, key, matrix, members, rigs, shapes, world_transform};
 use crate::dom::frame_data::{self, DeformSample};
 use anyhow::Result;
 use ba_blend::{
     Blend,
     mesh::Mesh,
-    scene::{Object, ObjectType},
+    scene::{InstanceLimits, InstanceMode, LinkedFiles, Object, ObjectType},
 };
-use ba_scene_graph::{Entity, Id, MeshArray, Scene, wire};
+use ba_scene_graph::{Entity, Id, MeshArray, Motion, Scene, wire};
 use std::{
     collections::{HashMap, HashSet},
     path::Path,
@@ -24,6 +24,7 @@ struct Record {
     name: String,
     center: [f32; 12],
     transform: Option<Vec<[f32; 12]>>,
+    lens: Option<[f32; 3]>,
     deform: Option<(u32, Vec<f32>)>,
     subdivision_cage: bool,
     normals: Vec<f32>,
@@ -36,6 +37,37 @@ struct Frame {
     transforms: HashMap<u64, [f32; 12]>,
     deform: HashMap<u64, Vec<[f32; 3]>>,
     cages: HashMap<u64, Mesh>,
+    instances: HashMap<Id, [f32; 12]>,
+}
+
+struct CollectionMotion<'a> {
+    sources: LinkedFiles<'a>,
+    namespace: Id,
+    roots: HashSet<u64>,
+}
+
+impl CollectionMotion<'_> {
+    fn sample(&self, objects: &mut [Object], transforms: &HashMap<u64, [f32; 12]>) -> HashMap<Id, [f32; 12]> {
+        for object in objects.iter_mut() {
+            if let Some(&transform) = transforms.get(&object.old) {
+                object.matrix_world = matrix(transform).to_cols_array_2d();
+            }
+            // The instance resolver uses authored flags, not the flags
+            // propagated to ordinary objects by scene membership.
+            object.visibility.hide_render = object.hide_render;
+            object.visibility.hide_camera = object.hide_camera;
+            object.visibility.holdout = object.holdout;
+        }
+        self.sources.collection_instances_with(
+            objects, &self.roots, InstanceMode::Render, InstanceLimits::default(),
+        ).unwrap_or_default().into_iter().map(|instance| {
+            let id = instance.path[1..].iter().fold(
+                key(self.namespace, b"OB", instance.path[0]),
+                |scope, &old| key(scope, b"instance", old),
+            );
+            (id, world_transform(&instance.object))
+        }).collect()
+    }
 }
 
 fn temp_id(old: u64) -> Id {
@@ -138,6 +170,7 @@ fn sample_frame(
     frame: f32,
     raw: &[Object],
     computed: &DeformSample,
+    collections: Option<&CollectionMotion<'_>>,
 ) -> Result<Frame> {
     let mut objects = raw.to_vec();
     let influences = animation::sample(file, &mut objects, frame);
@@ -149,7 +182,7 @@ fn sample_frame(
     } = rigs::evaluate_pose(file, dir, &objects, frame);
     let mut scene = Scene::default();
     for object in &objects {
-        if membership.is_some_and(|set| !set.contains(&object.old)) {
+        if collections.is_none() && membership.is_some_and(|set| !set.contains(&object.old)) {
             continue;
         }
         let id = temp_id(object.old);
@@ -180,11 +213,11 @@ fn sample_frame(
     let worlds = HashMap::new();
     let nodes = crate::blend_bridge::eval::NodesContext::new(&objects, &skins, &worlds, &poses);
     for object in &objects {
-        if membership.is_some_and(|set| !set.contains(&object.old)) {
-            continue;
-        }
         if let Some(entity) = scene.entities.get(&temp_id(object.old)) {
             transforms.insert(object.old, entity.transform);
+        }
+        if membership.is_some_and(|set| !set.contains(&object.old)) {
+            continue;
         }
         if object.ty == ObjectType::Mesh
             && crate::blend_bridge::eval::adaptive_subdivision_modifier(file, object).is_some()
@@ -222,7 +255,8 @@ fn sample_frame(
             deform.insert(object.old, positions);
         }
     }
-    Ok(Frame { transforms, deform, cages })
+    let instances = collections.map_or_else(HashMap::new, |collections| collections.sample(&mut objects, &transforms));
+    Ok(Frame { transforms, deform, cages, instances })
 }
 
 fn put_f32(out: &mut Vec<u8>, value: f32) {
@@ -249,6 +283,26 @@ pub(super) fn sample_offsets([open, close]: [f32; 2], steps: usize) -> Vec<f32> 
             }
         })
         .collect()
+}
+
+/// The current, previous and next perspective lenses use the same frame
+/// times as the camera's motion pass transforms.
+fn camera_lenses(
+    file: &Blend<'_>,
+    camera: ba_blend::Value<'_>,
+    frames: [f32; 3],
+) -> Option<[f32; 3]> {
+    if camera.int("type") != 0 || camera.ptr("adt") == 0 {
+        return None;
+    }
+    let channel = ("lens".to_owned(), 0);
+    let lenses = frames.map(|frame| {
+        animation::eval_owner_channels(file, camera, frame)
+            .and_then(|(action, drivers)| drivers.get(&channel).or_else(|| action.get(&channel)).copied())
+            .unwrap_or_else(|| camera.float("lens"))
+    });
+    (lenses.iter().all(|v| v.is_finite() && *v > 0.) && (lenses[0] != lenses[1] || lenses[0] != lenses[2]))
+        .then_some(lenses)
 }
 
 // Cycles otherwise derives off-center normals by averaging triangles.
@@ -552,11 +606,50 @@ fn seq_cache_deform(
     }
 }
 
+fn stage_instance_transforms(scene: &mut Scene, frames: &[Frame], times: &[f32], zero: usize) -> Result<()> {
+    let (last, post) = frames.iter().enumerate().next_back().unwrap();
+    let mut timing = None;
+    for (&id, &center) in &frames[zero].instances {
+        let Some(entity) = scene.entities.get_mut(&id) else { continue; };
+        let Some(&previous) = frames[0].instances.get(&id) else { continue; };
+        let Some(&next) = post.instances.get(&id) else { continue; };
+        if entity.transform != center || entity.motion != ba_scene_graph::NULL
+            || previous == center && next == center
+            || !previous.iter().chain(&next).all(|v| v.is_finite())
+            || !certifies(&previous, &center) || !certifies(&center, &next)
+        {
+            continue;
+        }
+        let timing = match timing {
+            Some(timing) => timing,
+            None => {
+                let mut bytes = Vec::with_capacity(12);
+                for time in [times[0], times[zero], times[last]] {
+                    put_f32(&mut bytes, time);
+                }
+                let stream = scene.resources.raw(5, bytes)?;
+                timing = Some(stream);
+                stream
+            }
+        };
+        let mut matrices = Vec::with_capacity(144);
+        for sample in [previous, center, next] {
+            put_affine(&mut matrices, &sample);
+        }
+        let values = scene.resources.raw(10, matrices)?;
+        entity.motion = scene.resources.motion(&Motion {
+            n: 3, mode: 1, open: times[0], close: times[last], times: timing, values,
+        })?;
+    }
+    Ok(())
+}
+
 pub(super) fn import(
     file: &Blend<'_>,
     scene: &mut Scene,
     dir: &Path,
     caches: Option<&HashMap<u64, crate::blend_bridge::eval::cache_geometry::StagedCache>>,
+    vector_namespace: Option<Id>,
 ) -> Result<()> {
     let [open, close] = scene.render.shutter;
     if !(open.is_finite() && close.is_finite())
@@ -567,6 +660,7 @@ pub(super) fn import(
         return Ok(());
     }
     if file.actions().next().is_none()
+        && !file.ids("CA").any(|camera| camera.ptr("adt") != 0)
         && !frame_data::has_bindings(file)
         && !file.objects().any(|o| has_solo_render_modifier(&o, "MESH_CACHE")
             || (is_solo_seq_cache(&o) && caches.and_then(|caches| caches.get(&o.old))
@@ -626,16 +720,38 @@ pub(super) fn import(
         .position(|&value| value == 0.)
         .unwrap_or_default();
     let objects: Vec<Object> = file.objects().collect();
+    let collections = vector_namespace.and_then(|namespace| {
+        let roots: HashSet<_> = objects.iter().filter(|o| {
+            o.is_collection_instance() && !o.hide_render
+                && scene.entities.contains_key(&key(namespace, b"OB", o.old))
+        }).map(|o| o.old).collect();
+        (!roots.is_empty()).then(|| CollectionMotion { sources: file.open_linked_files(dir), namespace, roots })
+    });
     let mut names = HashMap::<&str, usize>::new();
     for object in &objects {
         *names.entry(object.name.as_str()).or_default() += 1;
     }
     let cameras: HashSet<u64> = file.cameras().map(|camera| camera.old).collect();
     let moments: Vec<f32> = relative.iter().map(|value| base_frame + value).collect();
+    let lens_frames = [base_frame, moments[0], moments[moments.len() - 1]];
     let computed = frame_data::sample(file, &moments)?;
+    let last = times.len() - 1;
     let frames: Vec<Frame> = (moments.into_iter().zip(computed))
-        .map(|(at, computed)| sample_frame(file, dir, membership.as_ref(), at, &objects, &computed))
+        .enumerate()
+        .map(|(step, (at, computed))| {
+            let collection_motion = if step == 0 || step == zero || step == last {
+                collections.as_ref()
+            } else {
+                None
+            };
+            sample_frame(file, dir, membership.as_ref(), at, &objects, &computed, collection_motion)
+        })
         .collect::<Result<_>>()?;
+    if collections.is_some() {
+        // A Vector pass uses the neighboring frames, independently of how
+        // many shutter samples individual objects use for beauty blur.
+        stage_instance_transforms(scene, &frames, &times, zero)?;
+    }
     let samples = times.len() as u32;
     let mut records = Vec::new();
     for object in &objects {
@@ -794,7 +910,12 @@ pub(super) fn import(
                 shading = packed.normals;
             }
         }
-        if transform.is_none() && deform.is_none() {
+        let lens = if object.ty == ObjectType::Camera {
+            file.get(object.data).and_then(|data| camera_lenses(file, data, lens_frames))
+        } else {
+            None
+        };
+        if transform.is_none() && deform.is_none() && lens.is_none() {
             continue;
         }
         records.push(Record {
@@ -806,6 +927,7 @@ pub(super) fn import(
             center,
             transform,
             deform,
+            lens,
         });
     }
     if records.is_empty() {
@@ -828,7 +950,8 @@ pub(super) fn import(
             flags
                 | (u8::from(!record.normals.is_empty()) << 2)
                 | (u8::from(record.corners != 0) << 3)
-                | (u8::from(record.subdivision_cage) << 4),
+                | (u8::from(record.subdivision_cage) << 4)
+                | (u8::from(record.lens.is_some()) << 5),
         );
         payload.push(record.stride);
         put_affine(&mut payload, &record.center);
@@ -849,9 +972,81 @@ pub(super) fn import(
                 put_f32(&mut payload, value);
             }
         }
+        if let Some(lenses) = record.lens {
+            for lens in lenses {
+                put_f32(&mut payload, lens);
+            }
+        }
     }
     let hash = wire::slab_hash(13, 1, 1, payload.len() as u64, &payload);
     let id: Id = hash[..16].try_into().unwrap();
     scene.assets.0.insert(id, payload);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dom::{Kind, NativeEngine};
+    use serde_json::json;
+
+    #[test]
+    fn animated_camera_lens_samples_both_neighboring_frames() -> Result<()> {
+        let mut engine = NativeEngine::new()?;
+        let camera = engine.create(Kind::Camera, "Animated lens")?;
+        for (frame, focal_length) in [(1., 28.), (2., 35.), (3., 45.)] {
+            engine.set_json(camera, "lens", json!(focal_length))?;
+            engine.keyframe_insert(camera, "lens", -1, Some(frame))?;
+        }
+        let camera_object = engine.create_object("Animated camera", Some(camera))?;
+        engine.scene_set_frame(2)?;
+        let mut scene = Scene::default();
+        scene.frame = 2;
+        scene.render.shutter = [-1., 1.];
+        let file = engine.document();
+        assert_eq!(file.object(camera_object.old()).unwrap().name, "Animated camera");
+        import(file, &mut scene, Path::new("."), None, None)?;
+        let asset = scene.assets.0.values().find(|asset| asset.starts_with(MAGIC)).unwrap();
+        assert_eq!(&asset[asset.len() - 12..], [35f32, 28., 45.].map(f32::to_le_bytes).concat().as_slice());
+        Ok(())
+    }
+
+    #[test]
+    fn collection_occurrence_motion_includes_empty_and_member_transforms() -> Result<()> {
+        let mut engine = NativeEngine::new()?;
+        let main = engine.active_collection()?;
+        let collection = engine.create(Kind::Collection, "Prototype collection")?;
+        let mesh = engine.create(Kind::Mesh, "Prototype mesh")?;
+        let member = engine.create_object("Prototype", Some(mesh))?;
+        engine.link_object(collection, member)?;
+        engine.unlink_object(main, member)?;
+        let root = engine.create_object("Instances", None)?;
+        engine.set_json(root, "instance_type", json!("COLLECTION"))?;
+        engine.set_ptr(root, "instance_collection", Some(collection))?;
+        for (frame, offset) in [(1., -1.), (2., 0.), (3., 1.)] {
+            engine.set_vec(root, "location", &[offset, 0., 0.])?;
+            engine.keyframe_insert(root, "location", -1, Some(frame))?;
+            engine.set_vec(member, "location", &[0., offset * 2., 0.])?;
+            engine.keyframe_insert(member, "location", -1, Some(frame))?;
+        }
+        engine.scene_set_frame(2)?;
+        let namespace = [7; 16];
+        let root_id = key(namespace, b"OB", root.old());
+        let instance_id = key(key(root_id, b"instance", collection.old()), b"instance", member.old());
+        let mut scene = Scene::default();
+        scene.frame = 2;
+        scene.entities.insert(root_id, Entity::new(root_id));
+        scene.entities.insert(instance_id, Entity::new(instance_id));
+        super::super::stage_vector_motion(engine.document(), &mut scene, Path::new("."), namespace)?;
+        // The record holds n, mode, open and close, then the times and values hashes.
+        let motion = scene.resources.bytes(scene.entities[&instance_id].motion).unwrap();
+        let samples = scene.resources.bytes(motion[48..80].try_into().unwrap()).unwrap();
+        let channel = |step: usize, axis: usize| {
+            let offset = step * 48 + (axis * 4 + 3) * 4;
+            f32::from_le_bytes(samples[offset..offset + 4].try_into().unwrap())
+        };
+        assert_eq!([channel(0, 0), channel(1, 0), channel(2, 0)], [-1., 0., 1.]);
+        assert_eq!([channel(0, 1), channel(1, 1), channel(2, 1)], [-2., 0., 2.]);
+        Ok(())
+    }
 }

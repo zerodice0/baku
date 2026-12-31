@@ -607,6 +607,7 @@ impl ResidentBrickCache {
             } else {
                 Vec::new()
             },
+            melt_columns: None,
         };
 
         let chunk_bricks = order.len().div_ceil(32).max(16);
@@ -840,6 +841,7 @@ fn unpack(packed: &[PackedVertex], indices: &[u8], with_stain: bool) -> SnowMesh
             Vec::new()
         },
         glaze: if with_stain { vec![0.0; n] } else { Vec::new() },
+        melt_columns: None,
     };
     let workers = std::thread::available_parallelism()
         .map_or(4, usize::from)
@@ -853,6 +855,7 @@ fn unpack(packed: &[PackedVertex], indices: &[u8], with_stain: bool) -> SnowMesh
         indices: out,
         stain,
         glaze,
+        ..
     } = &mut mesh;
     std::thread::scope(|scope| {
         scope.spawn(|| bytemuck::cast_slice_mut::<u32, u8>(out).copy_from_slice(indices));

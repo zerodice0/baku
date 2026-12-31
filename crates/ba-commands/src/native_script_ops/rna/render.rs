@@ -581,7 +581,7 @@ fn image_load(args: Vec<HostValue>) -> Host {
                     .apidata_remember_pixels(made, 0, Some(resolved.clone()), px);
             }
             run.touched = true;
-            run.commands.media_imported(run.engine, Some(&resolved));
+            run.commands.media_id_loaded(run.engine, made);
             Ok(made)
         })();
         step_res
@@ -613,7 +613,19 @@ fn image_pack(args: Vec<HostValue>) -> Host {
                 let v = run.engine.value(handle)?;
                 (v.int("source"), v.int("gen_flag") & 1 != 0)
             };
-            if source == 4 || ephemeral || dirty {
+            if source == 6 {
+                let raw = run.engine.image_filepath(handle)?;
+                let tiles = run.engine.value(handle)?.list("tiles");
+                let mut entries = Vec::new();
+                for tile in tiles {
+                    let number = tile.int("tile_number");
+                    let path = ba_core::dom::media::image_udim_path(raw.clone(), number as u32);
+                    let resolved = resolve_caller_media_path(run, &path, "Image.pack")?;
+                    entries.push((0, number, path, apidata::read_bounded(&resolved)?));
+                }
+                run.engine.replace_image_pack_entries(handle, &entries)?;
+                run.engine.image_clear_dirty(handle, true);
+            } else if source == 4 || ephemeral || dirty {
                 let pixels = image_pixels_for_run(run, handle)?;
                 let fmt = if is_float || pixels.rgba.iter().any(|&v| !(0.0..=1.0).contains(&v)) {
                     "OPEN_EXR"
@@ -968,8 +980,20 @@ fn image_reload_fn(args: Vec<HostValue>) -> Host {
             .map_err(|e| thrown(&e))?;
         let step_res = (|| -> Rna<()> {
             let raw = run.engine.image_filepath(handle)?;
-            if !raw.is_empty() {
-                let resolved = resolve_caller_media_path(run, &raw, "Image.reload")?;
+            let source = run.engine.value(handle)?.int("source");
+            if source == 6 && (raw.contains("<UDIM>") || raw.contains("<UVTILE>")) {
+                if run.engine.image_pack_entries(handle)?.is_empty() || run.engine.image_is_ephemeral_packed(handle) {
+                    super::super::ops::reload_tiled(run, handle, &raw)?;
+                } else {
+                    run.engine.apidata_image_buffers_free(handle)?;
+                }
+            } else if !raw.is_empty() {
+                let first = if source == 2 {
+                    super::apidata::image_raw_path(run.engine, handle, 1, None)?
+                } else {
+                    raw.clone()
+                };
+                let resolved = resolve_caller_media_path(run, &first, "Image.reload")?;
                 run.engine.apidata_image_buffers_free(handle)?;
                 if super::apidata::is_movie(&resolved) {
                     let info = super::apidata::movie_info(&resolved)?;
@@ -988,7 +1012,7 @@ fn image_reload_fn(args: Vec<HostValue>) -> Host {
                     run.engine
                         .apidata_remember_pixels(handle, 0, Some(resolved.clone()), px);
                 }
-                run.commands.media_reloaded(run.engine, Some(&resolved));
+                run.commands.media_id_loaded(run.engine, handle);
             } else {
                 run.engine.apidata_image_buffers_free(handle)?;
             }

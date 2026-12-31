@@ -90,12 +90,13 @@ pub(crate) fn result_schema() -> Value {
             "rigid_preset": {"type": "string", "enum": RIGID_PRESETS, "description": "Quality preset applied by the GPU rigid-body solver. The CPU solver uses the scene's rigid-body world settings."},
             "gpu_cloth": {"type":"object"},
             "gpu_softbody": {"type":"object"},
+            "cpu_cloth": {"type":"object", "description": "Diagnostics from the CPU cloth solve and point-cache write."},
+            "cpu_softbody": {"type":"object", "description": "Diagnostics from the CPU soft-body solve and point-cache write."},
             "solver_used":{"type":"string","enum":["GPU","BLENDER"]},
             "fallback_reason":{"type":"string"},
             "gpu_fluid": {"type": "object"},
             "keys_inserted": {"type": "integer", "minimum": 0, "description": "Keys written by to_keyframes at the requested sample frames."},
             "gpu_snow": {"type": "object", "description": "GPU snow solve options; see snow.solve."},
-            "keys_inserted": {"type": "integer", "minimum": 0, "description": "Keys written by to_keyframes."},
             "keyed_frames": {"type": "integer", "minimum": 0, "description": "Frames sampled by to_keyframes."},
             "keyed": {
                 "type": "array",
@@ -163,7 +164,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     "overwrite": {
                         "type": "boolean",
                         "default": true,
-                        "description": "Clear an existing cache for the same object and kind before baking."
+                        "description": "Replace an existing cache for the same object and kind. When false, keep baked point caches and report them in skipped."
                     },
                     "to_keyframes": {
                         "type": "boolean",
@@ -470,14 +471,14 @@ fn snow_bake_spec() -> CommandSpec {
                 "cache_dir": {"type": "string", "minLength": 1, "description": "Directory of cached snow frames; omit to bake from the session's snow overlay."},
                 "snow_index": {"type": "integer", "minimum": 0, "description": "Index of the session's snow source to bake."},
                 "frame": {"type": "integer", "minimum": 0, "description": "Snow frame to bake."},
-                "initial_frame": {"type": "integer", "minimum": 0, "default": 0, "description": "Reference frame for delta melt and movement maps."},
+                "initial_frame": {"type": "integer", "minimum": 0, "default": 0, "description": "Reference frame for height change and thermal melt depth."},
                 "maps": {
                     "type": "array",
                     "items": {"type": "string", "enum": snow_maps},
                     "default": snow_maps,
                     "description": "Maps to bake; omitted bakes all five."
                 },
-                "format": {"type": "string", "enum": formats, "default": "exr32", "description": "Output encoding: exr32, png16 or png8."},
+                "format": {"type": "string", "enum": formats, "default": "exr32", "description": "Height is in world metres in exr32. For png16/png8, decode the normalized sample v as height_min + v * (height_max - height_min). Flat snow encodes as 1; uncovered texels outside the margin are 0."},
                 "resolution": {"type": "integer", "minimum": 1, "default": 512, "description": "Square map size in pixels when width/height are omitted."},
                 "width": {"type": "integer", "minimum": 1, "description": "Map width in pixels; defaults to resolution."},
                 "height": {"type": "integer", "minimum": 1, "description": "Map height in pixels; defaults to resolution."},
@@ -498,10 +499,10 @@ fn snow_bake_spec() -> CommandSpec {
                 "width": {"type": "integer", "minimum": 1},
                 "height": {"type": "integer", "minimum": 1},
                 "covered": {"type": "integer", "minimum": 0},
-                "height_min": {"type": "number"},
-                "height_max": {"type": "number"},
+                "height_min": {"type": "number", "description": "Lowest covered height in world metres, or 0 for an empty bake."},
+                "height_max": {"type": "number", "description": "Highest covered height in world metres, or 0 for an empty bake."},
                 "delta_max_abs": {"type": "number"},
-                "melt_max": {"type": "number"}
+                "melt_max": {"type": "number", "description": "Maximum soak blue value in metres of snow at the solver's reference density. This measures ice lost to melting, not compression or displacement. Older caches without melt history report zero."}
             },
             "required": ["paths", "width", "height", "covered", "height_min", "height_max", "delta_max_abs", "melt_max"],
             "additionalProperties": false

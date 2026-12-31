@@ -3179,6 +3179,145 @@ fn skinned_gltf() -> Vec<u8> {
 }
 
 #[test]
+fn gltf_meshless_rig_preserves_actions_and_authored_key_times() {
+    use ::gltf::animation::{Interpolation, Property};
+
+    let dir = tempfile::tempdir().unwrap();
+    let step_times = [0.125_f32, 0.1875, 0.25];
+    let linear_times = [0.0625_f32, 0.25, 0.4375];
+    let mut bin = Vec::new();
+    let mut views = Vec::new();
+    let mut accessors = Vec::new();
+    let mut accessor = |values: &[f32], width: usize, kind: &str| {
+        let view = views.len();
+        views.push(json!({"buffer": 0, "byteOffset": bin.len(), "byteLength": values.len() * 4}));
+        bin.extend(values.iter().flat_map(|f| f.to_le_bytes()));
+        let mut accessor = json!({
+            "bufferView": view, "componentType": 5126, "count": values.len() / width, "type": kind,
+        });
+        if width == 1 {
+            accessor["min"] = json!([values[0]]);
+            accessor["max"] = json!([values[values.len() - 1]]);
+        }
+        accessors.push(accessor);
+        view
+    };
+    let steps = accessor(&step_times, 1, "SCALAR");
+    let linear = accessor(&linear_times, 1, "SCALAR");
+    let tip = accessor(&[0., 1., 0., 0., 2., 0., 0., 1., 0.], 3, "VEC3");
+    let rotation = accessor(&[0., 0., 0., 1., 1., 0., 0., 0., 0., 0., 0., 1.], 4, "VEC4");
+    let root = accessor(&[0., 0., 3., 1., 0., 3., 0., 0., 3.], 3, "VEC3");
+    let doc = json!({
+        "asset": {"version": "2.0"},
+        "scene": 0,
+        "scenes": [{"nodes": [0, 2]}],
+        "nodes": [
+            {"name": "Root", "children": [1]},
+            {"name": "Tip", "translation": [0., 1., 0.]},
+            {"translation": [0., 0., 3.]}
+        ],
+        "skins": [{"name": "Rig", "joints": [0, 1, 2]}],
+        "animations": [
+            {"name": "Wave", "samplers": [
+                {"input": steps, "output": tip, "interpolation": "STEP"},
+                {"input": linear, "output": rotation}
+            ], "channels": [
+                {"sampler": 0, "target": {"node": 1, "path": "translation"}},
+                {"sampler": 1, "target": {"node": 0, "path": "rotation"}}
+            ]},
+            {"name": "Run", "samplers": [{"input": linear, "output": root}],
+                "channels": [{"sampler": 0, "target": {"node": 2, "path": "translation"}}]}
+        ],
+        "bufferViews": views,
+        "accessors": accessors,
+        "buffers": [{"byteLength": bin.len()}]
+    });
+
+    for compressed in [false, true] {
+        let (mut doc, mut bin) = (doc.clone(), bin.clone());
+        if compressed {
+            let extension = "KHR_meshopt_compression";
+            meshopt::compress_as(&mut doc, &mut bin, extension).unwrap();
+            assert_eq!(doc["accessors"][rotation]["componentType"], 5122);
+            assert_eq!(doc["bufferViews"][rotation]["extensions"][extension]["filter"], "QUATERNION");
+        }
+        let source = dir.path().join(format!("rig-{compressed}.glb"));
+        std::fs::write(&source, gltf::pack(&doc, &bin).unwrap()).unwrap();
+
+        let mut engine = factory();
+        let imported = run(&mut engine, "asset.import", json!({"path": text(&source)})).unwrap();
+        assert_eq!(imported["datablocks"]["armatures"], json!(["Rig"]));
+        assert_eq!(imported["datablocks"]["objects"], json!(["Rig"]));
+        assert!(imported["datablocks"].get("meshes").is_none(), "{imported}");
+        assert_eq!(imported["datablocks"]["actions"].as_array().unwrap().len(), 2);
+        let read = |path| gltf::read(&std::fs::read(path).unwrap(), &|_| Err("no files".into())).unwrap();
+        let original = read(&source);
+        let rig = &original.skins[0];
+        assert_eq!(rig.joints.iter().map(|joint| joint.name.as_str()).collect::<Vec<_>>(),
+            ["Root", "Tip", "Node_2"]);
+        assert_eq!(rig.joints.iter().map(|joint| joint.parent).collect::<Vec<_>>(),
+            [None, Some(0), None]);
+        assert_eq!(rig.joints[1].head, [0., 0., 1.]);
+        assert_eq!(rig.joints[2].head, [0., -3., 0.]);
+
+        let output = dir.path().join(format!("round-trip-{compressed}.glb"));
+        let report = run(&mut engine, "asset.export", json!({
+            "path": text(&output), "objects": ["Rig"], "export_animations": true,
+        })).unwrap();
+        assert_eq!(report["objects"], json!(["Rig"]));
+        let file = ::gltf::Gltf::from_slice(&std::fs::read(&output).unwrap()).unwrap();
+        assert_eq!(file.meshes().count(), 0);
+        assert_eq!(file.skins().count(), 1);
+        let mut clips = file.animations().collect::<Vec<_>>();
+        clips.sort_by_key(|clip| clip.name().unwrap().to_owned());
+        assert_eq!(clips.iter().map(|clip| clip.name().unwrap()).collect::<Vec<_>>(), ["Run", "Wave"]);
+        assert_eq!(clips[0].channels().count(), 1);
+        assert_eq!(clips[1].channels().count(), 2);
+        for (clip, channel) in clips.iter().flat_map(|clip| clip.channels().map(move |channel| (clip, channel))) {
+            let target = channel.target();
+            let (times, interpolation) = match (clip.name(), target.node().name(), target.property()) {
+                (Some("Wave"), Some("Tip"), Property::Translation) => (step_times, Interpolation::Step),
+                (Some("Wave"), Some("Root"), Property::Rotation)
+                | (Some("Run"), Some("Node_2"), Property::Translation) =>
+                    (linear_times, Interpolation::Linear),
+                _ => panic!("unexpected channel {:?}", target.property()),
+            };
+            assert_eq!(channel.sampler().interpolation(), interpolation);
+            assert_eq!(channel.reader(|_| file.blob.as_deref()).read_inputs().unwrap().collect::<Vec<_>>(), times);
+        }
+        let again = read(&output);
+        assert_eq!(again.skins.len(), 1);
+        assert_eq!(again.skins[0].joints.len(), rig.joints.len());
+        for (original, round_trip) in rig.joints.iter().zip(&again.skins[0].joints) {
+            assert_eq!(original.name, round_trip.name);
+            assert_eq!(original.parent, round_trip.parent);
+            let vector = glam::Vec3::from;
+            assert!(vector(original.head).distance(vector(round_trip.head)) < 1e-5);
+            // glTF has no bone length field; compare the bind orientation, not its visual length.
+            assert!(original.rest_rotation.dot(round_trip.rest_rotation).abs() > 1. - 1e-5);
+        }
+
+        if !compressed {
+            let output = dir.path().join("rig.fbx");
+            run(&mut engine, "asset.export", json!({
+                "path": text(&output), "objects": ["Rig"], "export_animations": false,
+            })).unwrap();
+            let fbx = fbx::read(&std::fs::read(output).unwrap()).unwrap();
+            assert!(fbx.meshes.is_empty());
+            assert_eq!(fbx.skins.len(), 1);
+            assert_eq!(fbx.skins[0].joints.len(), 3);
+        }
+    }
+
+    let empty = dir.path().join("empty.gltf");
+    std::fs::write(&empty, json!({
+        "asset": {"version": "2.0"}, "scene": 0, "scenes": [{}],
+    }).to_string()).unwrap();
+    let error = run(&mut factory(), "asset.import", json!({"path": text(&empty)})).unwrap_err();
+    assert!(error.message.contains("no mesh, camera, light or armature"), "{error:?}");
+}
+
+#[test]
 fn glb_skinned_morph_rows_stay_deferred_and_match_a_fresh_render_mesh() {
     use base64::Engine;
     let dir = tempfile::tempdir().unwrap();

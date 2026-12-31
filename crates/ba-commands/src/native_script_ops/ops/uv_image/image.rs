@@ -176,7 +176,7 @@ fn open_one(run: &mut Run<'_>, raw: &str, relative: bool, tile_detection: bool, 
     if existing.is_none() || !run.engine.image_is_dirty(h) {
         remember_file(run.engine,h,slot,&path,px,passes,colorspace)?;
     }
-    run.commands.media_imported(run.engine, Some(&path));
+    run.commands.media_id_loaded(run.engine, h);
     let source = run.engine.value(h)?.int("source");
     Ok(match source { 3 | 6 => (h, 1, 0), 2 => (h, length, offset), _ => (h, 1, offset) })
 }
@@ -343,8 +343,26 @@ pub(super) fn replace<const BROWSE: bool>(run: &mut Run<'_>, k: &Kw, t: &Targets
         let frame = frame(run.engine, t).unwrap_or(1);
         run.engine.image_editor_sequence_source(h, frame)?;
     } else {remember_file(run.engine,h,0,&path,px,passes,colorspace)?;}
-    run.commands.media_reloaded(run.engine, Some(&path));
+    run.commands.media_id_loaded(run.engine, h);
     Ok("FINISHED")
+}
+
+pub(in crate::native_script_ops) fn reload_tiled(run: &mut Run<'_>, image: Handle, raw: &str) -> Rna<()> {
+    let (_, tiles) = discover_tiles(run, raw)?
+        .ok_or_else(|| ShimError::missing(format!("No tiles found for '{raw}'")))?;
+    let (first, path) = &tiles[0];
+    let (px, passes, colorspace) = loaded_file(&apidata::read_bounded(path)?, false)?;
+    let size = file_size(&px, &passes).ok_or_else(|| ShimError::missing("EXR has no flat image layers"))?;
+    run.engine.apidata_image_buffers_free(image)?;
+    run.engine.image_editor_file_size(image, size)?;
+    for (number, _) in &tiles {
+        if !run.engine.value(image)?.list("tiles").any(|tile| tile.int("tile_number") == *number) {
+            run.engine.apidata_image_item(image, "tiles", None, *number, "")?;
+        }
+    }
+    remember_file(run.engine, image, *first, path, px, passes, colorspace)?;
+    run.commands.media_id_loaded(run.engine, image);
+    Ok(())
 }
 
 pub(super) fn reload(run: &mut Run<'_>, _: &Kw, t: &Targets, _: &mut Vec<String>) -> Rna<&'static str> {
@@ -364,8 +382,15 @@ pub(super) fn reload(run: &mut Run<'_>, _: &Kw, t: &Targets, _: &mut Vec<String>
         e.image_editor_file_type(h,passes.is_some())?;
         if let Some(passes)=passes {e.image_editor_cache_render(h,passes)?;}
         if let Some(px)=px {e.apidata_remember_pixels(h,0,None,px);}
-        run.commands.media_reloaded(run.engine,None);
+        run.commands.media_id_loaded(run.engine, h);
         return Ok("FINISHED");
+    }
+    if !permanent && e.value(h)?.int("source") == 6 {
+        let raw = e.image_filepath(h)?;
+        if raw.contains("<UDIM>") || raw.contains("<UVTILE>") {
+            reload_tiled(run, h, &raw)?;
+            return Ok("FINISHED");
+        }
     }
     let raw = apidata::image_raw_path(e, h, frame(e, t).unwrap_or(1), active_tile(e, h)?)?;
     if permanent || raw.is_empty() { return Ok("FINISHED"); }
@@ -379,7 +404,7 @@ pub(super) fn reload(run: &mut Run<'_>, _: &Kw, t: &Targets, _: &mut Vec<String>
     } else {
         image_user_pixels(run, h, frame(run.engine, t), active_tile(run.engine, h)?)?;
     }
-    run.commands.media_reloaded(run.engine, Some(&path));
+    run.commands.media_id_loaded(run.engine, h);
     Ok("FINISHED")
 }
 

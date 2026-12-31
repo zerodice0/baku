@@ -77,6 +77,7 @@ mod constraint_edit;
 mod keying_sets;
 mod mesh_topology;
 mod uv_image;
+pub(super) use uv_image::reload_tiled;
 pub(super) mod sculpt_paint;
 mod curve_points;
 mod viewport;

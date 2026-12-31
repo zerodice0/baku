@@ -251,6 +251,7 @@ fn synthetic_snow_frame() -> SnowFrame {
                 [channel(255), channel(128), channel(64), channel(32)],
             ],
             glaze: vec![channel(0), channel(128), channel(255)],
+            melt_columns: None,
         },
         air: vec![ba_snow_gpu::AirborneSnow {
             position: [-1.0, 0.5, 0.25],

@@ -180,12 +180,9 @@ pub(in crate::native_physics_bake_ops) fn run(
     to_keyframes: bool,
 ) -> Result<Value> {
     let started = Instant::now();
+    let names = world_objects(ctx.engine);
     if !request.overwrite && world(ctx.engine)?.is_some_and(|world| world.baked) {
-        return Err(CommandError::new(
-            ErrorCode::InvalidState,
-            "The rigid-body cache is already baked",
-        )
-        .with_hint("Set overwrite: true to replace it."));
+        return Ok(super::kept_cache(request, &names, "CPU"));
     }
     let count = (request.frame_end - request.frame_start) / request.frame_step + 1;
     if count > 16384 || request.frame_end - request.frame_start >= 16384 {
@@ -195,7 +192,6 @@ pub(in crate::native_physics_bake_ops) fn run(
         ));
     }
     let frames = request.frames();
-    let names = world_objects(ctx.engine);
     let order = if to_keyframes {
         Vec::new()
     } else {
@@ -260,7 +256,7 @@ pub(in crate::native_physics_bake_ops) fn run(
             "kind": "RIGIDBODY", "frame_start": sample[0], "frame_end": sample[sample.len()-1],
             "frame_count": sample.len(), "elapsed_ms": super::super::round_ms(started.elapsed().as_secs_f64()*1000.)}],
         "skipped": [], "errors": [], "frame_start": request.frame_start,
-        "frame_end": request.frame_end, "frame_step": request.frame_step, "total_frames": count,
+        "frame_end": request.frame_end, "frame_step": request.frame_step, "total_frames": sample.len(),
         "solver": "CPU",
     });
     if !disk_result.is_null() {

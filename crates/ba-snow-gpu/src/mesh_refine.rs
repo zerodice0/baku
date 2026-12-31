@@ -112,6 +112,7 @@ pub(crate) fn unpack_refined(
             Vec::new()
         },
         glaze: if with_stain { vec![0.0; n] } else { Vec::new() },
+        melt_columns: None,
     };
     let SnowMesh {
         positions,
@@ -121,6 +122,7 @@ pub(crate) fn unpack_refined(
         indices: out_idx,
         stain,
         glaze,
+        ..
     } = &mut mesh;
 
     const CHUNK: usize = 16_384;

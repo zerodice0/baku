@@ -551,6 +551,69 @@ fn function_results_and_evaluated_data_stay_valid() {
     });
 }
 
+#[test]
+fn shape_key_drivers_use_the_key_datablock_path() {
+    shared_engine(|eng| {
+        let mut s = Session::new(eng);
+        let out = s.run(
+            r#"
+            bpy.ops.mesh.primitive_cube_add();
+            const ob = C.object;
+            ob.shape_key_add({name: "Basis"});
+            const shape = ob.shape_key_add({name: 'Left "smile"'});
+            const keys = ob.data.shape_keys;
+            const curve = shape.driver_add("value");
+            const path = curve.data_path;
+            const found = keys.animation_data.drivers.find(path, 0)?.data_path;
+            const removed = shape.driver_remove("value");
+            return [path, found, removed, keys.animation_data.drivers.length];
+            "#,
+        );
+        let path = r#"key_blocks["Left \"smile\""].value"#;
+        assert_eq!(out, json!([path, path, true, 0]));
+    });
+}
+
+#[test]
+fn keying_a_custom_property_uses_the_written_value() {
+    shared_engine(|eng| {
+        let mut s = Session::new(eng);
+        let out = s.run(
+            r#"
+            const ob = D.objects.new("Control", null);
+            C.scene.collection.objects.link(ob);
+            const path = '["blend"]';
+            ob["blend"] = 0.75;
+            ob.keyframe_insert(path, {frame: 1});
+            ob["blend"] = 0.25;
+            ob.keyframe_insert(path, {frame: 2});
+            C.scene.frame_set(1);
+            const first = ob["blend"];
+            C.scene.frame_set(2);
+            return [first, ob["blend"]];
+            "#,
+        );
+        assert_eq!(out, json!([0.75, 0.25]));
+    });
+}
+
+#[test]
+fn cycles_get_reads_stored_settings_not_rna_defaults() {
+    shared_engine(|eng| {
+        let mut s = Session::new(eng);
+        let out = s.run(
+            r#"
+            const cycles = C.scene.cycles;
+            const missing = cycles.get("no_such_setting", 17);
+            cycles.use_denoising = false;
+            cycles["denoiser"] = 2;
+            return [missing, cycles.use_denoising, cycles.get("use_denoising"), cycles.get("denoiser")];
+            "#,
+        );
+        assert_eq!(out, json!([17, false, 0, 2]));
+    });
+}
+
 /// bpy's struct[key]: ID properties on IDs and pose bones, read and written by subscript, with the mapping
 /// methods; null removes one; a near-miss of a property name is refused instead of becoming one.
 #[test]
@@ -1640,6 +1703,25 @@ fn script_errors_name_the_specific_repair_and_preserve_rollback() {
             )
             .unwrap_err();
         assert!(!err.fix_hint.unwrap_or_default().contains("D.objects"));
+    });
+}
+
+#[test]
+fn unexpected_operator_keyword_points_to_its_schema() {
+    shared_engine(|eng| {
+        let mut s = Session::new(eng);
+        let err = s
+            .call(
+                "script.run",
+                json!({"code": "bpy.ops.mesh.primitive_plane_add({sze: 2});"}),
+            )
+            .unwrap_err();
+        assert!(
+            err.fix_hint.as_deref().is_some_and(|hint| hint.contains(
+                "ba.schema.describe({id:'mesh.primitive_plane_add', kind:'operator'})"
+            )),
+            "{err:?}"
+        );
     });
 }
 

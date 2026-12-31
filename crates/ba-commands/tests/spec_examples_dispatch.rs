@@ -34,6 +34,15 @@ const SIDE_EFFECTING: &[&str] = &[
     "image.stats",
     "image.diff",
     "image.resize",
+    "macro.record",
+    "macro.rm",
+    "macro.run",
+    "macro.save",
+    "mocap.apply_bmot",
+    "mocap.export_bmot",
+    "mocap.import_bvh",
+    "mocap.import_smpl",
+    "mocap.info",
     "export.glb",
     "job.cancel",
     "job.list",
@@ -109,6 +118,18 @@ fn documented_examples_are_not_rejected_as_invalid_params() {
             .to_string(),
     )
     .unwrap();
+    // A documented glob can be syntactically valid without matching this project's files.
+    let macro_spec = specs.get("macro.run").unwrap();
+    let mut macro_params = macro_spec.examples[0].params.clone();
+    macro_params["project"] = json!(dir);
+    let empty_dir = dir.join("empty");
+    fs::create_dir(&empty_dir).unwrap();
+    macro_params["inputs"] = json!([empty_dir.join("*.glb")]);
+    let error = handlers
+        .dispatch("macro.run", &macro_params, &mut engine, &mut state, &mut cfg, &specs)
+        .expect_err("the empty fixture must not contain the documented input assets");
+    assert_eq!(error.code, ErrorCode::NotFound, "{error:?}");
+
     let mut checked = 0usize;
     let mut skipped = 0usize;
     let mut failures = Vec::new();

@@ -15,10 +15,10 @@ use crate::file_rollback;
 use ba_protocol::{CommandError, ErrorCode};
 use serde_json::json;
 use std::{
+    cell::RefCell,
     collections::{BTreeMap, BTreeSet},
     ffi::OsString,
     path::{Path, PathBuf},
-    time::SystemTime,
 };
 
 #[derive(Debug, Default, Clone)]
@@ -32,7 +32,9 @@ pub struct Inputs {
     /// A numbered image or volume can become a sequence on the next script line.
     /// Its sibling receipts belong to that Image or Volume session_uid, not to the
     /// global file table: they never authorize another ID or filepath.
-    sequences: BTreeMap<i64, Sequence>,
+    sequences: BTreeMap<MediaId, Sequence>,
+    numbered_seen: BTreeSet<MediaId>,
+    scanned_generation: Option<u64>,
     /// The id that names each path, so an error points at the scene.
     labels: BTreeMap<PathBuf, String>,
     /// External kinds that exist but name no file we can check (fail closed).
@@ -47,22 +49,28 @@ pub struct Inputs {
     inspection_error: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Stamp {
-    len: u64,
-    mtime: SystemTime,
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct MediaId(i64, u64);
+
+impl MediaId {
+    fn of(record: ba_blend::Value<'_>) -> Self {
+        let uid = record.int("id.session_uid");
+        Self(uid, if uid == 0 { record.old() } else { 0 })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum State {
-    /// The size and modification time read when the session loaded the file.
-    Loaded(Stamp),
+    /// The content and identity observed when the session loaded the file.
+    Loaded(Frame),
+    /// Linked libraries already carry a separately persisted digest.
+    Library(u64),
     /// The file did not exist at load; a render reads the same nothing.
     Absent,
     /// First seen by a refresh: no way to know what the session read.
     Unverified,
     /// A cache or bake directory, by the files it held at load.
-    Dir(Vec<(OsString, Stamp)>),
+    Dir(Vec<(OsString, Option<Frame>)>),
 }
 
 #[derive(Debug, PartialEq, Eq, Clone)]
@@ -77,7 +85,8 @@ impl Frame {
         // replacement that preserves bytes and modification time.
         let identity = file_rollback::file_identity(path)?;
         let stamp = file_rollback::stamp(path).ok()?;
-        (file_rollback::file_identity(path)? == identity).then_some(Self { identity, stamp })
+        (matches!(stamp, file_rollback::Stamp::File { .. }) && file_rollback::file_identity(path)? == identity)
+            .then_some(Self { identity, stamp })
     }
 }
 
@@ -91,17 +100,28 @@ struct Sequence {
 }
 
 impl Sequence {
+    fn capture(anchor: PathBuf, duration: i64) -> Option<Self> {
+        let directory = sequence_directory(&anchor).canonicalize().ok()?;
+        let frames = expand_path(&anchor, duration.max(1))?
+            .into_iter()
+            .map(|path| {
+                let receipt = (!script_wrote(&path)).then(|| Frame::read(&path)).flatten();
+                (path, receipt)
+            })
+            .collect();
+        Some(Self {
+            anchor,
+            directory,
+            frames: std::sync::Arc::new(frames),
+            active: None,
+        })
+    }
+
     fn verify(&self) -> Result<(), CommandError> {
         let Some((label, duration)) = &self.active else {
             return Ok(());
         };
-        if self
-            .anchor
-            .parent()
-            .and_then(|p| p.canonicalize().ok())
-            .as_ref()
-            != Some(&self.directory)
-        {
+        if sequence_directory(&self.anchor).canonicalize().ok().as_ref() != Some(&self.directory) {
             return Err(input_error(
                 label,
                 &self.anchor,
@@ -110,7 +130,7 @@ impl Sequence {
         }
         // A warm worker can skip the RNA scan. Check membership here too;
         // Blender often reports duration 1 even for a longer sequence.
-        let paths = expand_path(&self.anchor, *duration, true)
+        let paths = expand_path(&self.anchor, *duration)
             .ok_or_else(|| invalid(format!("{label}: cannot verify an external input")))?;
         for path in paths {
             if !self.frames.contains_key(&path) {
@@ -147,18 +167,62 @@ fn invalid(reason: impl Into<String>) -> CommandError {
         .with_hint("Reload the changed input or reopen the scene before rendering.")
 }
 
+// Script writes are scoped to the synchronous host call, not a document checkpoint.
+// Opening or rolling back a document must not lose the enclosing script's write history.
+thread_local! {
+    static SCRIPT_WRITES: RefCell<Option<BTreeSet<PathBuf>>> = const { RefCell::new(None) };
+}
+
+pub(crate) struct ScriptWrites(bool);
+
+impl ScriptWrites {
+    pub(crate) fn track() -> Self {
+        Self(SCRIPT_WRITES.with_borrow_mut(|writes| {
+            if writes.is_some() {
+                false
+            } else {
+                *writes = Some(BTreeSet::new());
+                true
+            }
+        }))
+    }
+
+    pub(crate) fn note(path: &Path) {
+        SCRIPT_WRITES.with_borrow_mut(|writes| {
+            if let Some(writes) = writes
+                && let Ok(path) = file_rollback::file_key(path)
+            {
+                writes.insert(path);
+            }
+        });
+    }
+}
+
+impl Drop for ScriptWrites {
+    fn drop(&mut self) {
+        if self.0 {
+            SCRIPT_WRITES.with_borrow_mut(|writes| *writes = None);
+        }
+    }
+}
+
+fn script_wrote(path: &Path) -> bool {
+    SCRIPT_WRITES.with_borrow(|writes| {
+        writes.as_ref().is_some_and(|writes| {
+            !writes.is_empty()
+                && file_rollback::file_key(path).is_ok_and(|key| {
+                    writes.iter().any(|written| written.starts_with(&key) || key.starts_with(written))
+                })
+        })
+    })
+}
+
 /// What the path holds now. Only a regular file (or a directory for a cache)
 /// is a stamp; anything unreadable is never blessed.
 fn load(path: &Path) -> State {
-    match std::fs::metadata(path) {
+    match std::fs::symlink_metadata(path) {
         Ok(meta) if meta.is_dir() => dir_stamp(path),
-        Ok(meta) if meta.is_file() => match meta.modified() {
-            Ok(mtime) => State::Loaded(Stamp {
-                len: meta.len(),
-                mtime,
-            }),
-            Err(_) => State::Unverified,
-        },
+        Ok(meta) if meta.is_file() => Frame::read(path).map_or(State::Unverified, State::Loaded),
         Ok(_) => State::Unverified,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => State::Absent,
         Err(_) => State::Unverified,
@@ -171,7 +235,7 @@ fn dir_stamp(path: &Path) -> State {
     fn walk(
         base: &Path,
         path: &Path,
-        out: &mut Vec<(OsString, Stamp)>,
+        out: &mut Vec<(OsString, Option<Frame>)>,
         depth: usize,
     ) -> Option<()> {
         if depth > 16 {
@@ -185,21 +249,19 @@ fn dir_stamp(path: &Path) -> State {
             let meta = entry.metadata().ok()?;
             let file = entry.path();
             let name = file.strip_prefix(base).ok()?.as_os_str().to_owned();
-            out.push((
-                name,
-                Stamp {
-                    len: meta.len(),
-                    mtime: meta.modified().ok()?,
-                },
-            ));
             if meta.is_dir() {
-                walk(base, &file, out, depth + 1)?
+                out.push((name, None));
+                walk(base, &file, out, depth + 1)?;
+            } else {
+                out.push((name, Some(Frame::read(&file)?)));
             }
         }
         Some(())
     }
     let mut stamps = Vec::new();
-    if walk(path, path, &mut stamps, 0).is_none() {
+    if !std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir())
+        || walk(path, path, &mut stamps, 0).is_none()
+    {
         return State::Unverified;
     }
     stamps.sort_by(|a, b| a.0.cmp(&b.0));
@@ -212,15 +274,13 @@ impl Inputs {
             .as_deref()
             .or(self.live_cache.as_deref())
     }
-    /// A program read this file (or this cache directory). Stamp it now so a
-    /// later `fs.write` is not blessed by a refresh. Paths are absolute or
-    /// start with `//` against the session's .blend; call it when the read
-    /// happens, before the program can write the file.
+    /// A journal restore put the known bytes of a tracked input back, possibly
+    /// with a new inode. Re-stamp only that file, not newly discovered siblings.
     pub fn loaded(&mut self, path: &Path) {
         let path = self.resolve_loaded(path);
         let mut member = false;
         for sequence in self.sequences.values_mut() {
-            if sequence.active.is_some()
+            if sequence.frames.contains_key(&path)
                 && let Some(frame) = std::sync::Arc::make_mut(&mut sequence.frames).get_mut(&path)
             {
                 *frame = Frame::read(&path);
@@ -228,6 +288,13 @@ impl Inputs {
             }
         }
         if !member || self.files.contains_key(&path) {
+            self.files.insert(path.clone(), load(&path));
+        }
+    }
+
+    pub(crate) fn file_loaded(&mut self, path: &Path) {
+        let path = self.resolve_loaded(path);
+        if !script_wrote(&path) {
             self.files.insert(path.clone(), load(&path));
         }
     }
@@ -254,22 +321,26 @@ impl Inputs {
         }
         for (path, state) in &self.files {
             let reason = match state {
-                State::Loaded(before) => match std::fs::metadata(path) {
+                State::Loaded(before) => match std::fs::symlink_metadata(path) {
                     Ok(meta) if meta.is_file() => {
-                        let now = meta.modified().ok().map(|mtime| Stamp {
-                            len: meta.len(),
-                            mtime,
-                        });
-                        match now {
-                            Some(now) if now == *before => continue,
-                            Some(now) if now.len != before.len => "changed size",
-                            Some(_) => "changed modification time",
-                            None => "missing or unreadable",
+                        if let file_rollback::Stamp::File { size, .. } = before.stamp
+                            && meta.len() != size
+                        {
+                            "changed size"
+                        } else if Frame::read(path).as_ref() == Some(before) {
+                            continue;
+                        } else {
+                            "changed content, identity or modification time"
                         }
                     }
                     _ => "missing or unreadable",
                 },
-                State::Absent => match std::fs::metadata(path) {
+                State::Library(size) => match std::fs::symlink_metadata(path) {
+                    Ok(meta) if meta.is_file() && meta.len() == *size => continue,
+                    Ok(meta) if meta.is_file() => "changed size",
+                    _ => "missing or unreadable",
+                },
+                State::Absent => match std::fs::symlink_metadata(path) {
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
                     _ => "appeared after the session read its inputs",
                 },
@@ -291,7 +362,7 @@ impl Inputs {
         for sequence in self.sequences.values() {
             sequence.verify()?;
         }
-        Ok(())
+        self.verify_libraries()
     }
 
     pub fn paths(&self) -> impl Iterator<Item = &Path> {
@@ -309,13 +380,22 @@ impl Inputs {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.files.is_empty() && self.unverified.is_empty()
+        self.files.is_empty()
+            && self.unverified.is_empty()
+            && self.libraries.is_empty()
+            && !self.sequences.values().any(|sequence| sequence.active.is_some())
     }
 }
 
-fn expand_path(path: &Path, frames: i64, numbered_image: bool) -> Option<Vec<PathBuf>> {
+fn sequence_directory(path: &Path) -> &Path {
+    path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."))
+}
+
+fn expand_path(path: &Path, frames: i64) -> Option<Vec<PathBuf>> {
     let text = path.to_string_lossy();
-    let (hash, digits, first) = if let Some(hash) = text.find('#') {
+    let filename = path.file_name()?.to_str()?;
+    let offset = text.len() - filename.len();
+    let (hash, digits, first) = if let Some(hash) = filename.find('#').map(|n| offset + n) {
         (
             hash,
             text[hash..].chars().take_while(|c| *c == '#').count(),
@@ -331,7 +411,7 @@ fn expand_path(path: &Path, frames: i64, numbered_image: bool) -> Option<Vec<Pat
         }
         let offset = stem.len() - digits;
         (
-            text.len() - path.file_name()?.to_str()?.len() + offset,
+            text.len() - filename.len() + offset,
             digits,
             stem[offset..].parse::<i64>().ok()?,
         )
@@ -343,34 +423,20 @@ fn expand_path(path: &Path, frames: i64, numbered_image: bool) -> Option<Vec<Pat
     }
     let prefix = &text[..hash];
     let suffix = &text[hash + digits..];
-    let directory = path.parent().unwrap_or(Path::new("."));
+    let directory = sequence_directory(path);
     let stem = prefix.rsplit(std::path::is_separator).next()?;
     let mut paths = BTreeSet::new();
-    let entries = std::fs::read_dir(directory);
-    if numbered_image && entries.is_err() {
-        return None;
-    }
-    if let Ok(entries) = entries {
-        for entry in entries {
-            let entry = entry.ok()?;
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if !name.starts_with(stem) || !name.ends_with(suffix) {
-                continue;
-            }
-            if name.len() < stem.len() + suffix.len() {
-                continue;
-            }
-            let middle = &name[stem.len()..name.len() - suffix.len()];
-            // e.g. f_0001.png can reach f_10000.png but never f_2.png
-            // or f_00002.png. Do not even open unrelated numbered stills.
-            if numbered_image
-                && (middle.len() < digits || (middle.len() > digits && middle.starts_with('0')))
-            {
-                continue;
-            }
-            if !middle.is_empty() && middle.bytes().all(|b| b.is_ascii_digit()) {
-                paths.insert(directory.join(&name));
-            }
+    for entry in std::fs::read_dir(directory).ok()? {
+        let entry = entry.ok()?;
+        let name = entry.file_name();
+        let Some(middle) = name.to_str().and_then(|name| name.strip_prefix(stem)?.strip_suffix(suffix)) else {
+            continue;
+        };
+        // f_0001.png can reach f_10000.png but never f_2.png or f_00002.png.
+        if middle.len() >= digits && (middle.len() == digits || !middle.starts_with('0'))
+            && middle.bytes().all(|b| b.is_ascii_digit())
+        {
+            paths.insert(normalize(directory.join(&name)));
         }
     }
     for frame in first..first.checked_add(frames.max(0))? {

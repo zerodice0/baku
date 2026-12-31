@@ -433,6 +433,7 @@ impl SnowSession {
     /// Everything a renderer needs for the current frame.
     pub fn frame(&mut self) -> SnowResult<SnowFrame> {
         let mut mesh = self.solver.mesh()?;
+        mesh.melt_columns = self.solver.read_melt_columns()?;
         for skirt in &self.skirts {
             crate::mesher::apply_boundary_skirt(&mut mesh, skirt, self.config.solver.cell);
         }

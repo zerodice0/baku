@@ -76,9 +76,11 @@ pub(super) fn handle_save(
     // Blender's pre-save hooks (wm_file_write): synthesize override diff operations
     // and autopack external files when D.use_autopack (G_FILE_AUTOPACK) is enabled.
     let _ = ctx.engine.synthesize_override_operations().map_err(shim)?;
-    if ctx.engine.use_autopack() {
-        let _ = ctx.engine.pack_all_external().map_err(shim)?;
-    }
+    let packed = if ctx.engine.use_autopack() {
+        ctx.engine.pack_all_external().map_err(shim)?
+    } else {
+        0
+    };
     drop(hooks);
 
     // BLO_WRITE_PATH_REMAP_RELATIVE: when saving to a different directory than the
@@ -155,8 +157,8 @@ pub(super) fn handle_save(
             .file_set_filepath(Some(&dest.to_string_lossy()))
             .map_err(shim)?;
     }
-    // A copy does not update the open file: the session stays as dirty as it was.
-    ctx.state.dirty = copy && ctx.state.dirty;
+    // A copy does not update the open file, even if saving packed new data into the live scene.
+    ctx.state.dirty = copy && (ctx.state.dirty || packed != 0);
     // An autosave still being written has no size yet.
     let mut result = json!({"path": path});
     match bytes {
