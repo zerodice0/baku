@@ -153,7 +153,7 @@ pub(super) fn apply(
         Some(super::weighted_geometry::vertex_normals(mesh)?)
     } else if direction == DIR_NORMAL {
         if mesh.normals.len() == verts_num {
-            Some(mesh.normals.clone())
+            Some(mesh.normals.to_vec())
         } else {
             let mut smooth = mesh.clone();
             smooth.sharp_face.clear();

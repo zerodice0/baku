@@ -5,7 +5,7 @@ use super::math::transform_point;
 use super::props::{self, P, V};
 use super::scene::{MESH, Obj};
 use super::{Settings, Smoothing, ColorsType};
-use ba_blend::mesh::{AttributeLayer, ColorAttribute, CustomNormals, Float2Attribute, Mesh, MeshDomain};
+use ba_blend::mesh::{AttributeLayer, ColorAttribute, CustomNormals, Float2Attribute, Mesh, MeshColumn, MeshDomain};
 use ba_core::dom::apimesh::api_face_triangles;
 use ba_core::dom::{
     Handle, MeshAttributeColumn, NativeEngine, Result, ShimError, api_mesh_normals,
@@ -40,7 +40,7 @@ pub(super) struct MeshData {
     /// The mesh data-block whose custom properties the export keeps.
     pub props: Option<Handle>,
     pub mesh: Arc<Mesh>,
-    pub material_index: Option<Vec<i32>>,
+    pub material_index: Option<MeshColumn<i32>>,
     /// Which color layers are byte colors.
     pub byte_colors: Vec<bool>,
     pub active_color: String,
@@ -419,18 +419,18 @@ fn triangulate(file: &ba_blend::Blend<'_>, mesh: &Mesh) -> Result<(Mesh, Vec<usi
         old: mesh.old,
         name: mesh.name.clone(),
         positions: mesh.positions.clone(),
-        edges,
-        corner_verts,
-        corner_edges,
-        face_offsets: offsets,
+        edges: edges.into(),
+        corner_verts: corner_verts.into(),
+        corner_edges: corner_edges.into(),
+        face_offsets: offsets.into(),
         uvs: gather(&mesh.uvs, &corners).into(),
         uv_maps: mesh.uv_maps.iter().map(layer).collect(),
         float2_attributes: Vec::new(),
-        material_indices: gather(&mesh.material_indices, &face_source),
+        material_indices: gather(&mesh.material_indices, &face_source).into(),
         evaluated_material_slots: mesh.evaluated_material_slots.clone(),
-        sharp_face: gather(&mesh.sharp_face, &face_source),
-        sharp_edge,
-        crease_edges,
+        sharp_face: gather(&mesh.sharp_face, &face_source).into(),
+        sharp_edge: sharp_edge.into(),
+        crease_edges: crease_edges.into(),
         crease_vertices: mesh.crease_vertices.clone(),
         vertex_groups: mesh.vertex_groups.clone(),
         weights: mesh.weights.clone(),

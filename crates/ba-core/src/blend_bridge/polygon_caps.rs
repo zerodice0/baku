@@ -66,7 +66,7 @@ pub(in crate::blend_bridge) fn split(mesh: &mut Mesh) {
         return;
     }
     let mut output = Mesh {
-        face_offsets: vec![0],
+        face_offsets: vec![0].into(),
         ..Mesh::default()
     };
     let mut uv = Vec::new();
@@ -131,10 +131,10 @@ mod tests {
                 })
                 .collect(),
             corner_verts: (0..8).collect(),
-            face_offsets: vec![0, 8],
+            face_offsets: vec![0, 8].into(),
             uvs: (0..8).map(|i| [i as f32, 1.]).collect(),
-            material_indices: vec![3],
-            sharp_face: vec![true],
+            material_indices: vec![3].into(),
+            sharp_face: vec![true].into(),
             ..Default::default()
         };
         split(&mut mesh);

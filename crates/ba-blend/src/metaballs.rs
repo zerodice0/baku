@@ -411,7 +411,7 @@ fn build_mesh(old: u64, name: String, positions: Vec<[f32; 3]>, faces: &[Face]) 
             }
         }
     }
-    let normals = acc
+    let normals: Vec<_> = acc
         .into_iter()
         .map(|v| {
             let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
@@ -431,15 +431,15 @@ fn build_mesh(old: u64, name: String, positions: Vec<[f32; 3]>, faces: &[Face]) 
     Some(Mesh {
         old,
         name,
-        positions,
-        edges,
-        corner_verts,
-        corner_edges,
-        face_offsets,
-        material_indices: vec![0; face_count],
-        sharp_face: vec![false; face_count],
-        sharp_edge: vec![false; edge_count],
-        normals,
+        positions: positions.into(),
+        edges: edges.into(),
+        corner_verts: corner_verts.into(),
+        corner_edges: corner_edges.into(),
+        face_offsets: face_offsets.into(),
+        material_indices: vec![0; face_count].into(),
+        sharp_face: vec![false; face_count].into(),
+        sharp_edge: vec![false; edge_count].into(),
+        normals: normals.into(),
         ..Mesh::default()
     })
 }

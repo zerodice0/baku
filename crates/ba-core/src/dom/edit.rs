@@ -330,6 +330,8 @@ impl<'a> Edit<'a> {
     pub(super) fn add_owned_raw_data(&mut self, owner: u64, mut bytes: Vec<u8>) -> Result<Key> {
         let len = bytes.len().checked_next_multiple_of(4)
             .ok_or_else(|| ShimError::range("block size overflow"))?;
+        bytes.try_reserve_exact(len - bytes.len())
+            .map_err(|_| ShimError::range("out of memory allocating block"))?;
         bytes.resize(len, 0);
         self.add_shared_data(owner, 0, 1, bytes.into())
     }
@@ -350,6 +352,13 @@ impl<'a> Edit<'a> {
     pub(super) fn append_data_batch(
         &mut self, owner: u64, sdna: usize, blocks: impl ExactSizeIterator<Item = (usize, BlockPayload)>,
     ) -> Result<u64> {
+        self.append_data_columns(owner, blocks.map(|(count, payload)| (sdna, count, payload)))
+    }
+
+    pub(super) fn append_data_columns(
+        &mut self, owner: u64,
+        blocks: impl ExactSizeIterator<Item = (usize, usize, BlockPayload)>,
+    ) -> Result<u64> {
         if !self.exists_id(owner) {
             return Err(ShimError::removed("unknown DATA owner"));
         }
@@ -358,7 +367,7 @@ impl<'a> Edit<'a> {
             .ok_or_else(|| ShimError::range("address space exhausted"))?;
         self.next = self.next.checked_add(bytes)
             .ok_or_else(|| ShimError::range("address space exhausted"))?;
-        self.appended_data.extend(blocks.enumerate().map(|(index, (count, payload))| AddedBlockSpec {
+        self.appended_data.extend(blocks.enumerate().map(|(index, (sdna, count, payload))| AddedBlockSpec {
             owner: Some(owner), code: *b"DATA", old: first + index as u64 * 8, sdna, count, payload,
         }));
         Ok(first)
@@ -925,8 +934,28 @@ impl<'a> Edit<'a> {
             self.appended_data.retain(|spec| !self.deleted.contains(&Key::id(spec.owner.unwrap())));
             if let Some(first) = self.appended_data.first() {
                 let at = added.partition_point(|key| key.old < first.old);
-                added.splice(at..at, self.appended_data.iter().map(|spec| Key::data(spec.owner.unwrap(), spec.old)));
-                delta.added.splice(at..at, std::mem::take(&mut self.appended_data));
+                let contiguous = self.appended_data.last().unwrap().old - first.old
+                    == (self.appended_data.len() as u64 - 1) * 8;
+                if contiguous {
+                    added.splice(at..at, self.appended_data.iter().map(|spec| Key::data(spec.owner.unwrap(), spec.old)));
+                    delta.added.splice(at..at, std::mem::take(&mut self.appended_data));
+                } else {
+                    let mut staged = added.drain(at..).zip(delta.added.drain(at..)).peekable();
+                    let mut merged = Vec::with_capacity(staged.len() + self.appended_data.len());
+                    for spec in std::mem::take(&mut self.appended_data) {
+                        while staged.peek().is_some_and(|(key, _)| key.old < spec.old) {
+                            merged.push(staged.next().unwrap());
+                        }
+                        merged.push((Key::data(spec.owner.unwrap(), spec.old), spec));
+                    }
+                    merged.extend(staged);
+                    added.reserve(merged.len());
+                    delta.added.reserve(merged.len());
+                    for (key, spec) in merged {
+                        added.push(key);
+                        delta.added.push(spec);
+                    }
+                }
             }
         }
 

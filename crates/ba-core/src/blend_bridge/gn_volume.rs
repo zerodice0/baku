@@ -1236,14 +1236,16 @@ pub(in crate::blend_bridge::eval) fn grid_to_mesh(
     let (positions,corner_verts,face_offsets) = adapt_surface(
         positions,corner_verts,face_offsets,&coords,grid,&is_inside,adaptivity,budget,
     )?;
-    let mut mesh = ba_blend::mesh::Mesh { corner_verts, face_offsets, ..Default::default() };
+    let mut mesh = ba_blend::mesh::Mesh {
+        corner_verts: corner_verts.into(), face_offsets: face_offsets.into(), ..Default::default()
+    };
     super::super::stack_geometry::calc_edges(&mut mesh)?;
     let mut geo = Geo {
         positions,
-        edges: mesh.edges.into(),
-        corner_verts: mesh.corner_verts.into(),
-        corner_edges: mesh.corner_edges.into(),
-        face_offsets: mesh.face_offsets.into(),
+        edges: mesh.edges.shared_vec().map(Into::into).unwrap_or_default(),
+        corner_verts: mesh.corner_verts.shared_vec().map(Into::into).unwrap_or_default(),
+        corner_edges: mesh.corner_edges.shared_vec().map(Into::into).unwrap_or_default(),
+        face_offsets: mesh.face_offsets.shared_vec().map(Into::into).unwrap_or_default(),
         materials: vec![0],
         complete: true,
         ..Geo::default()

@@ -478,7 +478,7 @@ impl NativeEngine {
         let points = if from_mix && existing_key_old != 0 {
             self.mesh_shape_key_mix(object, mesh_h)?
         } else {
-            self.mesh_read(mesh_h)?.positions
+            self.mesh_read(mesh_h)?.positions.into_vec()
         };
         let endian = self.document().header().endian;
         let raw_bytes = write_f32_bytes(endian, points.as_flattened());
@@ -659,7 +659,7 @@ impl NativeEngine {
         if ob.int("shapeflag") & 1 != 0 && let Some(block) = shape.blocks.get_mut(active) {
             return Ok(std::mem::take(&mut block.positions));
         }
-        let Some(basis) = shape.blocks.get(shape.basis) else { return Ok(self.mesh_read(mesh)?.positions); };
+            let Some(basis) = shape.blocks.get(shape.basis) else { return Ok(self.mesh_read(mesh)?.positions.into_vec()); };
         if !shape.relative {
             let coefficients=ba_anim::shape::coefficients(&shape,&[],shape.time)?;
             let mut points=vec![[0.;3];basis.positions.len()];

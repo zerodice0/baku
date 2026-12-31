@@ -644,7 +644,7 @@ fn remove_mesh_slot_edit(edit: &mut Edit, mesh_id: u64, index: usize) -> Result<
     let mut indices = if is_mesh {
         edit.file.mesh(mesh_id)?.material_indices
     } else {
-        Vec::new()
+        Default::default()
     };
     if !indices.is_empty() {
         let removed = i32::try_from(index).map_err(|_| index_error("slot index too large"))?;

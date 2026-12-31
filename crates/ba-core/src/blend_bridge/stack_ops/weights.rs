@@ -94,10 +94,11 @@ fn update(
         (0., 1.)
     };
     let mut result = mesh.clone();
-    result.weights.resize(mesh.positions.len(), Vec::new());
-    for (i, w) in values {
+    let mut values = values.into_iter().peekable();
+    result.weights = result.weights.edited_rows(mesh.positions.len(), |i, row| {
+        let Some((index, w)) = values.next_if(|v| v.0 == i) else { return };
+        debug_assert_eq!(index, i);
         let w = ((w - min) * inv).clamp(0., 1.);
-        let row = &mut result.weights[i];
         if let Some(slot) = row.iter().position(|&(g, _)| g == options.group) {
             if options.remove.is_some_and(|threshold| w <= threshold) {
                 row.remove(slot);
@@ -107,7 +108,7 @@ fn update(
         } else if options.add.is_some_and(|threshold| w >= threshold) {
             row.push((options.group, w));
         }
-    }
+    });
     Ok(result)
 }
 
@@ -136,7 +137,7 @@ pub(super) fn edit(
     charge(budget, mesh.positions.len())?;
     let flags = raw.int("edit_flags");
     let default = raw.float("default_weight");
-    if flags & 8 == 0 && mesh.weights.iter().all(Vec::is_empty) {
+    if flags & 8 == 0 && !mesh.weights.has_entries() {
         return Ok(mesh.clone());
     }
     let options = Update {

@@ -435,8 +435,9 @@ impl HandlerRegistry {
             }
             let value = handler(&mut ctx, &clean_params)?;
             // script.run validates before committing its document and file
-            // journal; nested command calls share that outer boundary.
-            if scope.outermost() && !script
+            // journal. Saving writes authored data, not evaluated meshes: its
+            // path and packing edits must not lower the scene after the rename.
+            if scope.outermost() && !script && cmd != "session.save"
                 && let Some(before) = &before
                 && let Err(error) = ctx.engine.validate_command_edits(before)
             {
@@ -471,14 +472,14 @@ impl HandlerRegistry {
                     "session.open" => ctx.state.inputs.refresh(ctx.engine),
                     "session.reset" | "snapshot.restore" => ctx.state.inputs.rebase(ctx.engine),
                     "asset.load" | "asset.import" => ctx.state.inputs.imported(ctx.engine),
-                    "script.run" => {
+                    "script.run" | "session.save" => {
                         if let Some(before) = &before {
                             ctx.state.inputs.refresh_after(ctx.engine, before)
                         } else {
                             ctx.state.inputs.refresh(ctx.engine)
                         }
                     }
-                    "session.save" | "bake.physics" | "bake.maps" | "bake.cycles" | "bake.snow" => {
+                    "bake.physics" | "bake.maps" | "bake.cycles" | "bake.snow" => {
                         ctx.state.inputs.refresh(ctx.engine)
                     }
                     _ => Ok(()),

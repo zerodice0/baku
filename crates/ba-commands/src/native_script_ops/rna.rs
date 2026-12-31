@@ -127,7 +127,18 @@ fn step_vm<'a>(
     cx: &mut HostCtx<'a>,
     f: impl FnOnce(&mut HostCtx<'a>, &mut Run<'_>) -> Rna<Val<'a>>,
 ) -> Result<Val<'a>, Val<'a>> {
+    step_vm_publish(cx, None, f)
+}
+
+fn step_vm_publish<'a>(
+    cx: &mut HostCtx<'a>,
+    boundary: Option<super::host::Boundary<'_>>,
+    f: impl FnOnce(&mut HostCtx<'a>, &mut Run<'_>) -> Rna<Val<'a>>,
+) -> Result<Val<'a>, Val<'a>> {
     with_run(|run| {
+        if let Some(boundary) = boundary {
+            super::host::publish(run, boundary).map_err(|error| cx.error(&error.message))?;
+        }
         if run.cancelled() {
             return Err(cx.error("script.run cancelled"));
         }
@@ -156,10 +167,17 @@ fn object_name<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<
 }
 
 fn object_type<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'a>> {
-    step_vm(cx, |cx, run| {
-        let handle = run.refs.record(vm_number(&args, 0)?)?;
+    read_object_type(cx, args.get(0))
+}
+
+fn read_object_type<'a>(cx: &mut HostCtx<'a>, id: Val<'a>) -> Result<Val<'a>, Val<'a>> {
+    step_vm_publish(cx, Some(super::host::Boundary::Document), |cx, run| {
+        let id = id.as_f64().ok_or_else(|| ShimError::rna_type("expected a number as argument 1"))?;
+        let handle = run.refs.record(id)?;
         let value = run.engine.value(handle).map_err(|error| at(run, &RnaRef::Record(handle), "type", error))?;
-        Ok(cx.string(ba_blend::scene::ObjectType::from_raw(value.int("type") as i16).as_str()))
+        let raw = run.refs.object_layout(value).object_type
+            .map_or_else(|| value.int("type") as i16, |pos| value.uint_at(pos, 2) as i16);
+        Ok(cx.string(ba_blend::scene::ObjectType::from_raw(raw).as_str()))
     })
 }
 
@@ -177,12 +195,32 @@ fn object_data<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<
 }
 
 fn object_location<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'a>> {
-    step_vm(cx, |cx, run| {
-        let handle = run.refs.record(vm_number(&args, 0)?)?;
-        let index = args.get(1).as_f64().unwrap_or(-1.) as i32;
-        let at = |e| at(run, &RnaRef::Record(handle), "location", e);
-        let value = run.engine.value(handle).map_err(at)?;
+    read_object_location(cx, args.get(0), args.get(1).as_f64().unwrap_or(-1.) as i32, args.get(2))
+}
+
+fn read_object_location<'a>(
+    cx: &mut HostCtx<'a>, handle: Val<'a>, index: i32, template: Val<'a>,
+) -> Result<Val<'a>, Val<'a>> {
+    use super::host::Boundary;
+    let id = handle.as_f64();
+    let boundary = id.map_or(Boundary::Document, Boundary::ObjectLocation);
+    let value = step_vm_publish(cx, Some(boundary), |cx, run| {
+        let id = id.ok_or_else(|| ShimError::rna_type("expected a number as argument 1"))?;
+        let handle = run.refs.record(id)?;
+        let reference = RnaRef::Record(handle);
+        let value = run.engine.value(handle).map_err(|error| at(run, &reference, "location", error))?;
         let component = if index == -2 { 0 } else { index };
+        let layout = run.refs.object_layout(value);
+        if let Some(loc) = layout.location
+            && layout.animation.is_some_and(|pos| value.ptr_at(pos) == 0)
+        {
+            let read = |i| f32::from_bits(value.u32_at(loc + i * 4));
+            return Ok(match index {
+                -2 if read(0).is_finite() => Val::undefined(),
+                0..=2 => vm_float(read(index as usize)),
+                _ => cx.array(&[vm_float(read(0)), vm_float(read(1)), vm_float(read(2))]),
+            });
+        }
         if let Some(loc) = value.field("loc").filter(|_| {
             value.ptr("adt") == 0 || ((0..=2).contains(&component)
                 && run.keyframe_value_is_held(handle, "location", component)
@@ -195,14 +233,51 @@ fn object_location<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, 
                 _ => cx.array(&row.map(vm_float)),
             });
         }
-        let row = animated(run, handle, "location", run.engine.get_json(handle, "location").map_err(at)?);
+        let original = run.engine.get_json(handle, "location")
+            .map_err(|error| at(run, &reference, "location", error))?;
+        let row = animated(run, handle, "location", original);
         let row = row.as_array().ok_or_else(|| ShimError::value("Object.location is not a vector"))?;
         Ok(match index {
             -2 if row.first().is_some_and(Value::is_number) => Val::undefined(),
             0..=2 => row.get(index as usize).and_then(Value::as_f64).map_or(Val::null(), Val::num),
             _ => cx.array(&row.iter().map(|v| v.as_f64().map_or(Val::null(), Val::num)).collect::<Vec<_>>()),
         })
-    })
+    })?;
+    if value.is_undefined() && !template.is_undefined() {
+        return cx.clone_with_number(template, "__o", id.unwrap());
+    }
+    Ok(value)
+}
+
+const OBJECT_GETTERS: u32 = u32::MAX;
+
+fn object_get<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'a>> {
+    if args.get(1).as_bool() == Some(false) {
+        match cx.with_str(args.get(0), |key| match key {
+            "location" => 1,
+            "type" => 2,
+            _ => 0,
+        }) {
+            Some(1) => {
+                if let Some(template) = cx.weak_object(OBJECT_GETTERS, 1) {
+                    let handle = cx.get(args.this(), "__h")?;
+                    return read_object_location(cx, handle, -2, template);
+                }
+            }
+            Some(2) => {
+                let handle = cx.get(args.this(), "__h")?;
+                return read_object_type(cx, handle);
+            }
+            _ => {}
+        }
+    }
+    let fallback = cx.weak_object(OBJECT_GETTERS, 0).ok_or_else(|| cx.error("missing Object RNA getter"))?;
+    cx.call(fallback, args.this(), &[args.get(0), args.get(1)])
+}
+
+fn location_component<'a, const INDEX: i32>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'a>> {
+    let handle = cx.get(args.this(), "__o")?;
+    read_object_location(cx, handle, INDEX, Val::undefined())
 }
 
 fn object_matrix_world<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'a>> {
@@ -1354,20 +1429,20 @@ fn items<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'a>> {
         let refs = &mut run.refs;
         let encode = |refs: &mut Refs, handle, object| {
             let id = refs.intern_known(RnaRef::Record(handle), if object { "Object" } else { "" });
-            Val::num(if object { id + REF_TAG } else { id })
+            if object { id + REF_TAG } else { id }
         };
-        let values: Vec<_> = if let RnaRef::Ids(kind) = reference {
+        let values = if let RnaRef::Ids(kind) = reference {
             let items = RnaRef::map_ids(run.engine, kind, |handle, value| {
                 (handle, typed && kind == Kind::Object && value.ty() == "Object")
             });
             refs.reserve_records(items.len());
-            items.into_iter().map(|(handle, object)| encode(refs, handle, object)).collect()
+            cx.number_array(items.into_iter().map(|(handle, object)| encode(refs, handle, object)))
         } else {
             let object_list = typed && matches!(&reference, RnaRef::Children(_, name) if matches!(name.as_str(), "objects" | "all_objects"));
             let document = run.engine.document();
             let items = reference.items(run.engine)?;
             refs.reserve_records(items.len());
-            items.into_iter().map(|handle| {
+            cx.number_array(items.into_iter().map(|handle| {
                 // Collection traversal already checked the handle's lifetime.
                 let object = object_list && handle.old() == handle.owner()
                     && document.id_block_meta(handle.old()).is_some_and(|block| {
@@ -1375,9 +1450,9 @@ fn items<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'a>> {
                             .is_some_and(|record| record.name == "Object" && block.len >= record.size)
                     });
                 encode(refs, handle, object)
-            }).collect()
+            }))
         };
-        Ok(cx.array(&values))
+        Ok(values)
     })
 }
 
@@ -2946,6 +3021,45 @@ fn host_items<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'
     cx.host_items_with_delete(args.get(0), args.get(1), args.get(2), args.get(3))
 }
 
+fn cached_wrapper<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'a>> {
+    let namespace = vm_number(&args, 0).map_err(|error| cx.type_error(&error.message))? as u32;
+    let key = vm_number(&args, 1).map_err(|error| cx.type_error(&error.message))? as u32;
+    let value = args.get(2);
+    if value.is_undefined() {
+        return Ok(cx.weak_object(namespace, key).unwrap_or_else(Val::undefined));
+    }
+    cx.intern_weak_object(namespace, key, value);
+    Ok(value)
+}
+
+fn typed_wrapper<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'a>> {
+    let handle = vm_number(&args, 0).map_err(|error| cx.type_error(&error.message))?;
+    wrap_typed(cx, handle, args.get(1))
+}
+
+fn wrap_typed<'a>(cx: &mut HostCtx<'a>, handle: f64, template: Val<'a>) -> Result<Val<'a>, Val<'a>> {
+    if let Some(value) = cx.weak_object(0, handle as u32) {
+        return Ok(value);
+    }
+    let value = cx.clone_with_number(template, "__h", handle)?;
+    cx.intern_weak_object(0, handle as u32, value);
+    Ok(value)
+}
+
+fn next_object<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'a>> {
+    let items = args.get(0);
+    let index = vm_number(&args, 1).map_err(|error| cx.type_error(&error.message))? as u32;
+    if cx.array_len(items).is_none_or(|len| index as usize >= len) {
+        return Ok(cx.iterator_result(Val::undefined(), true));
+    }
+    let item = cx.get_index(items, index)?;
+    let value = match item.as_f64() {
+        Some(h) if (REF_TAG..2. * REF_TAG).contains(&h) => wrap_typed(cx, h - REF_TAG, args.get(2))?,
+        _ => cx.call(args.get(3), Val::undefined(), &[item])?,
+    };
+    Ok(cx.iterator_result(value, false))
+}
+
 fn global_get<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'a>> {
     let name = name_arg(cx, &args)?;
     cx.get_global(&name)
@@ -3472,6 +3586,9 @@ pub(super) fn functions() -> HostValue {
     let direct: &[(&str, Direct)] = &[
         ("cvforeach", curves_foreach),
         ("hi", host_items),
+        ("cached", cached_wrapper),
+        ("typed", typed_wrapper),
+        ("nextObject", next_object),
         ("global", global_set),
         ("gget", global_get),
         ("gset", global_set),
@@ -3480,6 +3597,10 @@ pub(super) fn functions() -> HostValue {
         ("obtype", object_type),
         ("obdata", object_data),
         ("obloc", object_location),
+        ("obget", object_get),
+        ("locx", location_component::<0>),
+        ("locy", location_component::<1>),
+        ("locz", location_component::<2>),
         ("obmat", object_matrix_world),
         ("key", item_named),
         ("intProperty", int_property),
@@ -3554,9 +3675,8 @@ pub(super) fn functions() -> HostValue {
             // `new Vector(...)` makes one as `Vector(...)` does.
             let function = match name {
                 // Scalar accessors publish their pending edits when switching targets.
-                "hi" | "Vector" | "global" | "gget" | "gset" | "meshFloatValue" | "vco"
-                | "intProperty" | "plainFloat" => host::pure_direct(f),
-                "obloc" => host::direct_location(f),
+                "hi" | "cached" | "typed" | "nextObject" | "Vector" | "global" | "gget" | "gset" | "meshFloatValue" | "vco"
+                | "intProperty" | "plainFloat" | "obloc" | "obtype" | "obget" | "locx" | "locy" | "locz" => host::pure_direct(f),
                 _ => host::direct(f),
             };
             let function = if name == "Vector" {

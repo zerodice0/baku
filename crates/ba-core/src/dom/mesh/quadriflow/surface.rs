@@ -201,7 +201,7 @@ impl CutMesh {
 
 pub(super) fn bisect(input:&Mesh,axes:u8)->(Vec<[f32;3]>,Vec<i32>,Vec<i32>){
     let mut mesh=CutMesh{
-        points:input.positions.clone(),edges:input.edges.clone(),
+        points:input.positions.to_vec(),edges:input.edges.to_vec(),
         faces:input.face_offsets.windows(2).map(|f|input.corner_verts[f[0] as usize..f[1] as usize].to_vec()).collect(),
     };
     for axis in 0..3{if axes&(1<<axis)!=0{mesh.bisect(axis);}}

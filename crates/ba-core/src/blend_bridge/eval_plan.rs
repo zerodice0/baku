@@ -2276,7 +2276,7 @@ pub(super) fn lower_frame_incremental(
                 };
                 match res {
                     Ok(positions) => {
-                        mesh.positions = positions;
+                        mesh.positions = positions.into();
                         mesh.normals.clear();
                         mesh.custom_normals = None;
                     }
@@ -2912,20 +2912,14 @@ impl BlendHashes {
         }
         // A newly opened file has no digest yet. Fill them on the worker
         // pool; the ordered pass below then only combines them.
-        if cached.0.is_empty() {
-            use rayon::prelude::*;
-            let mut owners = Vec::new();
-            blend.visit_file_owners(|owner, group| {
-                if !is_scene_meta(&owner) && let Some(revision) = tracked_revision(&owner) {
-                    owners.push((owner, revision, group.collect::<Vec<_>>()));
-                }
-            });
-            let digests: Vec<_> = owners.into_par_iter().map(|(owner, revision, group)| {
-                (owner.old, owner_digest(owner, is_patchable(&owner), revision, group.into_iter()))
-            }).collect();
-            for (old, digest) in digests {
-                cached.0.entry(old).or_insert(digest);
-            }
+        if cached.0.is_empty()
+            && let Some(digests) = blend.par_filter_map_file_owners(|owner, group| {
+                if is_scene_meta(&owner) { return None; }
+                let revision = tracked_revision(&owner)?;
+                Some((owner.old, owner_digest(owner, is_patchable(&owner), revision, group)))
+            })
+        {
+            cached.0.extend(digests);
         }
 
         let block_count = blend.visit_file_owners(|owner, group| {

@@ -142,7 +142,7 @@ fn compact_mapped(
 ) -> Result<(Mesh,Remap)> {
     let mut map = Remap { bmesh: true, ..Default::default() };
     let mut out = Mesh {
-        face_offsets: vec![0],
+        face_offsets: vec![0].into(),
         ..Default::default()
     };
     let mut point = vec![-1; positions.len()];
@@ -303,6 +303,7 @@ fn collapse(
     for layer in source.layers.iter_mut().filter(|layer| layer.domain == MeshDomain::Point) {
         *layer = layer.collapse(&result.steps);
     }
+    let mut edited_weights = std::collections::HashMap::<usize, Vec<(u32, f32)>>::new();
     for (u, v, t) in result.steps {
         for layer in source
             .colors
@@ -330,19 +331,21 @@ fn collapse(
             }
         }
         if !source.weights.is_empty() {
-            let (u_weights, v_weights) = (source.weights[u].clone(), &source.weights[v]);
+            let row = |i| edited_weights.get(&i).map_or(&source.weights[i], Vec::as_slice);
             let mut weights = BTreeMap::<_, f32>::new();
-            for (g, w) in u_weights {
+            for &(g, w) in row(u) {
                 *weights.entry(g).or_default() += w * (1. - t);
             }
-            for &(g, w) in v_weights {
+            for &(g, w) in row(v) {
                 *weights.entry(g).or_default() += w * t;
             }
-            source.weights[u] = weights
-                .into_iter()
-                .map(|(g, w)| (g, w.clamp(0., 1.)))
-                .collect();
+            edited_weights.insert(u, weights.into_iter()
+                .map(|(g, w)| (g, w.clamp(0., 1.))).collect());
         }
+    }
+    if !edited_weights.is_empty() {
+        source.weights = source.weights.iter().enumerate()
+            .map(|(i, row)| edited_weights.get(&i).map_or(row, Vec::as_slice)).collect();
     }
     compact(
         &source,
@@ -368,7 +371,7 @@ mod tests {
                 [-1., 1., -1.],
                 [-1., -1., 1.],
                 [-1., -1., -1.],
-            ],
+            ].into(),
             edges: vec![
                 [5, 7],
                 [1, 5],
@@ -382,11 +385,11 @@ mod tests {
                 [6, 4],
                 [4, 0],
                 [3, 1],
-            ],
-            face_offsets: vec![0, 4, 8, 12, 16, 20, 24],
+            ].into(),
+            face_offsets: vec![0, 4, 8, 12, 16, 20, 24].into(),
             corner_verts: vec![
                 0, 4, 6, 2, 3, 2, 6, 7, 7, 6, 4, 5, 5, 1, 3, 7, 1, 0, 2, 3, 5, 4, 0, 1,
-            ],
+            ].into(),
             ..Default::default()
         };
         super::super::stack_geometry::edges(&mut cube).unwrap();

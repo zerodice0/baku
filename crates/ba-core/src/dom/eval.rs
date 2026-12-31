@@ -521,6 +521,29 @@ fn undeformed_mesh(value: ba_blend::Value<'_>, mesh: ba_blend::Value<'_>) -> boo
 }
 
 impl NativeEngine {
+    /// The only lowering diagnostics surfaced in the open response concern
+    /// saved mesh caches. Other diagnostics belong to their first consumer.
+    pub fn mesh_cache_open_warnings(&self, warnings: &mut Vec<String>) {
+        let doc = &self.doc;
+        let objects = doc.blend().ids("OB").filter(|o| {
+            o.list("modifiers").any(|m| matches!(
+                m.ty(), "MeshCacheModifierData" | "MeshSeqCacheModifierData"
+            ))
+        }).map(|o| o.old());
+        let mut objects = objects.peekable();
+        if objects.peek().is_none() {
+            return;
+        }
+        if let Ok(sampled) = doc.sampled_blend() {
+            let actions = doc.eval_cache.actions(sampled);
+            let frame = blend_bridge::PolygonFrame::new(
+                sampled.clone_shared(), &doc.path, doc.file.namespace(),
+                Some((actions.actions.as_slice(), actions.stacks.as_ref())), None,
+            );
+            frame.mesh_cache_warnings(objects, &doc.eval_cache, warnings);
+        }
+    }
+
     /// Borrow validated authored streams when this object needs no deformed cage.
     pub fn object_authored_mesh_columns(
         &self, object: Handle, evaluated: bool,
@@ -552,12 +575,26 @@ impl NativeEngine {
         Ok(super::AuthoredMeshColumns::new(mesh).map(|columns| (mesh, columns)))
     }
 
+    pub(super) fn vertex_parent_transform(
+        &self, child: ba_blend::Value<'_>, parent: Handle, world: glam::Mat4,
+    ) -> Result<Option<glam::Mat4>> {
+        let mesh = if self.value(parent)?.int("type") == 1 {
+            self.object_polygon_columns(parent, true, &mut Vec::new(), None)?
+        } else {
+            None
+        };
+        Ok(blend_bridge::vertex_parent_world_read(child, world, mesh.as_ref().map(|read| read.mesh.as_ref())))
+    }
+
     /// Use the graph's already evaluated, topology-preserving armature stream.
     /// Other modifiers, different viewport settings, and file-dependent inputs
     /// must go through the polygon evaluator instead.
     pub fn object_skin_snapshot(
         &self, object: Handle,
     ) -> Result<Option<(Arc<Snapshot>, Id)>> {
+        if self.doc.dirty && self.doc.lazy.flushed.get().is_none() {
+            return Ok(None);
+        }
         let value = self.value(object)?;
         if value.int("type") != 1 || value.ptr("id.lib") != 0 {
             return Ok(None);
@@ -745,23 +782,21 @@ impl NativeEngine {
                     )));
                 }
                 let prepare = || -> Result<_> {
-                    let materialized = self.doc.with_materialized_studio_edits()?;
-                    let doc = materialized.as_ref().unwrap_or(&self.doc);
-                    let authored = doc.blend();
-                    let owners = doc.eval_cache.adt_owners_for_rev(doc.plan_rev);
-                    let actions = doc.eval_cache.actions_for_rev(doc.plan_rev);
-                    let actions = actions.as_ref().map(|(a, s)| (a.as_slice(), s.as_ref()));
-                    let patched = compute_channel_patches_blend(authored, owners.as_deref(), Some(&doc.driver_state), actions)?;
-                    let programs = patched.is_none().then_some((doc.plan_rev, doc.eval_cache.as_ref()));
-                    let file = patched.unwrap_or_else(|| authored.clone_shared())
-                        .with_evaluation(ba_blend::scene::InstanceMode::Viewport);
-                    Ok(blend_bridge::PolygonFrame::new(file, &doc.path, self.doc.file.namespace(), actions, programs))
+                    let doc = &self.doc;
+                    let sampled = doc.sampled_blend()?;
+                    let actions = doc.eval_cache.actions(sampled);
+                    let programs = std::ptr::eq(sampled, doc.blend()).then_some((doc.plan_rev, doc.eval_cache.as_ref()));
+                    let file = sampled.clone_shared().with_evaluation(ba_blend::scene::InstanceMode::Viewport);
+                    Ok(blend_bridge::PolygonFrame::new(
+                        file, &doc.path, doc.file.namespace(), Some((actions.actions.as_slice(), actions.stacks.as_ref())), programs,
+                    ))
                 };
                 let lazy = &self.doc.lazy;
                 let prepared;
                 let independent = !*lazy.polygon_path_dependent.get_or_init(|| blend_bridge::polygon_path_dependent(self.document()));
-                let frame = if !independent {
-                    // A file cache can change with no authored edit.
+                let frame = if self.document().ids("LI").next().is_some() {
+                    // Only linked material preparation reads disk here;
+                    // caches and dependent geometry are sampled per request.
                     prepared = prepare()?;
                     &prepared
                 } else if let Some(frame) = lazy.polygon_frame.get() {
@@ -2602,6 +2637,40 @@ mod tests {
     }
 
     #[test]
+    fn authored_open_samples_matrices_and_one_mesh_before_full_lowering() -> Result<()> {
+        use crate::dom::{Document, Kind};
+
+        let mut setup = NativeEngine::from_bytes(&ResetSpec { factory: true, ..Default::default() }.encode()?)?;
+        let cube = setup.find(Kind::Object, "Cube")?;
+        setup.defer_edit_no_flush(|e| {
+            e.create_modifier(cube, "SUBSURF", "Sub")?;
+            let parent = e.create_object("Parent", None)?;
+            e.set_vec(parent, "location", &[3., 5., 7.])?;
+            e.set_ptr(cube, "parent", Some(parent))
+        })?;
+        let bytes = setup.exact_save().to_vec();
+        let doc = Document::parse_input(None, Default::default(), None, None, None, None, true, || {
+            Ok(ba_blend::Blend::from_reader(bytes.as_slice(), usize::MAX)?)
+        })?;
+        let mut engine = NativeEngine::from_document(doc);
+        let cube = engine.find(Kind::Object, "Cube")?;
+        let ((world, mesh), counts) = count_eval(|| {
+            let world = engine.object_world_matrix(cube)?;
+            let mesh = engine.object_polygon_columns(cube, true, &mut Vec::new(), None)?.unwrap();
+            Ok((world, mesh))
+        })?;
+        assert_eq!(counts.full_lowers, 0);
+        assert_eq!(&world[12..15], &[3., 5., 7.]);
+        assert!(!mesh.mesh.positions.is_empty());
+        assert!(engine.has_deferred_eval());
+        engine.flush_deferred_eval()?;
+        let eager = NativeEngine::from_bytes(&bytes)?;
+        assert_eq!(world, engine.object_world_matrix(cube)?);
+        assert_eq!(engine.snapshot().root(), eager.snapshot().root());
+        Ok(())
+    }
+
+    #[test]
     fn pending_matrix_reads_match_the_published_translation() -> Result<()> {
         let bytes = ResetSpec { factory: true, ..Default::default() }.encode()?;
         drop(NativeEngine::from_bytes(&bytes)?);
@@ -3590,7 +3659,7 @@ mod tests {
         let mut engine = NativeEngine::from_bytes(&ResetSpec { factory: true, ..Default::default() }.encode()?)?;
         let cube = engine.find(Kind::Object, "Cube")?;
         let positions = |engine: &NativeEngine, object| -> Result<Vec<[f32; 3]>> {
-            Ok(engine.evaluated_polygon_mesh(object, &mut Vec::new())?.unwrap().positions)
+            Ok(engine.evaluated_polygon_mesh(object, &mut Vec::new())?.unwrap().positions.into_vec())
         };
         let subdivision = engine.create_modifier(cube, "SUBSURF", "Sub")?;
         engine.set_json(subdivision, "levels", json!(1))?;
@@ -3610,14 +3679,14 @@ mod tests {
 
         let original = engine.mesh_read(cube)?;
         let mut geometry = MeshGeometry {
-            positions: original.positions,
-            edges: original.edges,
-            face_offsets: original.face_offsets,
-            corner_verts: original.corner_verts,
+            positions: original.positions.into_vec(),
+            edges: original.edges.into_vec(),
+            face_offsets: original.face_offsets.into_vec(),
+            corner_verts: original.corner_verts.into_vec(),
             uvs: original.uvs.to_vec(),
-            material_indices: original.material_indices,
-            sharp_face: original.sharp_face,
-            sharp_edge: original.sharp_edge,
+            material_indices: original.material_indices.into_vec(),
+            sharp_face: original.sharp_face.into_vec(),
+            sharp_edge: original.sharp_edge.into_vec(),
         };
         geometry.positions[0][2] += 0.5;
         engine.mesh_replace(cube, &geometry)?;

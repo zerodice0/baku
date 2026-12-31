@@ -1029,8 +1029,7 @@ fn duplicate_overrides(file: &Blend<'_>) -> Vec<(u64, u64, &'static str)> {
 }
 
 /// What a reopen loses from library override data and unresolved libraries.
-fn reopen_losses(engine: &NativeEngine, payload: &Map<String, Json>) -> Result<String> {
-    let limit = payload.get("limit").and_then(Json::as_u64).unwrap_or(3) as usize;
+pub(super) fn reopen_losses(engine: &NativeEngine, limit: usize) -> Json {
     let file = engine.document();
     let document_path = engine.file_path();
     let mut out = Map::new();
@@ -1174,17 +1173,17 @@ fn reopen_losses(engine: &NativeEngine, payload: &Map<String, Json>) -> Result<S
     }
 
     let mut used_libraries: HashSet<u64> = HashSet::new();
-    let mut codes: Vec<String> = Vec::new();
+    let mut codes = Vec::new();
     for block in file.blocks() {
         if block.code == *b"DATA" || block.code[2..] != [0, 0] {
             continue;
         }
-        let code = String::from_utf8_lossy(&block.code[..2]).into_owned();
-        if !codes.contains(&code) {
-            codes.push(code);
+        let code = [block.code[0], block.code[1]];
+        if codes.contains(&code) {
+            continue;
         }
-    }
-    for code in codes {
+        codes.push(code);
+        let code = String::from_utf8_lossy(&code);
         for value in file.ids(&code) {
             let (lib, users) = if value.ty() == "ID" {
                 (value.ptr("lib"), value.int("us"))
@@ -1229,7 +1228,7 @@ fn reopen_losses(engine: &NativeEngine, payload: &Map<String, Json>) -> Result<S
         );
     }
 
-    Ok(Json::Object(out).to_string())
+    Json::Object(out)
 }
 
 fn plural_name_singular(plural: &str) -> &'static str {
@@ -1650,7 +1649,7 @@ impl NativeEngine {
             "list" => list_library(self, &payload, &mut read, &mut project),
             "previews" => library_previews(self, &payload, &mut read),
             "load" => load_library(self, &payload, &mut read, &mut project),
-            "reopen_losses" => reopen_losses(self, &payload),
+            "reopen_losses" => Ok(reopen_losses(self, payload.get("limit").and_then(Json::as_u64).unwrap_or(3) as usize).to_string()),
             other => Err(ShimError::invalid(format!("Unknown library op: {other}"))),
         }
     }

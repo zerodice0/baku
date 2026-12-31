@@ -2,7 +2,7 @@
 //! these traversal rules decide which pointers count and with what multiplicity.
 
 use ba_blend::{Blend, Value};
-use std::{collections::{HashMap, HashSet}, sync::OnceLock};
+use std::{collections::{HashMap, HashSet}, sync::{OnceLock, atomic::{AtomicU64, Ordering}}};
 
 const ID_FLAG_FAKEUSER: i64 = 1 << 9;
 
@@ -12,11 +12,29 @@ const ID_FLAG_FAKEUSER: i64 = 1 << 9;
 pub(super) struct UserCounts {
     first: OnceLock<(u64, i64)>,
     bulk: OnceLock<HashMap<u64, i64>>,
+    save_graph_revision: OnceLock<u64>,
+}
+
+impl super::NativeEngine {
+    /// The exact-user cache and the save graph count different references but
+    /// have the same invalidation boundary: only frame metadata, proven
+    /// transform edits and ID names leave both graphs unchanged.
+    pub fn save_graph_revision(&self) -> Option<u64> {
+        if self.frame_eval_active || self.doc.tracking_result().is_some() {
+            return None;
+        }
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Some(*self.doc.users_cache.save_graph_revision.get_or_init(|| NEXT.fetch_add(1, Ordering::Relaxed)))
+    }
 }
 
 impl UserCounts {
     pub(super) fn is_empty(&self) -> bool {
         self.first.get().is_none() && self.bulk.get().is_none()
+    }
+
+    pub(super) fn is_pristine(&self) -> bool {
+        self.is_empty() && self.save_graph_revision.get().is_none()
     }
 
     fn cached(&self, old: u64) -> Option<i64> {

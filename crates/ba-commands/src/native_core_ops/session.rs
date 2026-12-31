@@ -7,6 +7,7 @@ mod source;
 mod unused;
 
 pub use open::{TextScriptRunner, open_request, set_text_script_runner};
+pub(crate) use save::SavePlanCache;
 
 use super::support::{bool_param, i64_param, invalid_state, round, shim, validation};
 use super::{NativeCommandContext, NativeRegistry};
@@ -129,7 +130,7 @@ pub fn saved_file_state(path: &str) -> Option<Value> {
 }
 
 /// The scene's camera objects by name: the cameras the content digest may hash on their own.
-fn camera_names(engine: &NativeEngine) -> Vec<String> {
+pub(super) fn camera_names(engine: &NativeEngine) -> Vec<String> {
     use ba_blend::scene::ObjectType;
     engine.document().ids("OB")
         .filter(|object| ObjectType::from_raw(object.int("type") as i16) == ObjectType::Camera)
@@ -334,6 +335,7 @@ pub fn capture_status_snapshot(
     config: &BaConfig,
     registered_commands: &[String],
     cached_entities: Option<u64>,
+    include_gpu: bool,
 ) -> (Value, u64) {
     let entities = cached_entities.unwrap_or_else(|| {
         engine.active_scene().ok()
@@ -348,7 +350,7 @@ pub fn capture_status_snapshot(
         "libbaku_loaded": false,
         "uptime_s": round(state.started_at.elapsed().as_secs_f64(), 3),
         "idle_seconds": crate::handlers::session::idle_seconds(),
-        "gpu": gpu_state(engine, config),
+        "gpu": if include_gpu { gpu_state(engine, config) } else { Value::Null },
         "command_count": state.command_count,
         "producer_generation": state.producer_generation,
         "scene": active_scene_name(engine),
@@ -362,14 +364,16 @@ pub fn capture_status_snapshot(
         "build": build_info(),
         "entities": entities,
     });
-    if let Some(cache) = crate::handlers::session::cache_fallback() {
-        info["gpu"]["cache_fallback"] = cache.clone();
+    if include_gpu {
+        if let Some(cache) = crate::handlers::session::cache_fallback() {
+            info["gpu"]["cache_fallback"] = cache.clone();
+        }
+        if let Some(error) = state.inputs.inspection_error() {
+            info["gpu"]["input_error"] = json!(error);
+        }
     }
     if state.access.read_only {
         info["read_only"] = json!(true);
-    }
-    if let Some(error) = state.inputs.inspection_error() {
-        info["gpu"]["input_error"] = json!(error);
     }
     if let Some(fs) = crate::handlers::session::runtime_fs() {
         info["runtime_fs"] = json!(fs);

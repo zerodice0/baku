@@ -154,7 +154,7 @@ impl Multires {
             )?;
         }
         if let (Some(grid), Some(positions)) = (grid, limit_positions) {
-            grid.displacement = Some(SculptDisplacementFrame { positions, tangents });
+            grid.displacement = Some(SculptDisplacementFrame { positions: positions.into_vec(), tangents });
         }
         subdivision::restore_loop_order(source, level, &mut output);
         if level == 1 {
@@ -493,8 +493,8 @@ fn unsubdivide(mesh: &Mesh) -> Option<(Mesh, Vec<(usize, usize)>, [Vec<usize>; 4
         groups[group].push(f);
     }
     let mut base = Mesh { old: mesh.old, name: mesh.name.clone(), positions: point_map.iter().map(|&i| mesh.positions[i]).collect(),
-        face_offsets: vec![0], vertex_groups: mesh.vertex_groups.clone(), ..Default::default() };
-    if mesh.weights.len() == n { base.weights = point_map.iter().map(|&i| mesh.weights[i].clone()).collect(); }
+        face_offsets: vec![0].into(), vertex_groups: mesh.vertex_groups.clone(), ..Default::default() };
+    if mesh.weights.len() == n { base.weights = point_map.iter().map(|&i| &mesh.weights[i]).collect(); }
     if mesh.crease_vertices.len() == n { base.crease_vertices = point_map.iter().map(|&i| mesh.crease_vertices[i]).collect(); }
     let mut corners = Vec::with_capacity(faces.len());
     let mut face_map = Vec::with_capacity(groups.len());
@@ -542,10 +542,10 @@ fn unsubdivide(mesh: &Mesh) -> Option<(Mesh, Vec<(usize, usize)>, [Vec<usize>; 4
         ba_blend::mesh::MeshDomain::Corner | ba_blend::mesh::MeshDomain::Other => &corner_map,
     };
     base.uvs = remap(&mesh.uvs, &corner_map).into();
-    base.sharp_edge = remap(&mesh.sharp_edge, &edge_map);
-    base.crease_edges = remap(&mesh.crease_edges, &edge_map);
-    base.sharp_face = remap(&mesh.sharp_face, &face_map);
-    base.material_indices = remap(&mesh.material_indices, &face_map);
+    base.sharp_edge = remap(&mesh.sharp_edge, &edge_map).into();
+    base.crease_edges = remap(&mesh.crease_edges, &edge_map).into();
+    base.sharp_face = remap(&mesh.sharp_face, &face_map).into();
+    base.material_indices = remap(&mesh.material_indices, &face_map).into();
     base.float2_attributes = mesh.float2_attributes.iter().cloned().map(|mut layer| {
         layer.values = remap(&layer.values, map(layer.domain)).into();
         layer
@@ -762,7 +762,7 @@ fn rebuild_level_one_edges(source: &Mesh, output: &mut Mesh) {
             sharp[2 * ei] = flag;
             sharp[2 * ei + 1] = flag;
         }
-        output.sharp_edge = sharp;
+        output.sharp_edge = sharp.into();
     }
     if output.layers.iter().any(|layer| layer.domain == ba_blend::mesh::MeshDomain::Edge) {
         let identity: Vec<usize> = (0..output.positions.len()).collect();
@@ -771,8 +771,8 @@ fn rebuild_level_one_edges(source: &Mesh, output: &mut Mesh) {
             *layer = layer.gather(&map);
         }
     }
-    output.edges = edges;
-    output.corner_edges = corner_edges;
+    output.edges = edges.into();
+    output.corner_edges = corner_edges.into();
 }
 
 #[cfg(test)]
@@ -781,13 +781,13 @@ mod tests {
 
     fn quad_mesh() -> Mesh {
         Mesh {
-            positions: vec![[0., 0., 0.], [1., 0., 0.], [1., 1., 0.], [0., 1., 0.]],
-            edges: vec![[0, 1], [1, 2], [2, 3], [3, 0]],
-            corner_verts: vec![0, 1, 2, 3],
-            corner_edges: vec![0, 1, 2, 3],
-            face_offsets: vec![0, 4],
-            material_indices: vec![0],
-            sharp_face: vec![false],
+            positions: vec![[0., 0., 0.], [1., 0., 0.], [1., 1., 0.], [0., 1., 0.]].into(),
+            edges: vec![[0, 1], [1, 2], [2, 3], [3, 0]].into(),
+            corner_verts: vec![0, 1, 2, 3].into(),
+            corner_edges: vec![0, 1, 2, 3].into(),
+            face_offsets: vec![0, 4].into(),
+            material_indices: vec![0].into(),
+            sharp_face: vec![false].into(),
             ..Mesh::default()
         }
     }

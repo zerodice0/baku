@@ -797,41 +797,17 @@ fn duplicate(
     } else {
         None
     };
-    let mut copies = std::collections::HashMap::with_capacity(objects.len());
-    let mut data_copies = std::collections::HashMap::new();
-    for &object in &objects {
-        let memberships = engine.object_collections(object)?;
-        let copy = engine.copy_id(object)?;
-        if !linked && let Some(data) = engine.ptr(object, "data")? {
-            let new_data = match data_copies.entry(data.old()) {
-                std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
-                std::collections::hash_map::Entry::Vacant(entry) => *entry.insert(engine.copy_id(data)?),
-            };
-            engine.set_ptr(copy, "data", Some(new_data))?;
-        }
-        for collection in memberships {
-            if engine.value(collection)?.ptr("id.lib") == 0 {
-                engine.link_object(collection, copy)?;
-            }
-        }
-        copies.insert(object.old(), copy);
-    }
-    for &object in &objects {
-        if let Some(parent) = engine.ptr(object, "parent")?
-            && let Some(&parent) = copies.get(&parent.old())
-        {
-            engine.set_ptr(copies[&object.old()], "parent", Some(parent))?;
-        }
-    }
+    let copies = engine.duplicate_objects(&objects, linked)?;
     if let Some((selected, active)) = previous {
         engine.select(&selected, active)?;
     } else {
-        let active = targets.active(engine).and_then(|object| copies.get(&object.old())).copied();
-        let selected: Vec<_> = objects.iter().map(|object| copies[&object.old()]).collect();
-        engine.select(&selected, active)?;
+        let active = targets.active(engine)
+            .and_then(|object| objects.iter().rposition(|source| source.old() == object.old()))
+            .map(|index| copies[index]);
+        engine.select(&copies, active)?;
     }
     if let Some(result) = result {
-        result.extend(objects.iter().map(|ob| copies[&ob.old()]));
+        result.extend(copies);
     }
     Ok("FINISHED")
 }

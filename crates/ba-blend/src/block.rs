@@ -24,6 +24,11 @@ impl Block {
     /// validating that the payload lies within `bytes`.
     pub fn parse(bytes: &[u8], offset: usize, header: Header) -> Result<Self> {
         header.validate()?;
+        Self::parse_indexed(bytes, offset, header)
+    }
+
+    /// The file header has already been validated.
+    pub(crate) fn parse_indexed(bytes: &[u8], offset: usize, header: Header) -> Result<Self> {
         let header_end = offset
             .checked_add(header.block_size())
             .ok_or(Error::Invalid("block header offset overflow"))?;
@@ -32,6 +37,18 @@ impl Block {
             .ok_or(Error::Invalid("truncated block header"))?;
 
         Self::from_fields(read_fields(head)?, header_end, bytes.len())
+    }
+
+    /// Capacity scan: no allocation or payload reads. The authoritative
+    /// parser still checks fields and reports errors in file order.
+    pub(crate) fn extent(bytes: &[u8], offset: usize) -> Option<([u8; 4], u64, usize)> {
+        let start = offset.checked_add(32)?;
+        let head = bytes.get(offset..start)?.first_chunk::<32>()?;
+        let (prefix, fields) = head.split_first_chunk::<8>()?;
+        let [old, len, _] = fields.as_chunks::<8>().0.first_chunk::<3>()?;
+        let len = usize::try_from(i64::from_le_bytes(*len)).ok()?;
+        let end = start.checked_add(len).filter(|&end| end <= bytes.len())?;
+        Some((*prefix.first_chunk::<4>()?, u64::from_le_bytes(*old), end))
     }
 
     /// Decode a block header without touching its payload.

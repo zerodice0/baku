@@ -604,11 +604,11 @@ impl VertexFrame {
         match self {
             Self::Weight(values) if values.len() == n => {
                 if let Some(i) = mesh.vertex_groups.iter().position(|g| g == surface.string("output_name")) {
-                    mesh.weights.resize_with(n, Vec::new);
-                    for (weights, &value) in mesh.weights.iter_mut().zip(values) {
+                    mesh.weights = mesh.weights.edited_rows(n, |vertex, weights| {
+                        let value = values[vertex];
                         if let Some(weight) = weights.iter_mut().find(|w| w.0 == i as u32) { weight.1 = value; }
                         else if value != 0. { weights.push((i as u32, value)); }
-                    }
+                    });
                 }
             }
             Self::Offset(values) if values.len() == n => {

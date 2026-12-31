@@ -87,7 +87,7 @@ pub fn api_mesh_normals(mesh: &Mesh, domain: &str) -> Result<Vec<[f32; 3]>> {
                 )
                 .map_err(invalid)
             }
-            _ => Ok(mesh.normals.clone()),
+            _ => Ok(mesh.normals.to_vec()),
         },
         "FACE" => match &mesh.custom_normals {
             Some(CustomNormals::Float(MeshDomain::Face, values)) => Ok(values.clone()),

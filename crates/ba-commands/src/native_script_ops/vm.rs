@@ -639,6 +639,9 @@ pub(super) struct HostBindings {
     operator_loader: HostValue,
     known_js_operator: HostValue,
     aliases: HostValue,
+    describe: HostValue,
+    search: HostValue,
+    shape: [HostValue; 4],
 }
 
 impl HostBindings {
@@ -654,11 +657,19 @@ impl HostBindings {
         } else {
             super::shape::native_aliases(&commands)
         };
+        let (describe, search, shape) = if file_carried {
+            (HostValue::Undefined, HostValue::Undefined, std::array::from_fn(|_| HostValue::Undefined))
+        } else {
+            (
+                super::describe::describe(), super::describe::search(),
+                [super::shape::function(), super::shape::factory(), super::shape::compat(), super::shape::native_operator()],
+            )
+        };
         Self {
             ba, bulk, rna: super::rna::functions(), fs: fs_object(),
             operator_loader: super::modules::load_operators(),
             known_js_operator: super::modules::knows_js_operator(),
-            aliases,
+            aliases, describe, search, shape,
         }
     }
 }
@@ -1053,8 +1064,8 @@ pub(super) fn with_globals(
         let mut ba = bindings.ba.clone();
         if !file_carried && let HostValue::Object(entries) = &mut ba {
             entries.push(("ext".into(), super::extensions::native_ext_object(ext_project.clone())));
-            entries.push(("describe".into(), super::describe::describe()));
-            entries.push(("search".into(), super::describe::search()));
+            entries.push(("describe".into(), bindings.describe.clone()));
+            entries.push(("search".into(), bindings.search.clone()));
         }
         let mut globals = psychoscript::Extension::globals(&modules, run);
         globals.extend([
@@ -1066,11 +1077,11 @@ pub(super) fn with_globals(
             ("__ext", ext.clone()),
             ("__baku_load_operators", bindings.operator_loader.clone()),
             ("__baku_js_operator", bindings.known_js_operator.clone()),
-            ("__baku_shape_host", if file_carried { HostValue::Undefined } else { super::shape::function() }),
-            ("__baku_shape_factory", if file_carried { HostValue::Undefined } else { super::shape::factory() }),
-            ("__baku_native_compat", if file_carried { HostValue::Undefined } else { super::shape::compat() }),
+            ("__baku_shape_host", bindings.shape[0].clone()),
+            ("__baku_shape_factory", bindings.shape[1].clone()),
+            ("__baku_native_compat", bindings.shape[2].clone()),
             ("__baku_native_aliases", bindings.aliases.clone()),
-            ("__baku_native_operator", if file_carried { HostValue::Undefined } else { super::shape::native_operator() }),
+            ("__baku_native_operator", bindings.shape[3].clone()),
         ].map(|(name, value)| (name.to_owned(), value)));
         globals
     })

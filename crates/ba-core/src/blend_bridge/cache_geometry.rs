@@ -460,7 +460,7 @@ pub(super) fn apply_deformable(
     let Some(positions) = sample else { return Ok(false); };
     anyhow::ensure!(positions.len() == mesh.positions.len() && positions.iter().flatten().all(|p| p.is_finite()),
         "deformable solver output does not match the modifier cage");
-    mesh.positions = positions;
+    mesh.positions = positions.into();
     mesh.normals.clear();
     mesh.custom_normals = None;
     Ok(true)
@@ -588,9 +588,11 @@ pub(in crate::blend_bridge) fn stage(
     cache_meshes: &mut HashMap<u64, StagedCache>,
     warnings: &mut Vec<String>,
     live: Option<(u64, &Mutex<LivePhysics>)>,
+    owners: Option<&std::collections::HashSet<u64>>,
 ) {
     let active = |modifier| super::modifier_visible(file, modifier);
-    if !objects.iter().any(|o| {
+    let requested = |o: &Object| owners.is_none_or(|ids| ids.contains(&o.old));
+    if !objects.iter().filter(|o| requested(o)).any(|o| {
         o.modifiers
             .iter()
             .any(|m| active(m) && is_cache_modifier(&m.kind))
@@ -608,7 +610,7 @@ pub(in crate::blend_bridge) fn stage(
     let live = retained.as_deref_mut().unwrap_or(&mut local);
     let fps = saved_fps(file);
     let frame = f64::from(frame);
-    for object in objects {
+    for object in objects.iter().filter(|o| requested(o)) {
         if members
             .as_ref()
             .is_some_and(|set| !set.contains(&object.old))
@@ -670,7 +672,7 @@ pub(in crate::blend_bridge) fn stage(
             let authored = if raw.ptr("key") != 0 {
                 crate::blend_bridge::shapes::positions_for_object(file, object.old, &mesh, frame as f32).ok()
             } else { None };
-            positions.insert(object.old, authored.unwrap_or_else(|| std::mem::take(&mut mesh.positions)).into());
+            positions.insert(object.old, authored.unwrap_or_else(|| std::mem::take(mesh.positions.make_mut())).into());
             continue;
         }
         let sample = match m.kind.as_str() {
@@ -693,7 +695,7 @@ pub(in crate::blend_bridge) fn stage(
                     let authored = if raw.ptr("key") != 0 {
                         crate::blend_bridge::shapes::positions_for_object(file, object.old, &mesh, frame as f32).ok()
                     } else { None };
-                    return Some(authored.unwrap_or_else(|| std::mem::take(&mut mesh.positions)));
+                    return Some(authored.unwrap_or_else(|| std::mem::take(mesh.positions.make_mut())));
                 }
                 let offset = if m.kind == "CLOTH" {
                     free_cloth_offset(file, objects, members.as_ref(), object, value, raw, frame)
@@ -707,7 +709,7 @@ pub(in crate::blend_bridge) fn stage(
                                 *point = (glam::Vec3::from_array(*point) + offset).to_array();
                             }
                         }
-                        Some(std::mem::take(&mut mesh.positions))
+                        Some(std::mem::take(mesh.positions.make_mut()))
                     }
                     None => {
                         let scene = source_scene?;
@@ -1527,7 +1529,7 @@ fn stage_cache_vertices(
         && let AttributeValues::Float(values) = &crease.values
         && values.len() == positions.len()
     {
-        mesh.crease_vertices.clone_from(values);
+        mesh.crease_vertices = values.clone().into();
     }
     if named && let Ok((authored, _)) = file.generic_attributes(&mesh) {
         for attr in authored {
@@ -1538,7 +1540,7 @@ fn stage_cache_vertices(
             }
         }
     }
-    mesh.positions = positions;
+    mesh.positions = positions.into();
     mesh.normals.clear();
     if let Some(encoded) = authored_cache_normal_pairs(file, &mesh) {
         mesh.custom_normals = Some(encoded);
@@ -1749,7 +1751,7 @@ fn stage_sequence_cache(
             {
                 let points = std::mem::take(&mut usd_frame.mesh.positions);
                 let velocities = read_velocity.then_some(usd_frame.velocities).flatten();
-                stage_cache_vertices(file, object, points, velocities, usd_frame.generic_attributes,
+                stage_cache_vertices(file, object, points.into_vec(), velocities, usd_frame.generic_attributes,
                     Some(usd_frame.mesh), named)
             }
             Ok(usd_frame) => SeqCacheOutcome::FullMesh(Box::new(StagedCache {
@@ -1805,7 +1807,7 @@ fn stage_sequence_cache(
                             _ => None,
                         })
                     } else { None };
-                    let mut outcome = stage_cache_vertices(file, object, points, velocities,
+                    let mut outcome = stage_cache_vertices(file, object, points.into_vec(), velocities,
                         generic_attributes, Some(mesh), named);
                     if let SeqCacheOutcome::FullMesh(staged) = &mut outcome {
                         staged.warnings = warnings.into_iter().map(|warning| {
@@ -1893,7 +1895,7 @@ mod tests {
         let mut cache_meshes = HashMap::new();
         let mut warnings = Vec::new();
         for (frame, z) in [(1., 0.), (4., -0.04536128), (2., -0.0057955)] {
-            stage(&file, Path::new("."), None, &objects, frame, &mut samples, &mut cache_meshes, &mut warnings, None);
+            stage(&file, Path::new("."), None, &objects, frame, &mut samples, &mut cache_meshes, &mut warnings, None, None);
             let points = &samples[&owner.old];
             assert_eq!(points.len(), 25);
             assert!((points[0][2] - z).abs() < 1e-6);

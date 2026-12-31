@@ -91,8 +91,8 @@ fn append_cap(out: &mut Mesh, cap: &Mesh, offset: Mat4, budget: &mut usize) -> R
             }
         }
     };
-    append(&mut out.crease_edges, &cap.crease_edges, edges, cap.edges.len());
-    append(&mut out.crease_vertices, &cap.crease_vertices, points, cap.positions.len());
+    append(out.crease_edges.make_mut(), &cap.crease_edges, edges, cap.edges.len());
+    append(out.crease_vertices.make_mut(), &cap.crease_vertices, points, cap.positions.len());
     if !out.sharp_edge.is_empty() || !cap.sharp_edge.is_empty() {
         out.sharp_edge.resize(edges, false);
         out.sharp_edge.extend((0..cap.edges.len()).map(|i| cap.sharp_edge.get(i).copied().unwrap_or(false)));
@@ -102,10 +102,10 @@ fn append_cap(out: &mut Mesh, cap: &Mesh, offset: Mat4, budget: &mut usize) -> R
             out.vertex_groups.iter().position(|dst| dst == name).map(|i| i as u32)
         }).collect();
         for i in 0..cap.positions.len() {
-            let row = cap.weights.get(i).map_or(&[][..], Vec::as_slice);
-            out.weights.push(row.iter().filter_map(|&(group, weight)| {
+            let row = cap.weights.get(i).unwrap_or_default();
+            out.weights.push_row(row.iter().filter_map(|&(group, weight)| {
                 Some((group_remap.get(group as usize).copied().flatten()?, weight))
-            }).collect());
+            }));
         }
     }
 

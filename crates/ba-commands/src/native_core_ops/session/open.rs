@@ -112,17 +112,7 @@ pub(crate) fn scene_python_script_warnings(engine: &NativeEngine) -> Vec<String>
 /// Python auto-execute / `bpy.app.handlers` text blocks.
 fn scene_open_warnings(engine: &NativeEngine) -> Vec<String> {
     let mut warnings = Vec::new();
-    if !engine.has_deferred_eval() {
-        for warning in engine.warnings() {
-            if (warning.contains("MESH_SEQUENCE_CACHE")
-                || warning.contains("MESH_CACHE")
-                || warning.contains("unresolved saved cache"))
-                && !warnings.iter().any(|seen| seen == warning)
-            {
-                warnings.push(warning.clone());
-            }
-        }
-    }
+    engine.mesh_cache_open_warnings(&mut warnings);
     for warning in scene_python_script_warnings(engine) {
         if !warnings.iter().any(|seen| seen == &warning) {
             warnings.push(warning);
@@ -194,7 +184,7 @@ pub(super) fn handle_open(
 }
 
 #[test]
-fn open_checks_mesh_columns_before_replacing_the_scene() {
+fn open_defers_mesh_columns_and_reports_the_same_evaluation_error() {
     use ba_blend::{Blend, Compression, writer::{Geometry, MeshObject, Scene}};
 
     let mut h = super::super::testkit::Harness::factory();
@@ -214,8 +204,10 @@ fn open_checks_mesh_columns_before_replacing_the_scene() {
     }.encode(Compression::Raw).unwrap();
     std::fs::write(&path, &raw).unwrap();
     let mut eager = NativeEngine::open(&path).unwrap();
+    let lowers = ba_core::dom::eval::bsg_lower_calls();
     h.ok("session.open", json!({"path": path}));
-    assert!(h.engine.has_deferred_eval(), "checked mesh should not need eager evaluation");
+    assert_eq!(ba_core::dom::eval::bsg_lower_calls(), lowers);
+    assert!(h.engine.has_deferred_eval());
     let translation = |engine: &mut NativeEngine| {
         engine.rna_set_f32_array(r#"D.objects["Triangle"].location"#, &[1.25, -2., 3.])
     };
@@ -241,9 +233,9 @@ fn open_checks_mesh_columns_before_replacing_the_scene() {
     let broken = h.path("broken.blend");
     std::fs::write(&broken, raw).unwrap();
     let expected = NativeEngine::open(&broken).err().unwrap();
-    let refused = h.err("session.open", json!({"path": broken}));
-    assert_eq!(refused.message, expected.message);
-    assert_eq!(h.engine.file_path(), path);
+    h.ok("session.open", json!({"path": broken}));
+    let refused = h.engine.flush_deferred_eval().unwrap_err();
+    assert_eq!(refused, expected);
 }
 
 /// session.open with `runner` for the file's registered blocks.
@@ -593,8 +585,8 @@ mod tests {
                 assert!(h.state.dirty, "{path}");
             }
         }
-        // This input passes the codec and fails during evaluation, after a
-        // plain open is allowed to release the old derived scene.
+        // This input passes the codec; its depth-of-field error belongs to
+        // the first consumer of the evaluated scene.
         let invalid_scene = h.path("invalid-dof.blend");
         let blend = ba_blend::Blend::parse(&before).unwrap();
         let camera = blend.ids("CA").next().unwrap();
@@ -605,13 +597,11 @@ mod tests {
         invalid[aperture..aperture + 4].copy_from_slice(&(-1.0f32).to_le_bytes());
         std::fs::write(&invalid_scene, invalid).unwrap();
         assert!(h.engine.file_open_can_reclaim_evaluation());
-        let error = h.err("session.open", json!({"path": invalid_scene}));
+        h.ok("session.open", json!({"path": invalid_scene}));
+        let error = h.engine.flush_deferred_eval().unwrap_err();
         assert!(error.message.contains("depth of field"), "{}", error.message);
-        assert_eq!(h.engine.document().as_bytes(), before);
-        assert_eq!(h.engine.snapshot().root(), graph);
-        assert_eq!(h.ok("session.info", json!({"digest": true}))["digest"], digest);
-        assert_eq!(h.engine.file_path(), home);
-        assert!(h.state.dirty);
+        assert_eq!(h.engine.file_path(), invalid_scene);
+        assert!(!h.state.dirty);
 
         h.engine.restore(&undo).unwrap();
         assert_eq!(h.ok("session.info", json!({"digest": true}))["digest"], saved_digest);

@@ -547,13 +547,13 @@ fn update_geometry(
             .iter()
             .map(|&p| inverse.transform_point3(p.into()).to_array())
             .collect(),
-        edges: source.edges,
-        face_offsets: source.face_offsets,
-        corner_verts: source.corner_verts,
+        edges: source.edges.into_vec(),
+        face_offsets: source.face_offsets.into_vec(),
+        corner_verts: source.corner_verts.into_vec(),
         uvs: source.uvs.to_vec(),
-        material_indices: source.material_indices,
-        sharp_face: source.sharp_face,
-        sharp_edge: source.sharp_edge,
+        material_indices: source.material_indices.into_vec(),
+        sharp_face: source.sharp_face.into_vec(),
+        sharp_edge: source.sharp_edge.into_vec(),
     };
     if !same_topology {
         update.edges.clear();
@@ -791,9 +791,9 @@ mod tests {
     #[test]
     fn parity_session_import_reflection_preserves_uv_corner_correspondence() -> Result<()> {
         let mesh = ba_blend::mesh::Mesh {
-            positions: vec![[0., 0., 0.], [2., 0., 0.], [2., 1., 0.], [0., 1., 0.]],
-            corner_verts: vec![0, 1, 2, 3],
-            face_offsets: vec![0, 4],
+            positions: vec![[0., 0., 0.], [2., 0., 0.], [2., 1., 0.], [0., 1., 0.]].into(),
+            corner_verts: vec![0, 1, 2, 3].into(),
+            face_offsets: vec![0, 4].into(),
             uvs: Arc::from([[0.1, 0.1], [0.6, 0.1], [0.6, 0.7], [0.1, 0.7]]),
             ..Default::default()
         };

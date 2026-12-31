@@ -113,7 +113,7 @@ impl NativeEngine {
         let stage=input(self.document(),&base,settings,false)?;
         let mut work=usize::MAX;
         Ok(stage.evaluate_level(cage.as_ref().unwrap_or(&base),settings.sculpt_level.min(settings.total_level),&mut work)
-            .map_err(|e|ShimError::invalid(e.to_string()))?.positions)
+            .map_err(|e|ShimError::invalid(e.to_string()))?.positions.into_vec())
     }
 
     pub fn sculpt_uses_multires(&self,h:Handle)->Result<bool> {

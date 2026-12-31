@@ -259,12 +259,15 @@ function __vgs_install(coll) {
 }
 
 function __meshEvaluationState() {
-  return __meshEvaluationState.state ??= {frame: {}, graphs: new WeakMap(), order: 0};
+  return __meshEvaluationState.state ??= {frame: {}, graphs: new WeakMap(), order: 0, lastGraph: null, lastLease: null};
 }
 function __meshGraphLease(graph) {
-  const {graphs} = __meshEvaluationState();
-  let lease = graphs.get(graph);
-  if (!lease) { lease = {}; graphs.set(graph, lease); }
+  const state = __meshEvaluationState();
+  if (state.lastGraph === graph) return state.lastLease;
+  let lease = state.graphs.get(graph);
+  if (!lease) { lease = {}; state.graphs.set(graph, lease); }
+  state.lastGraph = graph;
+  state.lastLease = lease;
   return lease;
 }
 function __meshInvalidateEvaluation(call, graph) {
@@ -272,12 +275,14 @@ function __meshInvalidateEvaluation(call, graph) {
   const lease = graph ? state.graphs.get(graph) : state.frame;
   if (!lease) return;
   lease.removed = {call, order: state.order++};
-  if (graph) state.graphs.delete(graph);
-  else state.frame = {};
+  if (graph) {
+    state.graphs.delete(graph);
+    if (state.lastGraph === graph) { state.lastGraph = null; state.lastLease = null; }
+  } else state.frame = {};
 }
 
-function __evaluatedObject(h, graph) {
-  const base = __wrap(h);
+function __evaluatedObject(base, graph) {
+  const h = base.__h;
   const eo = Object.create(Object.getPrototypeOf(base));
   __hidden(eo, "__h", h);
   __hidden(eo, "__eval", true);
@@ -792,7 +797,7 @@ function __meshSnapshot(raw, frame, graph) {
     __member(layers,"active",()=>layers.get(live().activeUV)??layers[0]??null);
     return layers;
   });
-  return {mesh,release,clear(call){freedBy=call;release();__apiTangents.delete(geometry);}};
+  return {mesh,release,clear(call){freedBy=call;release();__apiTangentCache(geometry).delete(geometry);}};
 }
 
 function __meshIndexArray(values) {

@@ -121,7 +121,7 @@ impl NativeEngine {
                     DOMAIN_CORNER => MeshAttributeDomain::Corner,
                     _ => return Err(ShimError::value("unknown mesh attribute domain")),
                 };
-                return self.mesh_attribute_set_encoded(h, name, domain, ty, false, |_, _| Ok(bytes));
+                return self.mesh_attribute_set_encoded(h, name, domain, ty, false, |_, _| Ok(bytes.into()));
             }
             return self.point_geometry_attribute_write(h, name, ty as u64, domain as u64, count, bytes);
         }

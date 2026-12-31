@@ -758,7 +758,7 @@ mod tests {
             .collect();
         base.positions = ring.iter().map(|p| p.map(|x| x as f32)).collect();
         base.corner_verts = (0..corners as i32).collect();
-        base.face_offsets = vec![0, corners as i32];
+        base.face_offsets = vec![0, corners as i32].into();
         surface.triangles = (1..corners - 1).map(|i| [0, i, i + 1]).collect();
         surface.local_positions = ring.clone();
         surface.positions = ring;
@@ -775,8 +775,8 @@ mod tests {
         assert!(faces.iter().all(|&face| face == 0));
         // A triangle that leaves its polygon is still found out.
         let (mut surface, mut base) = fan(8);
-        base.corner_verts = vec![0, 1, 2, 3, 4, 5, 6, 7];
-        base.face_offsets = vec![0, 4, 8];
+        base.corner_verts = vec![0, 1, 2, 3, 4, 5, 6, 7].into();
+        base.face_offsets = vec![0, 4, 8].into();
         surface.triangles = vec![[0, 1, 2], [0, 2, 3], [4, 5, 6], [4, 6, 7]];
         assert_eq!(triangle_faces(&surface, &base).unwrap(), [0, 0, 1, 1]);
         surface.triangles[3] = [4, 6, 3];

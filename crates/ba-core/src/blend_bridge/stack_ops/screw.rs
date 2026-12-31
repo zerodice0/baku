@@ -95,7 +95,7 @@ pub(super) fn apply(
         orient_profile(&mut edge_def, &mesh, center, n, angle < 0.)?;
     }
     let mut out = Mesh {
-        face_offsets: vec![0],
+        face_offsets: vec![0].into(),
         ..Default::default()
     };
     let mut remap = Remap::default();

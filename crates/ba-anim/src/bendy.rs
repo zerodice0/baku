@@ -193,12 +193,16 @@ impl Segments {
         arm: &Armature,
         to_armature: Mat4,
         basis: &[Vec3],
-        weights: &mut [Vec<(u32, f32)>],
-    ) {
-        for (&point, entries) in basis.iter().zip(weights) {
+        weights: &ba_blend::mesh::DeformWeights,
+    ) -> ba_blend::mesh::DeformWeights {
+        ba_blend::mesh::DeformWeights::try_from_rows(weights.len(), weights.entry_count(), |vertex, out| {
+            let entries = &weights[vertex];
+            let Some(&point) = basis.get(vertex) else {
+                out.extend_from_slice(entries);
+                return Ok(());
+            };
             let co = to_armature.transform_point3(point);
-            let mut out = Vec::new();
-            for &(i, w) in entries.iter() {
+            for &(i, w) in entries {
                 let (start, n) = self.ranges[i as usize];
                 if n == 0 {
                     out.push((i, w));
@@ -208,8 +212,8 @@ impl Segments {
                 out.push(((start + lower) as u32, w * (1. - frac)));
                 out.push(((start + lower + 1) as u32, w * frac));
             }
-            *entries = out;
-        }
+            Ok(())
+        }).unwrap_or_else(|x: std::convert::Infallible| match x {})
     }
     pub fn matrices(
         &self,

@@ -336,7 +336,7 @@ function __adEvalValue(value,graph){
 function __adEvalView(value, graph, original, readData) {
   if(value===null || typeof value!=="object" || value===graph) return value;
   const cache=graph.__views;
-  if(cache.has(value))return cache.get(value);
+  if(original===undefined&&cache.has(value))return cache.get(value);
   if(Array.isArray(value) && typeof value.get!=="function")return value.map(item=>__adEvalValue(item,graph));
   if(ArrayBuffer.isView(value))return value.slice();
   if(value instanceof Set)return new Set(value);
@@ -347,7 +347,7 @@ function __adEvalView(value, graph, original, readData) {
     return {next(){const n=access(()=>iter.next());return n.done?n:{done:false,value:__adEvalValue(n.value,graph)};}};
   });
   const isID=original!==undefined && __AD_ID_TYPES.has(original.__type);
-  const math=typeof value.toArray==="function" && value.__type===undefined;
+  const math=!isID && typeof value.toArray==="function" && value.__type===undefined;
   const proxy=__host.hi(proto,(k,computed)=>{
     if(k==="then"||k==="toJSON")return undefined;
     if(k==="__eval")return true;
@@ -402,7 +402,7 @@ function __adEvalView(value, graph, original, readData) {
     }
     value[k]=v;
   }),(k)=>access(()=>{delete value[k];}));
-  cache.set(value,proxy);
+  if(original===undefined)cache.set(value,proxy);
   cache.set(proxy,proxy);
   return proxy;
 }
@@ -410,16 +410,17 @@ function __adEvaluated(o, graph, member=false) {
   if(o==null || o.__eval || __AD_SHARED_EVAL_IDS.has(o.__type))return o;
   graph ??= __adGraph(__C.view_layer);
   const cache=graph.__ids, h=o.__h, lease=__meshGraphLease(graph), frame=__meshEvaluationState().frame;
-  let entry=cache.get(h);
+  const value=__host.cached(graph.__identitySpace,h);
+  const entry=value===undefined?undefined:cache.get(value);
   if(!entry || entry.lease!==lease || entry.frame!==frame){
     if(!member && !__adInGraph(undefined,()=>__ad("graph_contains",graph.__layer,o)))return o;
     if(entry){entry.lease=lease;entry.frame=frame;}
   }
-  if(entry)return entry.value;
-  const [evaluated, readData]=o.__type==="Object"?__evaluatedObject(h,graph):[o];
+  if(value!==undefined)return value;
+  const [evaluated, readData]=o.__type==="Object"?__evaluatedObject(o,graph):[o];
   const result=__adEvalView(evaluated,graph,o,readData);
-  cache.set(h,{value:result,lease,frame});
-  return result;
+  cache.set(result,{lease,frame});
+  return __host.cached(graph.__identitySpace,h,result);
 }
 function __adEvaluatedSocketFlag(socket, key, access) {
   if (key !== "enabled" && key !== "is_unavailable" && key !== "is_inactive" && key !== "is_icon_visible") return;
@@ -2443,7 +2444,8 @@ function __adGraph(layer){
   __method0(graph,"update",()=>{
     if (__adInGraph(undefined,()=>__ad("graph_update",layer))) __meshInvalidateEvaluation("depsgraph.update()",graph);
   });
-  __hidden(graph,"__layer",layer);__hidden(graph,"__views",new WeakMap());__hidden(graph,"__ids",new Map());
+  __hidden(graph,"__layer",layer);__hidden(graph,"__views",new WeakMap());__hidden(graph,"__ids",new WeakMap());
+  __hidden(graph,"__identitySpace",__newIdentitySpace());
   __member(graph,"scene",()=>layer.id_data);
   __member(graph,"scene_eval",()=>__adEvaluated(layer.id_data,graph,true));
   __member(graph,"view_layer",()=>layer);

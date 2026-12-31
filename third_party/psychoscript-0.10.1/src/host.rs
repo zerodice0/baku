@@ -238,7 +238,7 @@ pub struct FnEntry {
     /// Whether it is among the globals, even where no path leads (inside an array): such a function never crosses
     /// back to the host as itself.
     pub(crate) installed: bool,
-    /// Whether GC may reclaim this slot when its JS function object is swept (`HostCtx::local_fn`).
+    /// Whether GC may reclaim this slot when its JS function object is swept.
     pub(crate) reclaimable: bool,
 }
 
@@ -360,6 +360,7 @@ pub struct RunHost {
     pub(crate) next_call: u64,
     pub tasks: Tasks<'static, Settlement>,
     pub(crate) functions: Vec<FnEntry>,
+    pub(crate) returned_function_free: Vec<usize>,
     /// Host calls in flight.
     pub calls: Vec<InFlight>,
     /// Results whose functions survive a suspend through their owner's hooks.
@@ -501,6 +502,7 @@ impl RunHost {
             next_call: 0,
             tasks: Tasks::default(),
             functions: Vec::new(),
+            returned_function_free: Vec::new(),
             calls: Vec::new(),
             results: Vec::new(),
             restarts: Vec::new(),
@@ -2971,15 +2973,24 @@ fn wrap(vm: &mut Vm, f: Callee, label: &str, place: &Place, owner: Option<String
         None => label[label.rfind('.').map_or(0, |i| i + 1)..].to_owned(),
     };
     let length = f.length();
-    let index = vm.host.functions.len();
-    vm.host.functions.push(FnEntry {
+    let reclaimable = !place.installed && place.within.is_none() && owner.is_none()
+        && matches!(&f, Callee::Fn(f) if f.reclaimable);
+    let entry = FnEntry {
         f,
         label: label.to_owned(),
         path: place.global.clone(),
         owner,
         installed: place.installed,
-        reclaimable: false,
-    });
+        reclaimable,
+    };
+    let index = if reclaimable && let Some(index) = vm.host.returned_function_free.pop() {
+        vm.host.functions[index] = entry;
+        index
+    } else {
+        let index = vm.host.functions.len();
+        vm.host.functions.push(entry);
+        index
+    };
     let made = native(vm, &name, length, host_native, Value::Num(index as f64));
     if constructible
         && let Value::Obj(id) = made
@@ -3308,4 +3319,34 @@ pub(crate) fn namespace_keys(vm: &mut Vm, id: Id) -> Result<Vec<HostString>, Val
         thrown.discard();
         e
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn returned_callbacks_release_captures_without_reclaiming_live_callbacks() {
+        let mut vm = Vm::new(RunHost::bare(), crate::Limits::default(), crate::strings::Strings::fresh());
+        vm.setup();
+        vm.snapshot_base = crate::snapshot::Base::of(&vm);
+
+        let resource = Arc::new(1.0);
+        let monitor = Arc::downgrade(&resource);
+        let callback = HostFunction::new(move |_, _| HostValue::Number(*resource)).collect_when_unreachable();
+        let _ = wrap(&mut vm, Callee::Fn(callback), "discarded", &Place::default(), None);
+
+        let callback = HostFunction::new(|_, _| HostValue::Number(2.0)).collect_when_unreachable();
+        let live = wrap(&mut vm, Callee::Fn(callback), "retained", &Place::default(), None);
+        let Value::Obj(live_id) = live else { unreachable!() };
+        vm.push(live);
+        vm.gc_collect_full();
+        assert!(monitor.upgrade().is_none());
+
+        let callback = HostFunction::new(|_, _| HostValue::Number(3.0)).collect_when_unreachable();
+        let made = wrap(&mut vm, Callee::Fn(callback), "new", &Place::default(), None);
+        let Value::Obj(made_id) = made else { unreachable!() };
+        assert!(matches!(host_native(&mut vm, Value::Undef, &[], live_id), Ok(Value::Num(2.0))));
+        assert!(matches!(host_native(&mut vm, Value::Undef, &[], made_id), Ok(Value::Num(3.0))));
+    }
 }

@@ -1052,16 +1052,21 @@ impl NativeEngine {
 
     /// Share the source data with compatible objects in a single edit.
     pub fn link_object_data(&mut self, source: Handle, targets: &[Handle]) -> Result<()> {
-        let object = self.value(source)?;
-        let object_type = object.int("type");
-        let address = object.ptr("data");
         let Some(data) = self.ptr(source, "data")? else { return Ok(()); };
+        self.link_object_data_to(source, targets.iter().copied(), data)
+    }
+
+    pub(super) fn link_object_data_to(
+        &mut self, source: Handle, targets: impl IntoIterator<Item = Handle>, data: Handle,
+    ) -> Result<()> {
+        let object_type = self.value(source)?.int("type");
+        let address = data.old();
         self.paths_validate_pointer_target(source, data, TargetCheck::ObjectData)?;
         let mesh = self.value(data)?.ty() == "Mesh";
         let mut bindings = Vec::new();
         let mut visited = HashSet::new();
         let mut removed = std::collections::HashMap::<u64, i64>::new();
-        for &target in targets {
+        for target in targets {
             let record = self.value(target)?;
             let old = record.ptr("data");
             if old == address || record.int("type") != object_type || !visited.insert(target.key) { continue; }
@@ -2040,23 +2045,26 @@ impl NativeEngine {
         self.apply_relative_path_edits(edits)
     }
 
-    /// Inspect a save-copy view with paths remapped to its destination.
-    /// A copy with no changed paths needs no transaction or cache rollback.
-    pub fn with_remapped_copy<T>(
-        &mut self,
+    /// Overlay only the fixed-width paths for Save Copy. No transaction,
+    /// evaluation, dirty-state changes, or live cache rollback are needed.
+    pub fn remapped_save_copy(
+        &self,
         from_dir: &std::path::Path,
         to_dir: &std::path::Path,
-        read: impl FnOnce(&NativeEngine) -> Result<T>,
-    ) -> Result<T> {
+    ) -> Result<Option<Blend<'static>>> {
         let edits = self.relative_path_edits(from_dir, to_dir);
         if edits.is_empty() {
-            return read(self);
+            return Ok(None);
         }
-        // Use the rollback channel for both the writer's result and edit failures.
-        self.transaction_with(|scratch| {
-            scratch.apply_relative_path_edits(edits).map_err(Err)?;
-            Err::<(), _>(read(scratch))
-        }, Err).unwrap_err()
+        let file = self.document();
+        let mut edit = Edit::new(file);
+        Self::stage_relative_paths(&mut edit, edits)?;
+        let delta = edit.finish_meta()?.delta;
+        if delta.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(file.with_delta(delta)?))
+        }
     }
 
     fn relative_path_edits(
@@ -2189,21 +2197,19 @@ impl NativeEngine {
             return Ok(0);
         }
         let count = edits.len();
-        self.edit(move |e| {
-            for (key, field, value) in edits {
-                let cap = e
-                    .value(key)
-                    .ok()
-                    .and_then(|v| v.field(field))
-                    .map(|f| f.bytes().len())
-                    .unwrap_or(0);
-                if cap > 1 && value.len() < cap {
-                    e.string(key, field, &value)?;
-                }
-            }
-            Ok(())
-        })?;
+        self.edit(move |edit| Self::stage_relative_paths(edit, edits))?;
         Ok(count)
+    }
+
+    fn stage_relative_paths(edit: &mut Edit<'_>, paths: Vec<(Key, &'static str, String)>) -> Result<()> {
+        for (key, field, value) in paths {
+            let cap = edit.value(key).ok()
+                .and_then(|v| v.field(field)).map_or(0, |f| f.bytes().len());
+            if cap > 1 && value.len() < cap {
+                edit.string(key, field, &value)?;
+            }
+        }
+        Ok(())
     }
 
     /// Pack all external unpacked files (images, fonts, sounds) into the document

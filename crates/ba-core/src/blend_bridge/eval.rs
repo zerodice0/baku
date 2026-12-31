@@ -126,7 +126,7 @@ mod weighted_geometry;
 
 use super::{corner_uv, geometry, modifiers};
 use anyhow::{Context, Result, ensure};
-use ba_blend::{Blend, mesh::{CustomNormals, Mesh, MeshDomain}, scene::Object};
+use ba_blend::{Blend, mesh::{CustomNormals, DeformWeights, Mesh, MeshColumn, MeshDomain}, scene::Object};
 use ba_geonodes_gpu::{Engine, Mesh as Cage, Modifier, Topology};
 use ba_scene_graph::{Id, Mesh as RenderMesh};
 use glam::Vec3;
@@ -274,7 +274,7 @@ struct ExtraLayers {
     float2_attrs: Vec<(String, ba_blend::mesh::MeshDomain, Vec<[f32; 2]>)>,
     colors: Vec<ba_blend::mesh::ColorAttribute>,
     vertex_groups: Vec<String>,
-    weights: Vec<Vec<(u32, f32)>>,
+    weights: DeformWeights,
 }
 
 impl ExtraLayers {
@@ -325,7 +325,7 @@ impl ExtraLayers {
         let weights = if mesh.weights.len() == nverts {
             mesh.weights.clone()
         } else {
-            Vec::new()
+            DeformWeights::default()
         };
         Self {
             uv_maps,
@@ -397,15 +397,16 @@ impl ExtraLayers {
             }
         }
         if !self.weights.is_empty() {
-            let extra: Vec<_> = new_point_sources
-                .iter()
-                .map(|&i| self.weights[i].clone())
-                .collect();
-            self.weights.extend(extra);
-            if let Some(ord) = compact_order {
-                let old = std::mem::take(&mut self.weights);
-                self.weights = ord.iter().map(|&i| old[i].clone()).collect();
-            }
+            let before = &self.weights;
+            let rows = before.iter().chain(new_point_sources.iter().map(|&i| &before[i]));
+            self.weights = if let Some(ord) = compact_order {
+                let len = before.len();
+                ord.iter().map(|&i| {
+                    if i < len { &before[i] } else { &before[new_point_sources[i - len]] }
+                }).collect()
+            } else {
+                rows.collect()
+            };
         }
     }
 
@@ -1147,13 +1148,13 @@ pub(super) fn object_geometry_binding(file: &Blend<'_>, object: &Object) -> bool
 
 pub(super) struct MeshPositions<'a> {
     mesh: &'a mut Mesh,
-    old: Option<(Vec<[f32; 3]>, Vec<[f32; 3]>, Option<ba_blend::mesh::CustomNormals>)>,
+    old: Option<(MeshColumn<[f32; 3]>, MeshColumn<[f32; 3]>, Option<ba_blend::mesh::CustomNormals>)>,
 }
 
 impl<'a> MeshPositions<'a> {
     pub(super) fn new(mesh: &'a mut Mesh, positions: Option<Vec<[f32; 3]>>) -> Self {
         let old = positions.map(|positions| (
-            std::mem::replace(&mut mesh.positions, positions),
+            std::mem::replace(&mut mesh.positions, positions.into()),
             std::mem::take(&mut mesh.normals),
             mesh.custom_normals.take(),
         ));
@@ -1663,7 +1664,7 @@ fn lower_stack(
                 && mesh.corner_edges.len() == mesh.corner_verts.len();
         match mesh {
             CageInput::Mutable(mesh) => {
-                let old_positions = std::mem::replace(&mut mesh.positions, positions);
+                let old_positions = std::mem::replace(&mut mesh.positions, positions.into());
                 let normals = std::mem::take(&mut mesh.normals);
                 let custom = if let Some(encoded) = packed {
                     Some(mesh.custom_normals.replace(encoded))
@@ -1767,7 +1768,7 @@ pub(crate) fn geometry_components(
         _ => return Ok(None),
     };
     if mesh.old != 0 && file.get(mesh.old).is_some_and(|raw| raw.ptr("key") != 0) {
-        mesh.positions = super::shapes::positions_for_object(&file, owner, &mesh, frame)?;
+        mesh.positions = super::shapes::positions_for_object(&file, owner, &mesh, frame)?.into();
         mesh.normals.clear();
         mesh.custom_normals = None;
     }
@@ -1812,7 +1813,7 @@ fn capture_viewer(
         _ => anyhow::bail!("Viewer evaluation requires a Mesh or Curves object"),
     };
     if mesh.old != 0 && file.get(mesh.old).is_some_and(|raw| raw.ptr("key") != 0) {
-        mesh.positions = super::shapes::positions_for_object(&file, owner, &mesh, frame)?;
+        mesh.positions = super::shapes::positions_for_object(&file, owner, &mesh, frame)?.into();
         mesh.normals.clear();
         mesh.custom_normals = None;
     }
@@ -1888,7 +1889,7 @@ pub(crate) fn edit_cage(file: &Blend<'_>, object: u64, cage: Option<u64>, source
         return super::shapes::positions_for_object(file,object,source,frame).map(Some);
     };
     let evaluated=modifier_cage(file,object,last,true,true,Some(source),true)?;
-    if edit_cage_aligned(source,&evaluated) {return Ok(Some(evaluated.positions));}
+    if edit_cage_aligned(source,&evaluated) {return Ok(Some(evaluated.positions.into_vec()));}
     Ok(mapped_edit_cage_positions(source,&evaluated))
 }
 
@@ -1910,7 +1911,7 @@ pub(crate) fn mapped_edit_cage_positions(source:&Mesh,evaluated:&Mesh)->Option<V
             }
         }
     }
-    Some(mapped)
+    Some(mapped.into_vec())
 }
 
 pub(crate) fn evaluated_edit_cage(file:&Blend<'_>,object:u64,source:&Mesh)->Result<Option<Mesh>> {
@@ -1966,7 +1967,7 @@ pub(super) fn modifier_cage(
     } else {
         decoded = file.mesh(object.data)?;
         if include_prefix && file.get(decoded.old).is_some_and(|v| v.ptr("key") != 0) {
-            decoded.positions = super::shapes::positions_for_object(&file, object_old, &decoded, frame)?;
+            decoded.positions = super::shapes::positions_for_object(&file, object_old, &decoded, frame)?.into();
             decoded.normals.clear();
             decoded.custom_normals = None;
         }
@@ -2184,7 +2185,7 @@ pub(crate) fn hair_edit_emitter(
     if !has_shape && !has_prefix {return Ok(source);}
     let frame = match frame {Some(frame)=>frame,None=>nodes_mesh::saved_frame(&file)?};
     if has_shape {
-        source.positions = super::shapes::positions_for_object(&file, object_old, &source, frame)?;
+        source.positions = super::shapes::positions_for_object(&file, object_old, &source, frame)?.into();
         source.normals.clear();
         source.custom_normals = None;
     }
@@ -2243,7 +2244,7 @@ pub(in crate::blend_bridge) fn hair_emitter_pair(
     if first_arm || first_cache {
         let pts = skin.context("missing emitter skin")?;
         ensure!(pts.len() == working.positions.len(), "emitter skin count");
-        working.positions = pts;
+        working.positions = pts.into();
         working.normals.clear();
         working.custom_normals = None;
         start_idx = 1;
@@ -2316,7 +2317,7 @@ pub(in crate::blend_bridge) fn cloth_orco(
         return Ok(Some(rest));
     }
     let mut source = file.mesh(object.data)?;
-    source.positions = rest;
+    source.positions = rest.into();
     source.normals.clear();
     source.custom_normals = None;
     let prefix = object.modifiers[..stop].iter().filter(construct)
@@ -2324,7 +2325,7 @@ pub(in crate::blend_bridge) fn cloth_orco(
     let mut remaining = usize::MAX;
     match run_stack(file, object, &source, true, prefix, &[], &mut remaining, nodes,
         StackEnd::Before(modifier), None, &mut Vec::new(), false)? {
-        StackResult::Mesh(mesh, _) => Ok(Some(mesh.positions)),
+        StackResult::Mesh(mesh, _) => Ok(Some(mesh.positions.into_vec())),
         StackResult::Render(_) | StackResult::Viewer(_) => anyhow::bail!("cloth rest-shape stack did not return a polygon cage"),
     }
 }
@@ -2359,7 +2360,7 @@ pub(super) fn target_mesh(
         let mut mesh = file.mesh(object.data)?;
         let skin = nodes.skins.get(&object_old).map(|points| points.to_vec());
         if skin.is_none() && file.get(mesh.old).is_some_and(|v| v.ptr("key") != 0) {
-            mesh.positions = super::shapes::positions_for_object(file, object_old, &mesh, nodes_mesh::saved_frame(file)?)?;
+            mesh.positions = super::shapes::positions_for_object(file, object_old, &mesh, nodes_mesh::saved_frame(file)?)?.into();
             mesh.normals.clear();
             mesh.custom_normals = None;
         }
@@ -2485,7 +2486,7 @@ pub(super) fn target_geometry(
     let mut mesh = file.mesh(object.data)?;
     let skin = nodes.skins.get(&object_old).map(|points| points.to_vec());
     if skin.is_none() && file.get(mesh.old).is_some_and(|v| v.ptr("key") != 0) {
-        mesh.positions = super::shapes::positions_for_object(file, object_old, &mesh, nodes_mesh::saved_frame(file)?)?;
+        mesh.positions = super::shapes::positions_for_object(file, object_old, &mesh, nodes_mesh::saved_frame(file)?)?.into();
         mesh.normals.clear();
         mesh.custom_normals = None;
     }
@@ -2679,7 +2680,7 @@ fn run_stack<'a>(
     let mut beveled = false;
     let mut masked_current = false;
     let mut ordered_current = false;
-    let mut prev_deform_cos: Option<Vec<[f32; 3]>> = None;
+    let mut prev_deform_cos: Option<MeshColumn<[f32; 3]>> = None;
     let mut face_strength: Option<Vec<i32>> = None;
     let mut stack = Vec::new();
     let last_bevel = active.iter().rposition(|m| m.kind == "BEVEL");
@@ -2740,12 +2741,12 @@ fn run_stack<'a>(
                     }
                     fluid_stack::Stage::Grids(geo) => {
                         stack.clear();
-                        current = Some(Mesh { face_offsets: vec![0], ..Default::default() });
+                        current = Some(Mesh { face_offsets: vec![0].into(), ..Default::default() });
                         carry = Some(geo);
                     }
                     fluid_stack::Stage::Volume(volume) => {
                         stack.clear();
-                        current = Some(Mesh { face_offsets: vec![0], ..Default::default() });
+                        current = Some(Mesh { face_offsets: vec![0].into(), ..Default::default() });
                         carry = None;
                         if matches!(end, StackEnd::Render) && nodes.active.borrow().is_empty() {
                             nodes.volume_outputs.borrow_mut().entry(object.old).or_default().push(volume);
@@ -2782,7 +2783,7 @@ fn run_stack<'a>(
                     raw, mesh, &original, dir, f64::from(nodes_mesh::saved_frame(file)?), cache_geometry::saved_fps(file),
                 ) && positions.len() == mesh.positions.len()
                 {
-                    mesh.positions = positions;
+                    mesh.positions = positions.into();
                     mesh.normals.clear();
                 }
             }
@@ -2799,7 +2800,7 @@ fn run_stack<'a>(
             let mesh = current.get_or_insert_with(|| source.clone());
             if cache_geometry::apply_deformable(file, nodes, object, m, raw, mesh, warnings)? {
                 if let Some(mut g) = carried {
-                    g.positions.clone_from(&mesh.positions);
+                    g.positions.clear(); g.positions.extend_from_slice(&mesh.positions);
                     carry = Some(g);
                 }
                 ordered_current = true;
@@ -2990,7 +2991,7 @@ fn run_stack<'a>(
                 && let Some(mut geo) = carried
                 && geo.positions.len() == output.positions.len()
             {
-                geo.positions.clone_from(&output.positions);
+                geo.positions.clear(); geo.positions.extend_from_slice(&output.positions);
                 carry = Some(geo);
             }
             ordered_current = m.kind != "HOOK" || after_ordered || current.is_none();
@@ -3249,7 +3250,7 @@ fn run_stack<'a>(
                     && let (Some(mut g), Some(cur)) = (carried, current.as_ref())
                     && g.positions.len() == cur.positions.len()
                 {
-                    g.positions.clone_from(&cur.positions);
+                    g.positions.clear(); g.positions.extend_from_slice(&cur.positions);
                     carry = Some(g);
                 }
             }
@@ -3271,7 +3272,7 @@ fn run_stack<'a>(
             let dir = nodes.simzone_dir.unwrap_or(std::path::Path::new("."));
             let result = ocean_geometry::apply(file, raw, mesh, frame, dir, remaining)?;
             if raw.int("geometry_mode") == 1 && let Some(mut g) = carried {
-                g.positions.clone_from(&result.positions);
+                g.positions.clear(); g.positions.extend_from_slice(&result.positions);
                 carry = Some(g);
             }
             current = Some(result);
@@ -3382,7 +3383,7 @@ fn run_stack<'a>(
             };
             charge(remaining, mesh.corner_verts.len().max(mesh.positions.len()))?;
             if mesh.weights.is_empty() {
-                mesh.weights.resize_with(mesh.positions.len(), Vec::new);
+                mesh.weights = DeformWeights::empty_rows(mesh.positions.len());
             }
             ensure!(
                 mesh.weights.len() == mesh.positions.len(),
@@ -3392,7 +3393,7 @@ fn run_stack<'a>(
             let saved_prev = mesh.positions.clone();
             mesh.positions =
                 super::rigs::skin_generated(file, object, m, &mesh, prev_cos.as_deref(), nodes, true)
-                    .context("unsupported armature stack")?;
+                    .context("unsupported armature stack")?.into();
             // A chain of multi-modifiers keeps blending with the first input.
             let multi = file.get(m.old).is_some_and(|v| v.int("multi") != 0);
             prev_deform_cos = prev_cos.clone().filter(|_| multi).or(Some(saved_prev));
@@ -3405,7 +3406,7 @@ fn run_stack<'a>(
             if let Some(mut g) = carried
                 && g.positions.len() == mesh.positions.len()
             {
-                g.positions.clone_from(&mesh.positions);
+                g.positions.clear(); g.positions.extend_from_slice(&mesh.positions);
                 carry = Some(g);
             }
             current = Some(mesh);
@@ -3468,7 +3469,7 @@ fn run_stack<'a>(
             // the interpreter cannot hand on: it would give every vertex
             // an empty list where Blender still has the weights.
             let unweighted = carried.is_none()
-                && source.weights.iter().any(|list| !list.is_empty())
+                && source.weights.has_entries()
                 && mesh.weights.len() != mesh.positions.len();
             let trusted =
                 (carried.is_some() || ordered) && last_bevel.is_none_or(|bevel| bevel < index);
@@ -3560,7 +3561,7 @@ fn run_stack<'a>(
                     Ok((mesh, slot))
                 })
                 .map_err(|error| first_error.unwrap_or(error))?;
-            generated.material_indices = vec![slot as i32; generated.face_count()];
+            generated.material_indices = vec![slot as i32; generated.face_count()].into();
             current = Some(generated);
             return Ok(StepFlow::Continue);
         }
@@ -3983,6 +3984,13 @@ fn run_stack<'a>(
     }
     let mesh = current.as_ref().unwrap_or(source);
     let resolved = cage_render_slots(mesh,object,slots);
+    if stack.is_empty() && let Some(cache) = nodes.geometry_cache {
+        charge(remaining, mesh.positions.len().max(mesh.corner_verts.len()))?;
+        store_cage(&mut evaluated_cage, keep_provenance, || mesh.clone());
+        let mut render = cache.topology.lower(mesh, resolved.into_owned())?;
+        cap_geometry::flat_caps(mesh, &mut render);
+        return Ok(StackResult::Render(render));
+    }
     Ok(StackResult::Render(finish_with_cage(
         mesh,
         &stack,
@@ -4261,7 +4269,7 @@ fn compact_polygon_domain(mesh: &mut Mesh) -> Option<()> {
     }
     let mut out = Mesh {
         positions: remap.point.iter().map(|&i| mesh.positions[i]).collect(),
-        face_offsets: if mesh.corner_verts.is_empty() { vec![0] } else { mesh.face_offsets.clone() },
+        face_offsets: if mesh.corner_verts.is_empty() { vec![0].into() } else { mesh.face_offsets.clone() },
         ..Default::default()
     };
     for &i in &remap.edge {
@@ -4329,7 +4337,7 @@ fn evaluate_unpacked(mesh: &Mesh, stack: &[Step], remaining: &mut usize) -> Resu
     {
         return Ok(Mesh {
             old: mesh.old,
-            face_offsets: vec![0],
+            face_offsets: vec![0].into(),
             ..Default::default()
         });
     }
@@ -4419,7 +4427,7 @@ fn pack_subsurf_corner_normals(mesh: &mut Mesh) -> Result<()> {
     mesh.set_layer(ba_blend::mesh::AttributeLayer::from_short_pairs("custom_normal", MeshDomain::Corner, &pairs));
     mesh.set_layer(ba_blend::mesh::AttributeLayer::from_bools("sharp_edge", MeshDomain::Edge, &sharp));
     mesh.custom_normals = Some(CustomNormals::Encoded(MeshDomain::Corner, pairs));
-    mesh.sharp_edge = sharp;
+    mesh.sharp_edge = sharp.into();
     Ok(())
 }
 
@@ -4435,12 +4443,12 @@ mod tests {
             .collect::<Vec<_>>()
             .into();
         let mut mesh = Mesh {
-            corner_verts: vec![0, 1, 2, 3, 1, 4, 2],
-            face_offsets: vec![0, 4, 7],
-            edges: vec![[1, 2], [2, 3], [3, 0], [0, 1], [1, 4], [4, 2], [3, 4]],
-            positions: vec![[0., -0., 0.], [1., 0., 0.], [1., 1., 0.], [0., 1., 0.], [2., 0., 0.]],
-            material_indices: vec![2, 3],
-            sharp_face: vec![true, false],
+            corner_verts: vec![0, 1, 2, 3, 1, 4, 2].into(),
+            face_offsets: vec![0, 4, 7].into(),
+            edges: vec![[1, 2], [2, 3], [3, 0], [0, 1], [1, 4], [4, 2], [3, 4]].into(),
+            positions: vec![[0., -0., 0.], [1., 0., 0.], [1., 1., 0.], [0., 1., 0.], [2., 0., 0.]].into(),
+            material_indices: vec![2, 3].into(),
+            sharp_face: vec![true, false].into(),
             uvs: uv.clone(),
             uv_maps: vec![Float2Attribute { name: "UV".to_owned(), domain: MeshDomain::Corner, values: uv }],
             ..Mesh::default()
@@ -4519,9 +4527,9 @@ mod tests {
                 [0., 2., 0.],
                 [2., -2., 0.],
                 [0., -2., 0.],
-            ],
-            corner_verts: vec![0, 1, 2, 3, 0, 1, 4, 5],
-            face_offsets: vec![0, 4, 8],
+            ].into(),
+            corner_verts: vec![0, 1, 2, 3, 0, 1, 4, 5].into(),
+            face_offsets: vec![0, 4, 8].into(),
             ..Default::default()
         };
         let op = Step::Subdivision(
@@ -4538,8 +4546,8 @@ mod tests {
         mesh.positions.truncate(4);
         mesh.positions
             .extend([[-1., 0., 0.], [0., -1., 0.], [0., 0., 1.]]);
-        mesh.corner_verts = vec![0, 1, 2, 3, 0, 4, 5, 0, 5, 6, 0, 6, 4, 4, 6, 5];
-        mesh.face_offsets = vec![0, 4, 7, 10, 13, 16];
+        mesh.corner_verts = vec![0, 1, 2, 3, 0, 4, 5, 0, 5, 6, 0, 6, 4, 4, 6, 5].into();
+        mesh.face_offsets = vec![0, 4, 7, 10, 13, 16].into();
         let result = evaluate(&mesh, &[op], &mut 4096)?;
         assert_eq!(result.positions[0], [0.; 3]);
         assert!((result.positions[4][0] + 5. / 12.).abs() < 1e-6);
@@ -4549,11 +4557,11 @@ mod tests {
     #[test]
     fn subdivision_distinguishes_single_from_uniform_edge_selection() -> Result<()> {
         let mut mesh = Mesh {
-            positions: vec![[0., 0., 0.], [1., 0., 0.], [1., 1., 0.], [0., 1., 0.]],
-            edges: vec![[0, 1], [1, 2], [2, 3], [3, 0]],
-            corner_edges: vec![0, 1, 2, 3],
-            corner_verts: vec![0, 1, 2, 3],
-            face_offsets: vec![0, 4],
+            positions: vec![[0., 0., 0.], [1., 0., 0.], [1., 1., 0.], [0., 1., 0.]].into(),
+            edges: vec![[0, 1], [1, 2], [2, 3], [3, 0]].into(),
+            corner_edges: vec![0, 1, 2, 3].into(),
+            corner_verts: vec![0, 1, 2, 3].into(),
+            face_offsets: vec![0, 4].into(),
             ..Default::default()
         };
         let op = Step::Subdivision(
@@ -4577,9 +4585,9 @@ mod tests {
     #[test]
     fn object_mirror_welds_only_corresponding_seam_vertices() -> Result<()> {
         let mesh = Mesh {
-            positions: vec![[1.001, 0., 0.], [1.001, 0.001, 0.], [2., 0., 0.]],
-            face_offsets: vec![0, 3],
-            corner_verts: vec![0, 1, 2],
+            positions: vec![[1.001, 0., 0.], [1.001, 0.001, 0.], [2., 0., 0.]].into(),
+            face_offsets: vec![0, 3].into(),
+            corner_verts: vec![0, 1, 2].into(),
             uvs: vec![[0., 0.], [0., 1.], [1., 0.]].into(),
             ..Default::default()
         };
@@ -4633,7 +4641,7 @@ mod tests {
     #[test]
     fn orthogonal_reflex_corner_does_not_use_convex_stencil() -> Result<()> {
         let mut source = Mesh {
-            face_offsets: vec![0],
+            face_offsets: vec![0].into(),
             ..Mesh::default()
         };
         let ring = [
@@ -4668,11 +4676,11 @@ mod tests {
     #[test]
     fn shortest_diagonal_before_subdivision() -> Result<()> {
         let mesh = Mesh {
-            positions: vec![[0., 0., 0.], [1., 0., 0.], [2., 2., 0.], [0., 1., 0.]],
-            corner_verts: vec![0, 1, 2, 3],
-            face_offsets: vec![0, 4],
-            material_indices: vec![3],
-            sharp_face: vec![true],
+            positions: vec![[0., 0., 0.], [1., 0., 0.], [2., 2., 0.], [0., 1., 0.]].into(),
+            corner_verts: vec![0, 1, 2, 3].into(),
+            face_offsets: vec![0, 4].into(),
+            material_indices: vec![3].into(),
+            sharp_face: vec![true].into(),
             uvs: vec![[0., 0.], [1., 0.], [1., 1.], [0., 1.]].into(),
             ..Mesh::default()
         };
@@ -4698,10 +4706,10 @@ mod tests {
     #[test]
     fn solidify_even_and_rim_preserve_budget_and_uv() -> Result<()> {
         let mesh = Mesh {
-            positions: vec![[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]],
-            corner_verts: vec![0, 1, 2],
-            face_offsets: vec![0, 3],
-            material_indices: vec![0],
+            positions: vec![[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]].into(),
+            corner_verts: vec![0, 1, 2].into(),
+            face_offsets: vec![0, 3].into(),
+            material_indices: vec![0].into(),
             uvs: vec![[0., 0.], [1., 0.], [0., 1.]].into(),
             ..Mesh::default()
         };

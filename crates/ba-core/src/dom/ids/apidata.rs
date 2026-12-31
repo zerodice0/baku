@@ -298,6 +298,11 @@ impl NativeEngine {
         self.doc.apidata_cleared_users.get(&old).map_or(0, |&n| n.saturating_neg().max(0) as usize)
     }
 
+    /// Explicit session user overrides can change without editing SDNA.
+    pub fn has_apidata_user_overrides(&self) -> bool {
+        !self.doc.apidata_cleared_users.is_empty()
+    }
+
     /// The "real user" Blender gives an image or sound it opens: without any pointer
     /// to it the datablock is still written by the session's saves.
     pub fn apidata_user_real(&mut self, h: Handle) -> Result<()> {

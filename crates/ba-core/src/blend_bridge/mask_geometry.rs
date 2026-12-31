@@ -24,7 +24,7 @@ pub(super) fn apply(raw: Value<'_>, src: &Mesh) -> Option<Mesh> {
                 .chain(mesh.array("vdata.layers"))
                 .any(|l| l.int("type") == 2 && l.ptr("data") != 0)
     });
-    if src.weights.is_empty() || (!has_deform && src.weights.iter().all(Vec::is_empty)) {
+    if src.weights.is_empty() || (!has_deform && !src.weights.has_entries()) {
         return if invert {
             Some(src.clone())
         } else {
@@ -54,7 +54,7 @@ pub(super) fn apply(raw: Value<'_>, src: &Mesh) -> Option<Mesh> {
 
 fn filter(src: &Mesh, keep: &[bool]) -> Option<Mesh> {
     let mut out = Mesh {
-        face_offsets: vec![0],
+        face_offsets: vec![0].into(),
         ..Default::default()
     };
     let mut remap = Remap::default();
@@ -107,14 +107,14 @@ mod tests {
     #[test]
     fn mask_gathers_face_material_and_loops_without_dropping_loose_vertices() {
         let mesh = Mesh {
-            positions: vec![[0.; 3]; 5],
-            edges: vec![[0, 1], [1, 2], [2, 0], [2, 3], [3, 0]],
-            face_offsets: vec![0, 3, 6],
-            corner_verts: vec![0, 1, 2, 0, 2, 3],
-            corner_edges: vec![0, 1, 2, 2, 3, 4],
-            sharp_edge: vec![false, false, true, false, false],
+            positions: vec![[0.; 3]; 5].into(),
+            edges: vec![[0, 1], [1, 2], [2, 0], [2, 3], [3, 0]].into(),
+            face_offsets: vec![0, 3, 6].into(),
+            corner_verts: vec![0, 1, 2, 0, 2, 3].into(),
+            corner_edges: vec![0, 1, 2, 2, 3, 4].into(),
+            sharp_edge: vec![false, false, true, false, false].into(),
             uvs: (0..6).map(|i| [i as f32, 0.]).collect(),
-            material_indices: vec![1, 2],
+            material_indices: vec![1, 2].into(),
             ..Default::default()
         };
         let out = filter(&mesh, &[true, false, true, true, true]).unwrap();

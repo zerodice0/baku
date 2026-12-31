@@ -242,7 +242,7 @@ pub(super) fn apply(
         selected[b] = selected[a];
     }
     let mut out = Mesh {
-        face_offsets: vec![0],
+        face_offsets: vec![0].into(),
         ..Default::default()
     };
     let mut parents = Vec::new();
@@ -250,7 +250,7 @@ pub(super) fn apply(
     let mut inset = vec![Vec::<i32>::new(); n];
     let mut paths = vec![[0; 4]; n];
     let mut emit = |indices: &[i32], owner: usize, generated: bool| {
-        out.corner_verts.extend(indices);
+        out.corner_verts.extend_from_slice(indices);
         out.face_offsets.push(out.corner_verts.len() as i32);
         let source = src.material_indices.get(owner).copied().unwrap_or(0);
         out.material_indices.push(if generated {

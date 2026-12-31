@@ -1508,8 +1508,8 @@ fn object_mesh_snapshot(args: Vec<HostValue>) -> Host {
         let matches_authored = std::sync::OnceLock::new();
         let column = host::sync(move |args, _| -> Host {
             let mut captured = captured.lock().unwrap();
-            // The VM retains registered host functions until the run ends.
-            // A no-argument call releases the buffers without keeping a second callback.
+            // Explicit invalidation frees the backing even when script code
+            // still holds the expired mesh wrapper.
             if args.is_empty() {
                 drop(captured.take());
                 return Ok(HostValue::Undefined);
@@ -1644,7 +1644,7 @@ fn object_mesh_snapshot(args: Vec<HostValue>) -> Host {
             ("name", name),
             ("materials", materials),
             ("lengths", lengths),
-            ("column", HostValue::Function(column)),
+            ("column", HostValue::Function(column.collect_when_unreachable())),
         ]))
     })
 }

@@ -75,14 +75,14 @@ fn require_evaluated_geometry(
         invalid(&msg)
     })?;
     Ok(ba_core::dom::mesh::MeshGeometry {
-        positions: mesh.positions,
-        edges: mesh.edges,
-        face_offsets: mesh.face_offsets,
-        corner_verts: mesh.corner_verts,
+        positions: mesh.positions.into_vec(),
+        edges: mesh.edges.into_vec(),
+        face_offsets: mesh.face_offsets.into_vec(),
+        corner_verts: mesh.corner_verts.into_vec(),
         uvs: mesh.uvs.as_ref().to_vec(),
-        material_indices: mesh.material_indices,
-        sharp_face: mesh.sharp_face,
-        sharp_edge: mesh.sharp_edge,
+        material_indices: mesh.material_indices.into_vec(),
+        sharp_face: mesh.sharp_face.into_vec(),
+        sharp_edge: mesh.sharp_edge.into_vec(),
     })
 }
 

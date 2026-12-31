@@ -2358,7 +2358,7 @@ fn bsg_from_authored(
     authored: &BlendMesh,
     existing_slots: &[ba_scene_graph::Id],
 ) -> Result<ba_scene_graph::Mesh> {
-    let positions: Vec<[f32; 3]> = authored.positions.clone();
+    let positions = authored.positions.as_slice();
     let mut indices = Vec::new();
     let mut tri_material = Vec::new();
     let mut normals = Vec::new();
@@ -2413,7 +2413,7 @@ fn bsg_from_authored(
     }
     let tri_flags = vec![0u8; indices.len()];
     Ok(ba_scene_graph::Mesh {
-        positions: positions.into(),
+        positions: authored.positions.shared_vec().map(Into::into).unwrap_or_default(),
         indices: indices.into(),
         normals: normals.into(),
         corner_normals: true,

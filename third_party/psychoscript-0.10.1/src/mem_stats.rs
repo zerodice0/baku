@@ -495,7 +495,13 @@ fn obj_payload_bytes(
             gen_state_bytes(g, seen_shared)
         }
         Kind::ListIter { items, .. } => arc_slice_bytes(items, seen_shared, false),
-        Kind::HostItems(_) => size_of::<[Value; 3]>(),
+        Kind::HostItems(hooks) => {
+            if Arc::strong_count(hooks) == 1 || seen_shared.insert(arc_addr(hooks)) {
+                arc_overhead().saturating_add(size_of::<[Value; 3]>())
+            } else {
+                0
+            }
+        }
         Kind::Combinator(c) => size_of::<Combinator>().saturating_add(vec_bytes(&c.values)),
         Kind::RegExp(r) => size_of::<crate::builtins::regexp::RegExpData>()
             .saturating_add(compiled_regexp_bytes(&r.compiled, seen_shared)),
@@ -690,6 +696,7 @@ fn loaded_code_bytes(lc: &LoadedCodeState, seen_shared: &mut HashSet<usize>) -> 
 fn host_bytes(vm: &Vm, seen_shared: &mut HashSet<usize>) -> usize {
     let h = &vm.host;
     let mut bytes = vec_bytes(&h.functions)
+        .saturating_add(vec_bytes(&h.returned_function_free))
         .saturating_add(vec_bytes(&h.calls))
         .saturating_add(vec_bytes(&h.results))
         .saturating_add(vec_bytes(&h.restarts))
@@ -1043,6 +1050,9 @@ pub(crate) fn measure_allocated(vm: &Vm, seen_shared: &mut HashSet<usize>) -> Al
     }
     if let Some(cache) = vm.regexp_cache.as_deref() {
         vm_tables = vm_tables.saturating_add(cache.heap_bytes(seen_shared));
+    }
+    if let Some(cache) = vm.host_objects.as_deref() {
+        vm_tables = vm_tables.saturating_add(cache.table_bytes());
     }
 
     // 4. Prototypes (`protos_owned` vs `protos_shared`), using internal refcounts so closures

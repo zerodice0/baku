@@ -158,7 +158,7 @@ impl Frame {
         if !state.posed.skins.contains_key(&old)
             && file.get(source.old).is_some_and(|m| m.ptr("key") != 0)
         {
-            source.positions = shapes::positions_for_object(file, old, &source, self.time)?;
+            source.positions = shapes::positions_for_object(file, old, &source, self.time)?.into();
             source.normals.clear();
             source.custom_normals = None;
         }

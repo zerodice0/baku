@@ -527,7 +527,7 @@ impl Bevel {
         {
             out.vertex_groups.clone_from(&source.vertex_groups);
             out.weights = vert_sources()
-                .map(|i| source.weights.get(i).cloned().unwrap_or_default())
+                .map(|i| source.weights.get(i).unwrap_or_default())
                 .collect();
         }
         let vert_map: Vec<usize> = vert_sources().collect();

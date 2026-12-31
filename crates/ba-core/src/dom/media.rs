@@ -10,6 +10,7 @@ pub use editor::{EditorImageSample,EditorRenderPass,RenderChannel};
 pub(super) use editor::{EditorTextureSlot, UvSyncSelection};
 pub(super) use apidata::ApiImageBuffers;
 use std::{
+    borrow::Cow,
     collections::BTreeSet,
     io::Cursor,
     path::{Component, Path, PathBuf},
@@ -564,6 +565,12 @@ fn remove_image_packs(e: &mut Edit<'_>, key: Key, tile: Option<i64>) -> Result<(
 pub(super) fn set_image_packed_bytes_in(
     e: &mut Edit<'_>, key: Key, bytes: &[u8], path: &str, tile: Option<i64>,
 ) -> Result<()> {
+    set_image_pack(e, key, Cow::Borrowed(bytes), path, tile)
+}
+
+fn set_image_pack(
+    e: &mut Edit<'_>, key: Key, bytes: Cow<'_, [u8]>, path: &str, tile: Option<i64>,
+) -> Result<()> {
     remove_image_packs(e, key, tile)?;
     append_image_pack(e, key, bytes, path, 0, tile.unwrap_or(1001))?;
     if tile.is_none()
@@ -576,7 +583,7 @@ pub(super) fn set_image_packed_bytes_in(
 }
 
 fn append_image_pack(
-    e: &mut Edit<'_>, key: Key, bytes: &[u8], path: &str, view: i64, tile: i64,
+    e: &mut Edit<'_>, key: Key, bytes: Cow<'_, [u8]>, path: &str, view: i64, tile: i64,
 ) -> Result<()> {
     if path.as_bytes().contains(&0) {
         return Err(ShimError::invalid("path contains NUL"));
@@ -592,7 +599,10 @@ fn append_image_pack(
     let raw_old = if bytes.is_empty() {
         0
     } else {
-        e.raw(owner, bytes)?.old
+        match bytes {
+            Cow::Borrowed(bytes) => e.raw(owner, bytes)?.old,
+            Cow::Owned(bytes) => e.add_owned_raw_data(owner, bytes)?.old,
+        }
     };
     let packed = e.add(owner, "PackedFile", 1)?;
     e.int(packed, "size", size)?;
@@ -1096,7 +1106,7 @@ impl NativeEngine {
         self.edit(|e| {
             remove_image_packs(e, image.key, None)?;
             for (view, tile, path, bytes) in entries {
-                append_image_pack(e, image.key, bytes, path, *view, *tile)?;
+                append_image_pack(e, image.key, Cow::Borrowed(bytes), path, *view, *tile)?;
             }
             if generated {
                 e.int(image.key, "source", 1)?;
@@ -1145,6 +1155,14 @@ impl NativeEngine {
     }
 
     pub fn set_image_packed_bytes(&mut self, image: Handle, bytes: &[u8]) -> Result<()> {
+        self.set_packed_image_bytes(image, Cow::Borrowed(bytes))
+    }
+
+    pub fn set_image_packed_bytes_owned(&mut self, image: Handle, bytes: Vec<u8>) -> Result<()> {
+        self.set_packed_image_bytes(image, Cow::Owned(bytes))
+    }
+
+    fn set_packed_image_bytes(&mut self, image: Handle, bytes: Cow<'_, [u8]>) -> Result<()> {
         let value = self.value(image)?;
         if value.ty() != "Image" {
             return Err(ShimError::invalid(format!(
@@ -1159,7 +1177,7 @@ impl NativeEngine {
         let path = value.string(path_field).to_owned();
         self.writable(image)?;
         let key = image.key;
-        self.edit(move |e| set_image_packed_bytes_in(e, key, bytes, &path, None))
+        self.edit(move |e| set_image_pack(e, key, bytes, &path, None))
     }
 
     pub fn set_image_packed_bytes_for_export(&mut self, image: Handle, bytes: &[u8]) -> Result<()> {

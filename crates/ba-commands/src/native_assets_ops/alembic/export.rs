@@ -1078,8 +1078,8 @@ fn triangulated_corner_normals(
         positions: mesh.positions.clone(),
         edges: mesh.edges.clone(),
         corner_verts: rows(&mesh.corner_verts, Some(corners)).collect(),
-        corner_edges: Vec::with_capacity(corners.len()),
-        face_offsets: Vec::with_capacity(counts.len() + 1),
+        corner_edges: Vec::with_capacity(corners.len()).into(),
+        face_offsets: Vec::with_capacity(counts.len() + 1).into(),
         sharp_face: rows(&mesh.sharp_face, Some(faces)).collect(),
         sharp_edge: mesh.sharp_edge.clone(),
         ..mesh::Mesh::default()
@@ -1479,7 +1479,8 @@ fn mesh_geometry(
             });
         }
     }
-    out.positions = std::sync::Arc::try_unwrap(mesh).map_or_else(|mesh| mesh.positions.clone(), |mesh| mesh.positions);
+    out.positions = std::sync::Arc::try_unwrap(mesh)
+        .map_or_else(|mesh| mesh.positions.to_vec(), |mesh| mesh.positions.into_vec());
     Ok(out)
 }
 fn rows<'a, T: Copy>(v: &'a [T], map: Option<&'a [usize]>) -> impl Iterator<Item = T> + 'a {

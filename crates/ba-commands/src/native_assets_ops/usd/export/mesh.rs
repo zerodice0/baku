@@ -117,7 +117,7 @@ pub(super) fn write(
         let mut mesh = engine.mesh_read(object)?;
         match keys.blocks.get(keys.basis) {
             Some(basis) if basis.positions.len() == mesh.positions.len() => {
-                mesh.positions.clone_from(&basis.positions);
+                mesh.positions = basis.positions.clone().into();
             }
             _ => state.warn(format!("'{name}': its basis shape key does not match the mesh")),
         }
@@ -180,8 +180,8 @@ pub(super) fn write(
     geometry(state, &primitive, mesh_state.scheme, authored, engine, out, mesh_time)?;
     drop(mesh);
     let (indices, points) = std::sync::Arc::try_unwrap(primitive).map_or_else(
-        |mesh| (mesh.corner_verts.clone(), mesh.positions.clone()),
-        |mesh| (mesh.corner_verts, mesh.positions),
+        |mesh| (mesh.corner_verts.to_vec(), mesh.positions.to_vec()),
+        |mesh| (mesh.corner_verts.into_vec(), mesh.positions.into_vec()),
     );
     out.attr(None, "faceVertexIndices", "int[]", Value::Ints(Cow::Owned(indices)), mesh_time);
     out.attr(None, "points", "point3f[]", Value::Float3s(Cow::Owned(points)), mesh_time);
@@ -288,7 +288,7 @@ fn normals(mesh: &Mesh) -> DomResult<(&'static str, Vec<[f32; 3]>)> {
         return Ok(("faceVarying", mesh.auto_corner_normals().map_err(invalid)?));
     }
     let values = if mesh.normals.len() == mesh.positions.len() {
-        mesh.normals.clone()
+        mesh.normals.to_vec()
     } else {
         ba_blend::mesh::vertex_normals(&mesh.positions, &mesh.corner_verts, &mesh.face_offsets, None)
             .map_err(invalid)?

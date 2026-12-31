@@ -12,7 +12,7 @@ mod skin_armature;
 pub use relationships::SingleUserOptions;
 pub(super) mod view_layers;
 
-use view_layers::{add_bases_to_views, create_lc_tree};
+use view_layers::{add_base, add_bases_to_views, create_lc_tree};
 pub(super) use unlink::clear_pointers;
 
 
@@ -116,6 +116,14 @@ struct SceneInfo {
     scene: Key,
     master: Option<Key>,
     view_layers: Vec<Key>,
+}
+
+#[derive(Default)]
+struct DuplicateLinks {
+    scenes: Option<Vec<SceneInfo>>,
+    included: HashMap<(Key, Key), bool>,
+    collections: HashMap<Key, std::sync::Arc<super::CollectionData>>,
+    bases: HashMap<Key, std::sync::Arc<super::ViewData>>,
 }
 
 fn scene_infos(e: &Edit<'_>) -> Result<Vec<SceneInfo>> {
@@ -1230,6 +1238,18 @@ impl NativeEngine {
     }
 
     pub fn create_object(&mut self, name: &str, data: Option<Handle>) -> Result<Handle> {
+        self.create_linked_object(name, data, false).map(|(_, object)| object)
+    }
+
+    /// Reserve a new Mesh and its Object ID in one edit, in ordinary creation order.
+    pub fn create_mesh_object(&mut self, name: &str) -> Result<(Handle, Handle)> {
+        let (mesh, object) = self.create_linked_object(name, None, true)?;
+        Ok((mesh.expect("a new mesh was requested"), object))
+    }
+
+    fn create_linked_object(
+        &mut self, name: &str, data: Option<Handle>, new_mesh: bool,
+    ) -> Result<(Option<Handle>, Handle)> {
         let scene = self.active_scene()?;
         let master = self
             .ptr(scene, "master_collection")?
@@ -1254,7 +1274,17 @@ impl NativeEngine {
         let master_key = master.key;
         let scene_key = scene.key;
         let deferred = self.in_transaction && self.transaction_base.is_some();
-        let key = self.edit(move |e: &mut Edit<'_>| -> Result<Key> {
+        let (mesh, key) = self.edit(move |e: &mut Edit<'_>| -> Result<(Option<Key>, Key)> {
+            let mesh = if new_mesh {
+                let unique = super::unique_name(e.file, Kind::Mesh, name)?;
+                let key = e.add_id(Kind::Mesh, &unique)?;
+                set_defaults(e, Kind::Mesh, key, &unique, true)?;
+                e.note_mesh_topology(key.old, super::MeshTopologyProof::Typed);
+                Some(key)
+            } else {
+                None
+            };
+            let (object_type, data_old) = mesh.map_or((object_type, data_old), |mesh| (1, mesh.old));
             let unique = super::unique_name(e.file, Kind::Object, name)?;
             let object = e.add_id(Kind::Object, &unique)?;
             e.note_object_created(object.old());
@@ -1287,7 +1317,7 @@ impl NativeEngine {
                     true,
                 )?;
             }
-            Ok(object)
+            Ok((mesh, object))
         })?;
         if deferred {
             self.transaction_pending_link = Some(super::PendingLink {
@@ -1298,7 +1328,7 @@ impl NativeEngine {
         } else if self.in_transaction {
             self.transaction_created = Some(key.old());
         }
-        self.handle(key)
+        Ok((mesh.map(|key| self.handle(key)).transpose()?, self.handle(key)?))
     }
 
     pub(super) fn materialize_pending_link(&mut self) -> Result<()> {
@@ -1482,6 +1512,97 @@ impl NativeEngine {
             if typed {
                 e.note_topology_neutral();
             }
+            Ok(())
+        })
+    }
+
+    /// Duplicate in source order, keeping each copy's ID, collection link and
+    /// Base allocations interleaved as in a series of individual duplicates.
+    pub fn duplicate_objects(&mut self, objects: &[Handle], linked: bool) -> Result<Vec<Handle>> {
+        let mut links = DuplicateLinks::default();
+        let mut copies = HashMap::with_capacity(objects.len());
+        let mut ordered = Vec::with_capacity(objects.len());
+        let mut data_copies = HashMap::new();
+        let mut based = HashSet::new();
+        for &object in objects {
+            let memberships = self.object_collections(object)?;
+            let copy = self.copy_id(object)?;
+            if !linked && let Some(data) = self.ptr(object, "data")? {
+                let new_data = match data_copies.entry(data.old()) {
+                    std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
+                    std::collections::hash_map::Entry::Vacant(entry) => *entry.insert(self.copy_id(data)?),
+                };
+                self.set_ptr(copy, "data", Some(new_data))?;
+            }
+            based.clear();
+            for collection in memberships {
+                if self.value(collection)?.ptr("id.lib") != 0 { continue; }
+                self.link_duplicate(collection, copy, &mut links, &mut based)?;
+            }
+            copies.insert(object.old(), copy);
+            ordered.push(copy);
+        }
+        for &object in objects {
+            if let Some(parent) = self.ptr(object, "parent")?
+                && let Some(&parent) = copies.get(&parent.old())
+            {
+                self.set_ptr(copies[&object.old()], "parent", Some(parent))?;
+            }
+        }
+        if copies.len() != objects.len() {
+            for (copy, object) in ordered.iter_mut().zip(objects) {
+                *copy = copies[&object.old()];
+            }
+        }
+        Ok(ordered)
+    }
+
+    fn link_duplicate(
+        &mut self, collection: Handle, object: Handle, plan: &mut DuplicateLinks,
+        based: &mut HashSet<Key>,
+    ) -> Result<()> {
+        let collection = collection_target(self, collection)?;
+        self.writable(collection)?;
+        let object_old = object_target(self, object)?;
+        let typed = self.doc.mesh_topology.as_ref()
+            .is_some_and(|edits| edits.new_objects.contains(&object_old));
+        self.materialize_pending_link()?;
+        self.edit(|edit| {
+            use std::collections::hash_map::Entry;
+            let collection_data = match plan.collections.entry(collection.key) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => entry.insert(edit.collection_data(collection.key)?),
+            };
+            if !collection_data.object_links(object_old).is_empty() {
+                return Err(fail("object is already linked to the collection"));
+            }
+            add_collection_object(edit, collection.key, object_old)?;
+            if plan.scenes.is_none() { plan.scenes = Some(scene_infos(edit)?); }
+            for scene in plan.scenes.as_ref().unwrap() {
+                super::nested::rigid::linked_object(edit, scene.scene, collection.key, object.key)?;
+                let included = match plan.included.entry((scene.scene, collection.key)) {
+                    Entry::Occupied(entry) => *entry.get(),
+                    Entry::Vacant(entry) => *entry.insert(match scene.master {
+                        Some(master) => master == collection.key
+                            || scene_collections(edit, master, &HashSet::new())?.contains(&collection.old()),
+                        None => false,
+                    }),
+                };
+                if !included { continue; }
+                for &layer in &scene.view_layers {
+                    if !based.insert(layer) { continue; }
+                    // The original Base directory can also contain references
+                    // to not-yet allocated IDs in malformed input.
+                    let existing = match plan.bases.entry(layer) {
+                        Entry::Occupied(entry) => entry.into_mut(),
+                        Entry::Vacant(entry) => entry.insert(edit.view_data(layer)?),
+                    };
+                    if !existing.contains_object(object_old) {
+                        add_base(edit, scene.scene.owner, layer, object_old, view_layers::BASE_FLAG)?;
+                    }
+                }
+            }
+            if typed { edit.note_topology_neutral(); }
             Ok(())
         })
     }
@@ -1819,10 +1940,16 @@ impl NativeEngine {
         &mut self, objects: &[Handle], scene: Option<Handle>, warnings: &mut Vec<String>,
     ) -> Result<usize> {
         let file = self.document();
+        if objects.len() > 1 {
+            file.prepare_id_referrers(objects.iter().map(|object| object.old()));
+        }
         let mut allowed = Vec::with_capacity(objects.len());
         for &object in objects {
             let row = self.value(object)?;
-            let old = object_target(self, object)?;
+            if row.ty() != "Object" {
+                return Err(fail(format!("expected Object, got {}", row.ty())));
+            }
+            let old = object.old();
             let name = row.id_name();
             if row.int("id.tag") & 2 != 0 {
                 warnings.push(format!("Cannot delete indirectly linked object '{name}'"));
@@ -2249,6 +2376,32 @@ mod tests {
     fn master_handle(engine: &NativeEngine) -> Handle {
         let scene = engine.active_scene().unwrap();
         engine.ptr(scene, "master_collection").unwrap().unwrap()
+    }
+
+    #[test]
+    fn duplicate_link_plan_preserves_serialized_object_and_base_order() -> Result<()> {
+        let mut original = NativeEngine::new()?;
+        let first = master_handle(&original);
+        let second = original.create(Kind::Collection, "Also linked")?;
+        original.link_child(first, second)?;
+        let object = original.create(Kind::Object, "Another object")?;
+        original.link_object(first, object)?;
+        original.link_object(second, object)?;
+        let bytes = original.exact_save().to_vec();
+
+        let mut reference = NativeEngine::from_bytes(&bytes)?;
+        let mut bulk = NativeEngine::from_bytes(&bytes)?;
+        let sources = |engine: &NativeEngine| engine.collection_items(engine.active_scene()?, "objects");
+        for source in sources(&reference)? {
+            let copy = reference.copy_id(source)?;
+            for collection in reference.object_collections(source)? {
+                reference.link_object(collection, copy)?;
+            }
+        }
+        let objects = sources(&bulk)?;
+        bulk.duplicate_objects(&objects, true)?;
+        assert_eq!(bulk.exact_save(), reference.exact_save());
+        Ok(())
     }
 
     #[test]

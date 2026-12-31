@@ -2381,23 +2381,20 @@ pub(super) fn call(args: Vec<HostValue>) -> Host {
             }
             "graph_update" | "graph_ensure" => {
                 let tagged = !run.apidata_graphs.tags.is_empty();
-                let previous = run.apidata_graphs.snapshots.get(&h).map(|cp| cp.doc_generation());
+                let explicit = op == "graph_update";
+                run.engine.prepare_evaluated_view(tagged && !explicit)?;
+                let previous = run.apidata_graphs.snapshots.get(&h);
                 let revision = run.engine.doc_generation();
-                // The graph has already observed these validated rows even
-                // though nobody has requested a render snapshot for them.
-                let already_observed_rows = op == "graph_ensure" && !tagged
-                    && previous == Some(revision) && run.engine.can_defer_graph_render();
+                let time = (run.engine.frame(), run.engine.subframe().to_bits());
                 let rebuild = run.apidata_graphs.relations_dirty.remove(&h);
                 let keep_members = !rebuild && run.apidata_graphs.snapshots.get(&h)
                     .is_some_and(|checkpoint| run.engine.apidata_graph_relations_unchanged(checkpoint));
                 let changed = tagged || rebuild
-                    || previous.is_some_and(|rev| rev != revision)
-                    || (run.engine.has_deferred_eval() && !already_observed_rows);
+                    || previous.is_some_and(|cp| cp.doc_generation() != revision || cp.frame_time() != time);
                 if rebuild {
                     run.apidata_graphs.members.remove(&h);
                 }
                 use std::time::Instant;
-                let explicit = op == "graph_update" || tagged;
                 if !explicit && previous.is_some() && !changed {
                     return Ok(HostValue::Bool(false));
                 }
@@ -2412,19 +2409,20 @@ pub(super) fn call(args: Vec<HostValue>) -> Host {
                     timing.compositor_sockets = refresh_sockets(run.engine)?;
                 }
                 let start = Instant::now();
-                let deferred_rows = (!explicit && run.engine.can_defer_graph_render())
-                    || (!tagged && !run.engine.editor_geometry_timing_enabled()
-                        && (run.engine.update_local_position_viewport()
-                            || run.engine.update_local_modifier_viewport()));
-                if !deferred_rows {
-                    if run.engine.editor_geometry_timing_enabled() {
-                        run.engine.editor_profile_geometry()?;
-                    } else if explicit {
-                        run.engine.depsgraph_update()?;
-                    } else {
-                        run.engine.flush_deferred_eval()?;
-                    }
-                }
+                // Creating an evaluated view does not request any object's
+                // geometry. The checkpoint records the authored revision;
+                // evaluated ID access samples just the domain it reads.
+                let evaluated = if explicit && run.engine.editor_geometry_timing_enabled() {
+                    run.engine.editor_profile_geometry()?;
+                    true
+                } else if explicit && (tagged || !(run.engine.update_local_position_viewport()
+                    || run.engine.update_local_modifier_viewport()))
+                {
+                    run.engine.depsgraph_update()?;
+                    true
+                } else {
+                    false
+                };
                 timing.evaluate = start.elapsed();
                 if explicit {
                     timing.compositor_sockets = refresh_sockets(run.engine)?;
@@ -2444,7 +2442,7 @@ pub(super) fn call(args: Vec<HostValue>) -> Host {
                     timing.synchronize = start.elapsed();
                 }
                 run.apidata_graphs.timings.insert(h, timing);
-                if !deferred_rows {
+                if evaluated {
                     forward_evaluation_warnings(run);
                 }
                 if keep_members && let Some(members) = run.apidata_graphs.members.get_mut(&h) {

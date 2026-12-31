@@ -13,14 +13,14 @@ type Blocks<'a> = HashMap<H, Block<'a>>;
 #[derive(Clone, Copy)]
 enum Source<'a, 'b> {
     Blocks(&'b Blocks<'a>),
-    Pending(&'a HashMap<H, Arc<Slab>>),
+    Pending(&'a HashMap<H, crate::slab::SlabRef>),
 }
 
 impl<'a> Source<'a, '_> {
     fn get(self, hash: &H) -> Option<Block<'a>> {
         match self {
             Self::Blocks(blocks) => blocks.get(hash).copied(),
-            Self::Pending(slabs) => slabs.get(hash).map(|s| (s.entry, None, Some(s.as_ref()))),
+            Self::Pending(slabs) => slabs.get(hash).map(|s| (s.entry, None, Some(&**s))),
         }
     }
 
@@ -114,7 +114,7 @@ pub(crate) fn reachable<'a>(
 
 pub(crate) fn reachable_pending(
     root: H,
-    slabs: &HashMap<H, Arc<Slab>>,
+    slabs: &HashMap<H, crate::slab::SlabRef>,
 ) -> Result<(HashSet<H>, Option<EntityEdges>), Error> {
     let source = Source::Pending(slabs);
     check(root, source, None, None, None, true, true)
@@ -704,24 +704,28 @@ impl<'a> Walk<'_, 'a> {
                 }
             }
         }
-        // 0 = unvisited, 1 = visiting, 2 = done.
-        let mut colors = HashMap::<Id, u8>::new();
-        let mut chain = Vec::new();
-        for &(id, parent) in &parents {
-            if parent == [0; 16] || colors.get(&id) == Some(&2) { continue; }
-            let mut current = id;
-            loop {
-                match colors.get(&current).copied().unwrap_or(0) {
-                    2 => break,
-                    1 => return Err(Error::Depth),
-                    _ => {}
+        // Rows already have a stable rank. Allocate one byte per entity only
+        // if there is a parent edge, and follow ranks without hashing IDs.
+        if parents.iter().any(|&(_, parent)| parent != [0; 16]) {
+            let mut colors = vec![0u8; parents.len()];
+            let mut chain = Vec::new();
+            for (start, &(_, parent)) in parents.iter().enumerate() {
+                if parent == [0; 16] || colors[start] == 2 { continue; }
+                let mut current = start;
+                loop {
+                    match colors[current] {
+                        2 => break,
+                        1 => return Err(Error::Depth),
+                        _ => {}
+                    }
+                    colors[current] = 1;
+                    chain.push(current);
+                    let parent = parents[current].1;
+                    if parent == [0; 16] { break; }
+                    current = parent_index(&parents, &parent).ok_or(Error::Reference)?;
                 }
-                colors.insert(current, 1);
-                chain.push(current);
-                current = parents[parent_index(&parents, &current).ok_or(Error::Reference)?].1;
-                if current == [0; 16] { break; }
+                for node in chain.drain(..) { colors[node] = 2; }
             }
-            for node in chain.drain(..) { colors.insert(node, 2); }
         }
         Ok(parents)
     }
@@ -833,19 +837,8 @@ fn directory_rows(bytes: &[u8]) -> Result<&[[u8; 48]], Error> {
     Ok(rows)
 }
 
-fn directory(mut c: &[u8]) -> Result<Directory, Error> {
-    if c.len() / 48 > wire::MAX_ENTRIES {
-        return Err(Error::Size);
-    }
-    let mut prev = [0; 16];
-    let mut d = Directory::new();
-    while !c.is_empty() {
-        let id = Id::read(&mut c)?;
-        require(id > prev, "directory order/null ID")?;
-        prev = id;
-        d.insert(id, H::read(&mut c)?);
-    }
-    Ok(d)
+fn directory(bytes: &[u8]) -> Result<Directory, Error> {
+    Ok(directory_rows(bytes)?.iter().map(|row| (row_id(row), row_hash(row))).collect())
 }
 
 fn determinant(rows: [&Affine; 3]) -> f64 {

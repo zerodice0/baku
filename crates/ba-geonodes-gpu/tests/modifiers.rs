@@ -105,12 +105,12 @@ fn modifier_parity_and_animated_weights() -> Result<()> {
     for modifier in [
         Modifier::Armature(Armature {
             bones: bones.clone(),
-            weights: vec![vec![(0, 0.4), (1, 0.6)]; 8],
+            weights: vec![vec![(0, 0.4), (1, 0.6)]; 8].into(),
             dual_quaternion: true,
         }),
         Modifier::Armature(Armature {
             bones,
-            weights: vec![vec![(0, 0.2), (1, 0.8)]; 8],
+            weights: vec![vec![(0, 0.2), (1, 0.8)]; 8].into(),
             dual_quaternion: false,
         }),
         Modifier::Array(Array {
@@ -233,7 +233,7 @@ fn lbs_normals_follow_the_transformed_plane() -> Result<()> {
         let bone = Mat4::from_rotation_y(0.7) * Mat4::from_scale(Vec3::new(2., 3., 0.5));
         let skin = Armature {
             bones: vec![bone],
-            weights: vec![vec![(0, 1.)]; 4],
+            weights: vec![vec![(0, 1.)]; 4].into(),
             dual_quaternion: false,
         };
         let result = skin.apply(&e, &plane)?;
@@ -422,7 +422,7 @@ fn f_c24_armature_dqs_preserves_bone_scale() -> anyhow::Result<()> {
     let mesh = Mesh::new(&cpu, &[Vec3::new(1.0, 0.0, 0.0)], Topology::default(), &[])?;
     let out = Armature {
         bones: vec![Mat4::from_scale(Vec3::splat(2.0))],
-        weights: vec![vec![(0, 1.0)]],
+        weights: vec![vec![(0, 1.0)]].into(),
         dual_quaternion: true,
     }
     .apply(&cpu, &mesh)?;

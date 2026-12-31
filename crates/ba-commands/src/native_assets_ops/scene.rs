@@ -443,7 +443,7 @@ fn polygon_geometry(
     evaluated: bool,
 ) -> Option<Mesh> {
     let mut mesh = Mesh::named(em.name);
-    mesh.positions = std::mem::take(&mut geometry.positions);
+    mesh.positions = std::mem::take(&mut geometry.positions).into_vec();
     mesh.face_offsets = geometry.face_offsets.iter().map(|&o| o as u32).collect();
     mesh.corners = geometry.corner_verts.iter().map(|&v| v as u32).collect();
     if geometry.uvs.len() == mesh.corners.len() {
@@ -938,23 +938,27 @@ pub(super) fn unroll_euler(rotation: &mut [f32; 3], previous: &mut Option<[f32; 
 
 /// Weld only vertices with the same position, skin influences and morph deltas.
 /// Normals and UVs remain per corner.
-fn weld(mesh: &mut Mesh) {
+fn weld(mesh: &mut Mesh, point_weld: &mut rustc_hash::FxHashMap<[u32; 3], u32>) {
     type WeldKey = ([u32; 3], Vec<(u32, u32)>, Vec<[u32; 3]>);
-    let mut seen: HashMap<WeldKey, u32> = HashMap::new();
-    let mut positions = Vec::new();
     let has_weights = mesh.weights.len() == mesh.positions.len();
     let bits = |v: f32| if v == 0. { 0 } else { v.to_bits() };
-    let remap: Vec<u32> = mesh
-        .positions
-        .iter()
-        .enumerate()
-        .map(|(idx, p)| {
-            let pos_key = p.map(bits);
+    let mut positions = Vec::with_capacity(mesh.positions.len());
+    let remap: Vec<u32> = if !has_weights && mesh.morph_targets.is_empty() {
+        point_weld.clear();
+        point_weld.reserve(mesh.positions.len());
+        mesh.positions.iter().map(|p| {
+            *point_weld.entry(p.map(bits)).or_insert_with(|| {
+                positions.push(*p);
+                positions.len() as u32 - 1
+            })
+        }).collect()
+    } else {
+        let mut seen = rustc_hash::FxHashMap::<WeldKey, u32>::with_capacity_and_hasher(
+            mesh.positions.len(), Default::default(),
+        );
+        mesh.positions.iter().enumerate().map(|(idx, p)| {
             let mut w_key = if has_weights {
-                mesh.weights[idx]
-                    .iter()
-                    .map(|&(j, w)| (j, bits(w)))
-                    .collect::<Vec<_>>()
+                mesh.weights[idx].iter().map(|&(j, w)| (j, bits(w))).collect::<Vec<_>>()
             } else {
                 Vec::new()
             };
@@ -962,13 +966,16 @@ fn weld(mesh: &mut Mesh) {
             let morph_key = mesh.morph_targets.iter()
                 .filter_map(|target| target.deltas.get(idx).map(|delta| delta.map(bits)))
                 .collect();
-            *seen.entry((pos_key, w_key, morph_key)).or_insert_with(|| {
+            *seen.entry((p.map(bits), w_key, morph_key)).or_insert_with(|| {
                 positions.push(*p);
                 positions.len() as u32 - 1
             })
-        })
-        .collect();
+        }).collect()
+    };
     let new_len = positions.len();
+    if new_len == mesh.positions.len() {
+        return;
+    }
     if has_weights {
         let mut weights = vec![None; new_len];
         for (old, held) in std::mem::take(&mut mesh.weights).into_iter().enumerate() {
@@ -1154,7 +1161,9 @@ fn bind_skin(
 
 /// Shading flags from corner normals: a face whose corners all carry its own
 /// normal is flat, and an edge whose two faces disagree at a vertex is sharp.
-fn shading(mesh: &Mesh) -> (Vec<bool>, Vec<bool>) {
+type ShadingEdges = rustc_hash::FxHashMap<u64, (u32, [u32; 2])>;
+
+fn shading(mesh: &Mesh, edges: &mut ShadingEdges) -> (Vec<bool>, Vec<bool>) {
     if mesh.normals.is_empty() {
         return (vec![true; mesh.face_count()], Vec::new());
     }
@@ -1163,11 +1172,19 @@ fn shading(mesh: &Mesh) -> (Vec<bool>, Vec<bool>) {
     let near = |a: Vec3, b: Vec3| a.dot(b) > 1.0 - 1e-4;
     let mut sharp_face = Vec::with_capacity(mesh.face_count());
     // A closed triangle mesh has half as many edges as corners.
-    let mut edges = rustc_hash::FxHashMap::with_capacity_and_hasher(mesh.corners.len() / 2, Default::default());
-    let mut sharp_edge = Vec::new();
+    edges.clear();
+    let capacity = (mesh.corners.len() / 2).min(mesh.positions.len().saturating_mul(3));
+    edges.reserve(capacity);
+    let mut sharp_edge = Vec::with_capacity(capacity);
     for face in mesh.faces() {
+        if face.is_empty() {
+            sharp_face.push(true);
+            continue;
+        }
         let own = mesh.face_normal(face.clone());
         let mut flat = true;
+        let first = normal_of(&mesh.normals[face.start]);
+        let mut na = first;
         for corner in face.clone() {
             let next = if corner + 1 == face.end {
                 face.start
@@ -1175,26 +1192,31 @@ fn shading(mesh: &Mesh) -> (Vec<bool>, Vec<bool>) {
                 corner + 1
             };
             let (a, b) = (mesh.corners[corner], mesh.corners[next]);
-            let (na, nb) = (
-                normal_of(&mesh.normals[corner]),
-                normal_of(&mesh.normals[next]),
-            );
+            let nb = if next == face.start { first } else { normal_of(&mesh.normals[next]) };
             flat = flat && near(na, own);
             // Keep the first pair in edge insertion order; every later face
             // compares with that pair, even when more than two meet here.
-            let (edge, pair) = if a < b { ((a, b), (na, nb)) } else { ((b, a), (nb, na)) };
+            let edge = (u64::from(a.min(b)) << 32) | u64::from(a.max(b));
             match edges.entry(edge) {
                 Entry::Vacant(slot) => {
-                    slot.insert((sharp_edge.len(), pair));
+                    let pair = [corner as u32, next as u32];
+                    slot.insert((sharp_edge.len() as u32, if a < b { pair } else { [pair[1], pair[0]] }));
                     sharp_edge.push(false);
                 }
                 Entry::Occupied(slot) => {
-                    let &(index, first) = slot.get();
-                    if !sharp_edge[index] && (!near(first.0, pair.0) || !near(first.1, pair.1)) {
+                    let &(index, [i, j]) = slot.get();
+                    let index = index as usize;
+                    // Compare in the first face's endpoint order, including nonmanifold edges.
+                    let (lo, hi) = if a < b { (na, nb) } else { (nb, na) };
+                    if !sharp_edge[index]
+                        && (!near(normal_of(&mesh.normals[i as usize]), lo)
+                            || !near(normal_of(&mesh.normals[j as usize]), hi))
+                    {
                         sharp_edge[index] = true;
                     }
                 }
             }
+            na = nb;
         }
         sharp_face.push(flat);
     }
@@ -1207,21 +1229,28 @@ fn shading(mesh: &Mesh) -> (Vec<bool>, Vec<bool>) {
 type Placement = ([f32; 3], [f32; 3], [f32; 3]);
 type Shading = (Vec<bool>, Vec<bool>);
 
+#[derive(Default)]
+struct PrepareScratch {
+    point_weld: rustc_hash::FxHashMap<[u32; 3], u32>,
+    shading_edges: ShadingEdges,
+}
+
 /// What installing a mesh works out from the mesh alone. The document is not
 /// involved, so [`build`] prepares every mesh before it writes the first.
 fn prepare(
-    mesh: &mut Mesh, merge_vertices: bool, point_normals: bool,
+    mesh: &mut Mesh, merge_vertices: bool, point_normals: bool, scratch: &mut PrepareScratch,
 ) -> Result<(Placement, Option<Shading>), String> {
     let placement = decompose(mesh.matrix()).unwrap_or_else(|| {
         mesh.bake();
         ([0.; 3], [0.; 3], [1.; 3])
     });
     if merge_vertices {
-        weld(mesh);
+        weld(mesh, &mut scratch.point_weld);
         // Welding can fold a face onto one vertex.
         mesh.sanitize()?;
     }
-    let shading = (mesh.sharp_faces.is_none() && !point_normals).then(|| shading(mesh));
+    let shading = (mesh.sharp_faces.is_none() && !point_normals)
+        .then(|| shading(mesh, &mut scratch.shading_edges));
     Ok((placement, shading))
 }
 
@@ -1927,7 +1956,8 @@ pub fn build(
     let plain = model.obj.curves.is_empty() && model.obj.point_normals.iter().all(Option::is_none)
         && model.skins.is_empty() && model.cameras.is_empty()
         && model.lights.is_empty() && model.import_parents.is_empty() && model.animations.is_empty()
-        && model.meshes.iter().all(|mesh| mesh.morph_targets.is_empty() && mesh.normals.is_empty()
+        && model.meshes.iter().all(|mesh| mesh.morph_targets.is_empty()
+            && (mesh.normals.is_empty() || mesh.sharp_faces.is_none())
             && mesh.colors.is_empty() && mesh.extra_uvs.is_empty() && mesh.custom_attrs.is_empty());
     let mut write = |engine: &mut NativeEngine| engine.defer_edit_no_flush(|engine| {
         let mut built = Built::default();
@@ -2028,17 +2058,16 @@ pub fn build(
         let mut mesh_keys = Vec::with_capacity(model.meshes.len());
         let point_normals = &model.obj.point_normals;
         let prepared: Vec<_> = std::mem::take(&mut model.meshes).into_par_iter().enumerate()
-            .map(|(index, mut mesh)| {
+            .map_init(PrepareScratch::default, |scratch, (index, mut mesh)| {
                 let point_normals = point_normals.get(index).is_some_and(Option::is_some);
-                let prepared = prepare(&mut mesh, options.merge_vertices, point_normals);
+                let prepared = prepare(&mut mesh, options.merge_vertices, point_normals, scratch);
                 (mesh, prepared)
             })
             .collect();
         for (index, (mut mesh, prepared)) in prepared.into_iter().enumerate() {
             let ((location, rotation, scale), shading) = prepared.map_err(ShimError::value)?;
             let name = id_name(engine, &mesh.name, "Mesh");
-            let data = engine.create(Kind::Mesh, &name)?;
-            let object = engine.create_object(&name, Some(data))?;
+            let (data, object) = engine.create_mesh_object(&name)?;
             // Variants address slots, so preserve their positions even when
             // two primitives share a material or start with empty slots.
             let indexed_variants = !mesh.variant_materials.is_empty();
@@ -2085,10 +2114,12 @@ pub fn build(
             let variant_materials = std::mem::take(&mut mesh.variant_materials);
             let base_positions = (!morph_targets.is_empty()).then(|| mesh.positions.clone());
             let corner_count = mesh.corners.len();
-            let mut edges: Vec<[i32; 2]> = mesh.edges.into_iter().map(|[a, b]| [a as i32, b as i32]).collect();
+            let mut edges: Vec<[i32; 2]> = bytemuck::allocation::cast_vec(mesh.edges);
             if !sharp_edge.is_empty() && !edges.is_empty() {
-                let mut seen = rustc_hash::FxHashSet::default();
                 let explicit = std::mem::take(&mut edges);
+                let reserved = sharp_edge.len() + explicit.len();
+                let mut seen = rustc_hash::FxHashSet::with_capacity_and_hasher(reserved, Default::default());
+                edges.reserve(reserved);
                 for face in mesh.face_offsets.windows(2) {
                     let ring = &mesh.corners[face[0] as usize..face[1] as usize];
                     for (&a, &b) in ring.iter().zip(ring.iter().cycle().skip(1)) {
@@ -2103,46 +2134,47 @@ pub fn build(
             }
             let mut sharp_edge = sharp_edge;
             if !edges.is_empty() && !sharp_edge.is_empty() { sharp_edge.resize(edges.len(), false); }
-            engine.mesh_replace(
+            engine.mesh_replace_owned(
                 data,
-                &MeshGeometry {
+                MeshGeometry {
                     positions: mesh.positions,
                     edges,
-                    face_offsets: mesh.face_offsets.into_iter().map(|o| o as i32).collect(),
-                    corner_verts: mesh.corners.into_iter().map(|v| v as i32).collect(),
+                    face_offsets: bytemuck::allocation::cast_vec(mesh.face_offsets),
+                    corner_verts: bytemuck::allocation::cast_vec(mesh.corners),
                     uvs: mesh.uvs,
                     material_indices,
                     sharp_face,
                     sharp_edge,
                 },
+                false,
             )?;
             if plain {
+                // Float split normals below validate shape and finiteness; they do
+                // not change the topology or invalidate the typed cage proof.
                 written.push(WrittenMesh { mesh: data, typed: engine.mesh_write_is_typed(data), new: true });
             }
-            use ba_core::dom::{MeshAttributeDomain, MeshAttributeType, MeshAttributeValues};
+            use ba_core::dom::{MeshAttributeDomain, MeshAttributeType};
             // Write secondary UV layers (TEXCOORD_1+)
             for (uv_name, uv_vals) in extra_uvs {
                 if uv_vals.len() == corner_count && corner_count > 0 {
-                    let flat: Vec<f32> = uv_vals.into_iter().flatten().collect();
-                    let _ = engine.mesh_attribute_set(
+                    let _ = engine.mesh_attribute_set_owned_floats(
                         data,
                         &uv_name,
                         MeshAttributeDomain::Corner,
                         MeshAttributeType::Float2,
-                        MeshAttributeValues::Floats(&flat),
+                        bytemuck::allocation::cast_vec(uv_vals),
                     );
                 }
             }
             // Write vertex colors (COLOR_0+)
             for (col_name, col_vals) in colors {
                 if col_vals.len() == corner_count && corner_count > 0 {
-                    let flat: Vec<f32> = col_vals.into_iter().flatten().collect();
-                    let _ = engine.mesh_attribute_set(
+                    let _ = engine.mesh_attribute_set_owned_floats(
                         data,
                         &col_name,
                         MeshAttributeDomain::Corner,
                         MeshAttributeType::FloatColor,
-                        MeshAttributeValues::Floats(&flat),
+                        bytemuck::allocation::cast_vec(col_vals),
                     );
                 }
             }
@@ -2156,12 +2188,12 @@ pub fn build(
                     _ => continue,
                 };
                 if vals.len() == corner_count * width && corner_count > 0 {
-                    let _ = engine.mesh_attribute_set(
+                    let _ = engine.mesh_attribute_set_owned_floats(
                         data,
                         &attr_name,
                         MeshAttributeDomain::Corner,
                         dtype,
-                        MeshAttributeValues::Floats(&vals),
+                        vals,
                     );
                 }
             }
@@ -2171,13 +2203,12 @@ pub fn build(
             } else if blender_normals && !mesh.normals.is_empty() && mesh.normals.len() == corner_count {
                 engine.api_mesh_set_custom_normals(data, &mesh.normals, false)?;
             } else if !mesh.normals.is_empty() && mesh.normals.len() == corner_count {
-                let flat = mesh.normals.as_flattened();
-                let _ = engine.mesh_attribute_set(
+                let _ = engine.mesh_attribute_set_owned_floats(
                     data,
                     "custom_normal",
                     MeshAttributeDomain::Corner,
                     MeshAttributeType::FloatVector,
-                    MeshAttributeValues::Floats(flat),
+                    bytemuck::allocation::cast_vec(mesh.normals),
                 );
             }
             // Keep the actual KeyBlock handles; names can be truncated or disambiguated.
@@ -2668,8 +2699,8 @@ pub fn build(
             if crate::native_script_ops::budget_expired() {
                 return Err(ShimError::invalid("import timed out (timeout_ms budget exceeded)"));
             }
-            if let Some(tex) = model.textures.get(tex_idx) {
-                engine.set_image_packed_bytes(handle, &tex.bytes)?;
+            if let Some(tex) = model.textures.get_mut(tex_idx) {
+                engine.set_image_packed_bytes_owned(handle, std::mem::take(&mut tex.bytes))?;
             }
         }
         built.bones = rigs.into_iter().map(|rig| rig.names).collect();

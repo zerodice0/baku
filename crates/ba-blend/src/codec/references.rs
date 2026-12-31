@@ -265,11 +265,11 @@ impl References {
             // Most addresses near a DATA record on the heap are other DATA
             // records. A bitmap per 512-byte address range compresses that
             // membership test and reuses it for pointers into the same range.
-            let pages = (cx.layout.unique_data.0.len() > 1024).then(|| {
+            let pages = (cx.layout.unique_data.pairs.len() > 1024).then(|| {
                 let mut pages = HashMap::<_, u64, super::FxBuildHasher>::default();
                 let mut page = 0;
                 let mut bits = 0_u64;
-                for &(old, _) in &cx.layout.unique_data.0 {
+                for &(old, _) in &cx.layout.unique_data.pairs {
                     if old & 7 != 0 { continue; }
                     let next = old >> 9;
                     if next != page {

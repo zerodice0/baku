@@ -175,7 +175,30 @@ impl<'a> Value<'a> {
     }
 
     pub(crate) fn member_ptr(self, f: Option<Field>) -> u64 {
-        if let Some(f) = f.filter(|f| f.pointer && f.size >= 8) { self.ptr_at(f.offset) } else { 0 }
+        if let Some(f) = f.filter(|f| f.pointer && f.size >= 8) {
+            self.data.get(f.offset..).and_then(|bytes| bytes.get(..f.size))
+                .and_then(Self::address).unwrap_or_default()
+        } else {
+            0
+        }
+    }
+
+    pub(crate) fn member_floats<const N: usize>(self, field: Option<Field>, default: [f32; N]) -> [f32; N] {
+        let Some(field) = field else { return default };
+        let Some(bytes) = self.data.get(field.offset..).and_then(|b| b.get(..field.size)) else {
+            return default;
+        };
+        let mut out = [0.; N];
+        if !field.pointer {
+            for (value, word) in out.iter_mut().zip(bytes.as_chunks::<4>().0) {
+                *value = f32::from_le_bytes(*word);
+            }
+        }
+        out
+    }
+
+    pub(crate) fn member_int_or(self, field: Option<Field>, default: i64) -> i64 {
+        field.and_then(|f| self.member(f)).map_or(default, |v| v.int(""))
     }
 
     pub(crate) fn member(mut self, f: Field) -> Option<Self> {
@@ -309,13 +332,17 @@ impl<'a> Value<'a> {
     }
     pub(crate) fn follow_pointer(self) -> Option<Self> {
         let old = self.ptr("");
-        if let Some(b) = self.file.global_raw(old)
-            && let Some(target) = Self::from_raw(self.file, b, 0)
-            && (target.ty() == self.ty || self.ty == "ID" || target.ty() == "ID")
-        {
-            return Some(target);
+        if old == 0 { return None; }
+        let global = self.file.global_raw(old);
+        let target = global.and_then(|b| Self::from_raw(self.file, b, 0));
+        if target.is_some_and(|v| v.ty() == self.ty || self.ty == "ID" || v.ty() == "ID") {
+            return target;
         }
-        self.get(old)
+        if let Some(local) = self.file.local_data_raw(self.start, old) {
+            return Self::from_raw(self.file, local, 0);
+        }
+        if global.is_some() { return target; }
+        Self::from_raw(self.file, self.file.globmap_raw(old)?, 0)
     }
     /// The bytes of a DATA block in this ID's namespace. Unlike `block` followed by
     /// `Blend::payload`, this never computes serialized file offsets, which costs time
@@ -353,7 +380,10 @@ impl<'a> Value<'a> {
             .map(|&b| u64::from_le_bytes(b))
     }
     pub fn list(self, name: &str) -> impl Iterator<Item = Self> {
-        let mut next = self.field(name).and_then(|v| v.follow("first"));
+        Self::linked_list(self.field(name).and_then(|v| v.follow("first")))
+    }
+
+    pub(crate) fn linked_list(mut next: Option<Self>) -> impl Iterator<Item = Self> {
         let mut seen = FxHashSet::default();
         std::iter::from_fn(move || {
             let item = next.take()?;

@@ -816,17 +816,17 @@ pub(crate) fn compose(pieces: &[&Piece]) -> Option<Mesh> {
         Vec::new()
     };
     Some(Mesh {
-        positions,
-        edges,
-        corner_verts,
-        corner_edges,
-        face_offsets,
+        positions: positions.into(),
+        edges: edges.into(),
+        corner_verts: corner_verts.into(),
+        corner_edges: corner_edges.into(),
+        face_offsets: face_offsets.into(),
         uvs,
         uv_maps: float2_attributes.clone(),
         float2_attributes,
-        material_indices,
-        sharp_face,
-        normals,
+        material_indices: material_indices.into(),
+        sharp_face: sharp_face.into(),
+        normals: normals.into(),
         ..Mesh::default()
     })
 }

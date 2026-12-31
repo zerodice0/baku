@@ -579,7 +579,7 @@ fn mesh_read(run: &mut Run<'_>, args: &[HostValue]) -> Call<HostValue> {
                             break;
                         }
                         cur_colors = next_colors;
-                        cur_offsets = next_offsets;
+                        cur_offsets = next_offsets.into();
                     }
                     if cur_colors.len() == corners.len() {
                         fields.push(("color_name".into(), HostValue::from(color.name.as_str())));
@@ -617,13 +617,13 @@ fn mesh_read(run: &mut Run<'_>, args: &[HostValue]) -> Call<HostValue> {
     let mut materials = if cache {
         mesh.material_indices.clone()
     } else if sizes.is_empty() {
-        Vec::new()
+        Default::default()
     } else {
         run.engine
             .foreach_get_ints(handle, "polygons", "material_index", 1)
-            .map_err(failed)?
+            .map_err(failed)?.into()
     };
-    materials.resize(sizes.len(), 0);
+    if materials.len() != sizes.len() { materials.resize(sizes.len(), 0); }
     fields.push(("material_indices".into(), i32_array(&materials)));
     if normals && mesh.normals.len() == mesh.positions.len() {
         let flat: Vec<f32> = mesh.normals.iter().flatten().copied().collect();

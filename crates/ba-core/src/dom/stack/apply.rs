@@ -368,19 +368,19 @@ fn bake_flat(
     evaluated.sharp_face.resize(faces, false);
     // Unchanged weights keep their stored blocks.
     let weights = (points != source.positions.len() || evaluated.weights != source.weights)
-        .then_some(evaluated.weights);
+        .then(|| evaluated.weights.to_rows());
     Ok(FlatBake {
         geometry: MeshGeometry {
-            positions: evaluated.positions,
-            edges: evaluated.edges,
-            face_offsets: evaluated.face_offsets,
-            corner_verts: evaluated.corner_verts,
+            positions: evaluated.positions.into_vec(),
+            edges: evaluated.edges.into_vec(),
+            face_offsets: evaluated.face_offsets.into_vec(),
+            corner_verts: evaluated.corner_verts.into_vec(),
             uvs,
-            material_indices: evaluated.material_indices,
-            sharp_face: evaluated.sharp_face,
+            material_indices: evaluated.material_indices.into_vec(),
+            sharp_face: evaluated.sharp_face.into_vec(),
             sharp_edge: Vec::new(),
         },
-        corner_edges: evaluated.corner_edges,
+        corner_edges: evaluated.corner_edges.into_vec(),
         layers,
         strings,
         weights,
@@ -390,6 +390,22 @@ fn bake_flat(
 }
 
 impl NativeEngine {
+    /// Batch cold user lookups for a selected apply without changing which
+    /// target reports the first validation error.
+    pub fn prepare_modifier_apply_users(&self, objects: &[Handle], name: &str) {
+        if objects.len() <= 1 { return; }
+        self.document().prepare_id_referrers(objects.iter().filter_map(|&object| {
+            let record = self.value(object).ok()?;
+            if record.ty() != "Object" || record.int("type") != 1
+                || !record.list("modifiers").any(|modifier| modifier.string("modifier.name") == name)
+            {
+                return None;
+            }
+            let mesh = record.ptr("data");
+            (mesh != 0 && !self.doc.users_cache.has_cached(mesh)).then_some(mesh)
+        }));
+    }
+
     fn modifier_apply_target(
         &self,
         object: Handle,
@@ -433,7 +449,7 @@ impl NativeEngine {
         let (vertex_groups, weights) = ba_blend::mesh::vertex_weights(
             self.document(), self.value(mesh).ok()?, positions.len(),
         ).ok()?;
-        let source = Mesh { positions, vertex_groups, weights, ..Default::default() };
+        let source = Mesh { positions: positions.into(), vertex_groups, weights, ..Default::default() };
         crate::blend_bridge::apply_armature_positions(self.document(), object.old(), modifier.old(), &source)
             .ok().map(DirectModifier::Positions)
     }
@@ -596,7 +612,7 @@ impl NativeEngine {
             let frame = self.frame() as f32 + self.subframe();
             source.positions = crate::blend_bridge::shapes::positions_for_object(
                 self.document(), object.old(), &source, frame,
-            )?;
+            )?.into();
             source.normals.clear();
         }
         let result = crate::blend_bridge::apply_modifier_cage(
@@ -686,9 +702,9 @@ mod tests {
             let previous = bake_flat(&old, object, modifier, kind, true)?;
             let geometry = previous.geometry;
             let mut cage = crate::dom::mesh::blend_mesh_to_bmesh(&Mesh {
-                positions: geometry.positions, edges: geometry.edges, face_offsets: geometry.face_offsets,
-                corner_verts: geometry.corner_verts, uvs: geometry.uvs.into(),
-                material_indices: geometry.material_indices, sharp_face: geometry.sharp_face,
+                positions: geometry.positions.into(), edges: geometry.edges.into(), face_offsets: geometry.face_offsets.into(),
+                corner_verts: geometry.corner_verts.into(), uvs: geometry.uvs.into(),
+                material_indices: geometry.material_indices.into(), sharp_face: geometry.sharp_face.into(),
                 ..Mesh::default()
             })?;
             for l in previous.layers {

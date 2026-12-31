@@ -1338,6 +1338,7 @@ impl EngineBox {
             &self.config,
             &self.registered_names,
             cached,
+            true,
         );
         self.cached_entities = Some((generation, count));
         to_json_bytes(&snapshot)

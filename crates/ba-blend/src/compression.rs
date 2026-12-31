@@ -141,10 +141,15 @@ fn emit(jobs: &[Job<'_>], out: &mut impl Write, table: &mut Vec<(u32, u32)>) -> 
             Job::Copy { frame, len } => (*frame, *len),
             Job::Compress { len, .. } => (compressed.as_slice(), *len as u32),
         };
-        out.write_all(frame)?;
-        let size = u32::try_from(frame.len()).map_err(|_| Error::Invalid("oversized zstd frame"))?;
-        table.push((size, len));
+        write_frame(out, table, frame, len)?;
     }
+    Ok(())
+}
+
+fn write_frame(out: &mut impl Write, table: &mut Vec<(u32, u32)>, frame: &[u8], len: u32) -> Result<()> {
+    out.write_all(frame)?;
+    let size = u32::try_from(frame.len()).map_err(|_| Error::Invalid("oversized zstd frame"))?;
+    table.push((size, len));
     Ok(())
 }
 
@@ -214,6 +219,17 @@ impl<'a, W: Write> Framer<'a, W> {
     }
 
     fn add(&mut self, job: Job<'a>) -> Result<()> {
+        // A retained frame has no work for the pool. In particular an
+        // unchanged seekable input can be written without waking any workers.
+        let job = match job {
+            Job::Copy { frame, len } if self.jobs.is_empty() => {
+                return write_frame(&mut self.out, &mut self.table, frame, len);
+            }
+            job => job,
+        };
+        if self.workers == 0 {
+            self.workers = rayon::current_num_threads().max(1);
+        }
         self.jobs.push(job);
         if self.jobs.len() >= self.workers {
             self.flush()?;
@@ -222,6 +238,9 @@ impl<'a, W: Write> Framer<'a, W> {
     }
 
     fn flush(&mut self) -> Result<()> {
+        if self.jobs.is_empty() {
+            return Ok(());
+        }
         emit(&self.jobs, &mut self.out, &mut self.table)?;
         self.jobs.clear();
         Ok(())
@@ -237,9 +256,8 @@ pub(crate) fn write_zstd_chunks<'a>(
     cuts: &'a [usize],
     out: impl Write,
 ) -> Result<()> {
-    let workers = rayon::current_num_threads().max(1);
     let mut framer = Framer {
-        out, table: Vec::new(), jobs: Vec::new(), pieces: Vec::new(), filled: 0, workers,
+        out, table: Vec::new(), jobs: Vec::new(), pieces: Vec::new(), filled: 0, workers: 0,
         cuts, position: 0,
     };
     for chunk in chunks {

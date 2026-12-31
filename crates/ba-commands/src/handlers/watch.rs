@@ -741,9 +741,9 @@ mod tests {
     #[test]
     fn quad_overlay_hides_the_tessellation_diagonal() {
         let authored = ba_blend::mesh::Mesh {
-            positions: vec![[0.,0.,0.], [1.,0.,0.], [1.,1.,0.], [0.,1.,0.], [2.,0.,0.], [2.,1.,0.]],
-            face_offsets: vec![0,4,8],
-            corner_verts: vec![0,1,2,3,1,4,5,2],
+            positions: vec![[0.,0.,0.], [1.,0.,0.], [1.,1.,0.], [0.,1.,0.], [2.,0.,0.], [2.,1.,0.]].into(),
+            face_offsets: vec![0,4,8].into(),
+            corner_verts: vec![0,1,2,3,1,4,5,2].into(),
             ..Default::default()
         };
         // The diagonal is the closing edge of the first triangle in each quad,

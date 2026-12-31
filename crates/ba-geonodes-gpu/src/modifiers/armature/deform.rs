@@ -397,7 +397,7 @@ impl CpuProgram {
         let bones = armature.bones.len();
         ensure!(armature.weights.len() == n, "armature weight count differs from vertex count");
         let mut offsets = Vec::with_capacity(n + 1);
-        let mut weights = Vec::new();
+        let mut weights = Vec::with_capacity(armature.weights.entry_count());
         let mut totals = if armature.dual_quaternion { Vec::new() } else { Vec::with_capacity(n) };
         let mut inverse_offsets = vec![0u32; bones + 1];
         offsets.push(0);
@@ -715,7 +715,7 @@ mod tests {
                 for dual_quaternion in [false, true] {
                     let skin = Armature {
                         bones: vec![Mat4::IDENTITY],
-                        weights: vec![vec![(0, 1.)]; 4],
+                        weights: vec![vec![(0, 1.)]; 4].into(),
                         dual_quaternion,
                     };
                     let mut program = skin.prepare_deform_masked(
@@ -752,7 +752,7 @@ mod tests {
             let deltas = [delta];
             let armature = Armature {
                 bones: vec![Mat4::IDENTITY],
-                weights: vec![vec![(0, 1.0)]; 4],
+                weights: vec![vec![(0, 1.0)]; 4].into(),
                 dual_quaternion,
             };
             let cpu_mesh = quad_mesh(&cpu)?;
@@ -812,7 +812,7 @@ mod tests {
         for dual_quaternion in [false, true] {
             let armature = Armature {
                 bones: vec![Mat4::IDENTITY; 2],
-                weights: weights.clone(),
+                weights: weights.clone().into(),
                 dual_quaternion,
             };
             let mut cpu_program = armature.prepare_deform(&cpu, &cpu_mesh, &deltas)?;
@@ -849,7 +849,7 @@ mod tests {
         delta[2] = Vec3::new(0.0, 0.0, 1.0);
         let armature = Armature {
             bones: Vec::new(),
-            weights: vec![Vec::new(); 4],
+            weights: vec![Vec::new(); 4].into(),
             dual_quaternion: false,
         };
         let cpu_mesh = quad_mesh(&cpu)?;
@@ -873,7 +873,7 @@ mod tests {
         let mut bones = [Mat4::IDENTITY; 2];
         let armature = Armature {
             bones: bones.to_vec(),
-            weights: vec![vec![(0, 1.)], vec![(1, 1.)], vec![(1, 1.)], vec![(0, 1.)]],
+            weights: vec![vec![(0, 1.)], vec![(1, 1.)], vec![(1, 1.)], vec![(0, 1.)]].into(),
             dual_quaternion: false,
         };
         let mut plan = armature.prepare_deform(&cpu, &mesh, &[])?;
@@ -893,7 +893,7 @@ mod tests {
             let mesh = Mesh::new(e, &[Vec3::X], Topology::default(), &[])?;
             let single = Armature {
                 bones: vec![Mat4::IDENTITY],
-                weights: vec![vec![(0, 1.)]],
+                weights: vec![vec![(0, 1.)]].into(),
                 dual_quaternion: true,
             };
             let mut plan = single.prepare_deform(e, &mesh, &[])?;
@@ -930,7 +930,7 @@ mod tests {
                     Mat4::IDENTITY,
                     Mat4::from_rotation_z(-angle),
                 ],
-                weights: vec![vec![(0, 0.01), (1, 0.495), (2, 0.495)]],
+                weights: vec![vec![(0, 0.01), (1, 0.495), (2, 0.495)]].into(),
                 dual_quaternion: true,
             };
             let mut plan = poses.prepare_deform(e, &mesh, &[])?;
@@ -956,7 +956,7 @@ mod tests {
             let mesh = quad_mesh(&engine)?;
             let skin = Armature {
                 bones: vec![Mat4::from_scale(Vec3::splat(2e19))],
-                weights: vec![vec![(0, 1.)]; 4],
+                weights: vec![vec![(0, 1.)]; 4].into(),
                 dual_quaternion: false,
             };
             let mut plan = skin.prepare_deform(&engine, &mesh, &[])?;
@@ -973,7 +973,7 @@ mod tests {
         let mesh = quad_mesh(&cpu)?;
         let armature = Armature {
             bones: vec![Mat4::IDENTITY],
-            weights: vec![vec![(0, 1.0)]; 4],
+            weights: vec![vec![(0, 1.0)]; 4].into(),
             dual_quaternion: false,
         };
         assert!(

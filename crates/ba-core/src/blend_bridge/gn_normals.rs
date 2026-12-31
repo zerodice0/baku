@@ -7,12 +7,12 @@ fn normal_topology(geo: &Geo) -> BlendMesh {
         _ => None,
     }).unwrap_or_default();
     BlendMesh {
-        positions: geo.positions.clone(),
-        edges: geo.edges.to_vec(),
-        corner_verts: geo.corner_verts.to_vec(),
-        corner_edges: geo.corner_edges.to_vec(),
-        face_offsets: geo.face_offsets.to_vec(),
-        sharp_edge: sharp("sharp_edge"), sharp_face: sharp("sharp_face"),
+        positions: geo.positions.clone().into(),
+        edges: geo.edges.to_vec().into(),
+        corner_verts: geo.corner_verts.to_vec().into(),
+        corner_edges: geo.corner_edges.to_vec().into(),
+        face_offsets: geo.face_offsets.to_vec().into(),
+        sharp_edge: sharp("sharp_edge").into(), sharp_face: sharp("sharp_face").into(),
         ..BlendMesh::default()
     }
 }

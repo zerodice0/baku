@@ -160,7 +160,7 @@ impl NativeEngine {
         let active = self.vertex_group_active_index(object)?;
         let count = mesh_counts(mesh)?.verts;
         let (cleanup, layer) = dvert_cleanup_and_layer(mesh, count)?;
-        let mut weights = extracted_mesh(mesh)?.weights;
+        let mut weights = extracted_mesh(mesh)?.weights.to_rows();
         for (group, _) in weights.iter_mut().flatten() {
             if let Some(&new) = remap.get(*group as usize) { *group = new as u32; }
         }
@@ -262,7 +262,7 @@ impl NativeEngine {
                 .collect();
             remaining = existing.len() - picked.len();
             let verts = mesh_counts(mesh)?.verts;
-            weights = extracted_mesh(mesh)?.weights;
+            weights = extracted_mesh(mesh)?.weights.to_rows();
             weights.resize_with(verts, Vec::new);
             for entries in &mut weights {
                 entries.retain_mut(|(group, _)| match renumbered(&picked, *group as usize) {

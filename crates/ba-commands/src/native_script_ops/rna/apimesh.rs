@@ -608,7 +608,7 @@ fn read_snapshot(raw: &Value) -> Rna<ba_blend::mesh::Mesh> {
         &m.face_offsets,
         m.custom_normals.as_ref(),
     )
-    .map_err(|e| ShimError::value(e.to_string()))?;
+    .map_err(|e| ShimError::value(e.to_string()))?.into();
     Ok(m)
 }
 fn comparison_snapshot(raw: &Value) -> Rna<ba_core::bmesh::Mesh> {
@@ -829,7 +829,7 @@ fn snapshot(args: Vec<HostValue>) -> Host {
                     .encode_corner_normals(&normals, flag(&args, 3))
                     .map_err(|e| ShimError::value(e.to_string()))?;
                 m.custom_normals = Some(CustomNormals::Encoded(MeshDomain::Corner, pairs));
-                m.sharp_edge = sharp;
+                m.sharp_edge = sharp.into();
                 m.decode_corner_normals()
                     .map_err(|e| ShimError::value(e.to_string()))?;
                 json!([api_mesh_normals(&m, "CORNER")?, m.sharp_edge])

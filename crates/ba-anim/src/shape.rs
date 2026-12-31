@@ -414,7 +414,7 @@ mod tests {
             vec![key_block("Basis", &[[0.0, 0.0, 0.0]]), first, muted],
         );
         let mesh = Mesh {
-            positions: vec![[0.0, 0.0, 0.0]],
+            positions: vec![[0.0, 0.0, 0.0]].into(),
             ..Mesh::default()
         };
         let shapes = prepare(&k, &mesh).unwrap();
@@ -444,9 +444,9 @@ mod tests {
             ],
         );
         let mesh = Mesh {
-            positions: vec![[0.0; 3]; 2],
+            positions: vec![[0.0; 3]; 2].into(),
             vertex_groups: vec!["Mask".to_owned()],
-            weights: vec![vec![(0, 0.5)], vec![(0, 0.25)]],
+            weights: vec![vec![(0, 0.5)], vec![(0, 0.25)]].into(),
             ..Mesh::default()
         };
         let shapes = prepare(&k, &mesh).unwrap();
@@ -479,9 +479,9 @@ mod tests {
         shaped.vertex_group = "Mask".to_owned();
         let k = keys(true, 0, vec![key_block("Basis", &[[0.0; 3]; 2]), shaped]);
         let mesh = Mesh {
-            positions: vec![[0.0; 3]; 2],
+            positions: vec![[0.0; 3]; 2].into(),
             vertex_groups: vec!["Mask".to_owned()],
-            weights: vec![vec![(0, 0.25)], vec![(0, 0.75)]],
+            weights: vec![vec![(0, 0.25)], vec![(0, 0.75)]].into(),
             ..Mesh::default()
         };
         let shapes = prepare(&k, &mesh).unwrap();
@@ -509,7 +509,7 @@ mod tests {
             vec![key_block("Basis", &[[0.0; 3]]), middle, last],
         );
         let mesh = Mesh {
-            positions: vec![[0.0; 3]],
+            positions: vec![[0.0; 3]].into(),
             ..Mesh::default()
         };
         let shapes = prepare(&k, &mesh).unwrap();
@@ -582,7 +582,7 @@ mod tests {
     fn rejects_invalid_prepare_and_blend_inputs() {
         let k = keys(false, 0, vec![key_block("Basis", &[[0.0; 3]])]);
         let mesh = Mesh {
-            positions: vec![[0.0; 3]],
+            positions: vec![[0.0; 3]].into(),
             ..Mesh::default()
         };
         let shapes = prepare(&k, &mesh).unwrap();
@@ -590,7 +590,7 @@ mod tests {
         let bad = keys(false, 1, vec![key_block("Basis", &[[0.0; 3]])]);
         assert!(prepare(&bad, &mesh).is_err());
         let mismatched = Mesh {
-            positions: vec![[0.0; 3]; 2],
+            positions: vec![[0.0; 3]; 2].into(),
             ..Mesh::default()
         };
         assert!(prepare(&k, &mismatched).is_err());
@@ -604,7 +604,7 @@ mod tests {
         );
         bad_relative.blocks[1].relative = 7;
         let mesh1 = Mesh {
-            positions: vec![[0.0; 3]],
+            positions: vec![[0.0; 3]].into(),
             ..Mesh::default()
         };
         assert!(prepare(&bad_relative, &mesh1).is_err());

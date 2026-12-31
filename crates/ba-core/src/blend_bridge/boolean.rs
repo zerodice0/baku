@@ -465,7 +465,7 @@ fn exact_geo(file: &Blend<'_>, mesh: &BlendMesh, authored: bool) -> Result<super
         ("crease_edge", Domain::Edge, &mesh.crease_edges),
     ] {
         if !values.is_empty() && geo.attr(name).is_none() {
-            geo.set_attr(name,domain,Data::Float(values.clone()),Storage::Array);
+            geo.set_attr(name,domain,Data::Float(values.to_vec()),Storage::Array);
         }
     }
     Ok(geo)
@@ -542,13 +542,13 @@ pub(super) fn apply_geometry(
             .map_or(if float {0} else {material}, |&mapped| mapped as i32)
     }).collect();
     for (name, values) in [("crease_vert", &mut mesh.crease_vertices),("crease_edge",&mut mesh.crease_edges)] {
-        if let Some(Data::Float(data)) = geo.attr(name).map(|a| &a.data) { values.clone_from(data); }
+        if let Some(Data::Float(data)) = geo.attr(name).map(|a| &a.data) { *values = data.clone().into(); }
     }
-    mesh.positions = geo.positions;
-    mesh.edges = geo.edges.into_vec();
-    mesh.corner_verts = geo.corner_verts.into_vec();
-    mesh.corner_edges = geo.corner_edges.into_vec();
-    mesh.face_offsets = geo.face_offsets.into_vec();
+    mesh.positions = geo.positions.into();
+    mesh.edges = geo.edges.into_vec().into();
+    mesh.corner_verts = geo.corner_verts.into_vec().into();
+    mesh.corner_edges = geo.corner_edges.into_vec().into();
+    mesh.face_offsets = geo.face_offsets.into_vec().into();
     if mesh.face_offsets.is_empty() { mesh.face_offsets.push(0); }
     if manifold {
         mesh.evaluated_material_slots = Some(geo.materials.into());
@@ -715,7 +715,7 @@ fn decode_operand_resolved(
             .with_context(|| format!("boolean operand mesh '{}'", operand.name))?;
         if has_keys {
             let frame = super::nodes_mesh::saved_frame(doc).unwrap_or(1.0);
-            base.positions = super::super::shapes::positions_for_object_in(doc, operand.old, mesh_doc, &base, frame)?;
+            base.positions = super::super::shapes::positions_for_object_in(doc, operand.old, mesh_doc, &base, frame)?.into();
             base.normals.clear();
             base.custom_normals = None;
         }
@@ -2073,11 +2073,11 @@ pub(super) fn test_box_boolean(
         order.into_iter().map(|i| out[i]).collect()
     };
     let make_mesh = |half: [f32; 3]| BlendMesh {
-        positions: box_points([0.; 3], half),
+        positions: box_points([0.; 3], half).into(),
         corner_verts: BOX.iter().flatten().map(|&v| v as i32).collect(),
         face_offsets: (0..=6).map(|i| i * 4).collect(),
-        material_indices: vec![0; 6],
-        sharp_face: vec![false; 6],
+        material_indices: vec![0; 6].into(),
+        sharp_face: vec![false; 6].into(),
         ..Default::default()
     };
     let engine = Engine::cpu();
@@ -2189,11 +2189,11 @@ mod tests {
         let uvs: Option<Arc<[[f32; 2]]>> =
             uv.map(|value| Arc::from(vec![value; corner_verts.len()]));
         BlendMesh {
-            positions: cube_vertices(half),
-            corner_verts,
-            face_offsets,
-            material_indices: vec![material; 6],
-            sharp_face: vec![false; 6],
+            positions: cube_vertices(half).into(),
+            corner_verts: corner_verts.into(),
+            face_offsets: face_offsets.into(),
+            material_indices: vec![material; 6].into(),
+            sharp_face: vec![false; 6].into(),
             uvs: uvs.unwrap_or_else(|| Arc::from(Vec::<[f32; 2]>::new())),
             ..Default::default()
         }

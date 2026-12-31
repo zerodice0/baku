@@ -277,7 +277,7 @@ impl Interp<'_, '_> {
         let rest_map = rest.uv_map(map).context("curve attachment UV missing from original surface")?;
         let current_map = current.uv_map(map).context("curve attachment UV missing from evaluated surface")?;
         let stored_rest;
-        let rest_positions = if let Some(attr) = current.colors.iter().find(|a|
+        let rest_positions: &[[f32; 3]] = if let Some(attr) = current.colors.iter().find(|a|
             a.name == ".ba_pv.rest_position" && a.domain == MeshDomain::Point)
         {
             stored_rest = attr.values.iter().map(|&[x,y,z,_]|[x,y,z]).collect::<Vec<_>>();
@@ -286,7 +286,7 @@ impl Interp<'_, '_> {
             && rest.positions.len() == current.positions.len()
             && self.file.get(surface).is_some_and(|object| object.int("modifier_flag") & 1 != 0)
         {
-            &rest.positions
+            rest.positions.as_slice()
         } else {
             return keep();
         };

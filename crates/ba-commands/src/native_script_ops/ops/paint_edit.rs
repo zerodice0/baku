@@ -223,7 +223,7 @@ fn active_group(e:&mut NativeEngine,ob:Handle)->Rna<(u32,String)>{
     Ok((index,g.string("name").to_owned()))
 }
 
-fn weight_at(weights:&[Vec<(u32,f32)>],i:usize,group:u32)->Option<f32>{
+fn weight_at(weights:&ba_blend::mesh::DeformWeights,i:usize,group:u32)->Option<f32>{
     weights.get(i)?.iter().find_map(|&(idx,w)|(idx==group).then_some(w))
 }
 
@@ -431,7 +431,7 @@ fn gradient(e:&mut NativeEngine,k:&Map<String,Value>,t:&Targets,reports:&mut Vec
     let world=Mat4::from_cols_array(&e.object_world_matrix(ob)?);
     let brush=weight_brush(e,t)?;
     let groups=WeightGroups::read(e,t,ob,index,WeightUse::Gradient)?;
-    let mut mesh=e.mesh_read(ob)?;
+    let mesh=e.mesh_read(ob)?;
     let cage=paint_cage(e,ob,reports)?;
     let positions=cage.as_ref().map_or(&mesh.positions,|c|&c.mesh.positions);
     let source=cage.as_ref().map(|c|c.paint_source(&mesh)).filter(|s|!s.points_are_aligned());
@@ -459,13 +459,13 @@ fn gradient(e:&mut NativeEngine,k:&Map<String,Value>,t:&Targets,reports:&mut Vec
         values.push(w);
     }
     if groups.normalize&&!indices.is_empty() {
-        mesh.weights.resize_with(mesh.positions.len(),Vec::new);
         let mut changed:Vec<_>=indices.into_iter().zip(values).filter_map(|(i,w)|{
             let i=i as usize;
-            groups.apply(&mut mesh.weights[i],None,None,w,brush.restricted).then_some(i)
+            let mut row=mesh.weights.get(i).unwrap_or_default().to_vec();
+            groups.apply(&mut row,None,None,w,brush.restricted).then_some((i,row))
         }).collect();
-        changed.sort_unstable();
-        e.patch_object_weight_rows(ob,changed.into_iter().map(|i|(i,mesh.weights[i].as_slice())))?;
+        changed.sort_unstable_by_key(|(i,_)|*i);
+        e.patch_object_weight_rows(ob,changed.iter().map(|(i,row)|(*i,row.as_slice())))?;
     } else if !indices.is_empty(){
         e.vertex_group_assign(ob,&name,&indices,&values,0)?;
     }

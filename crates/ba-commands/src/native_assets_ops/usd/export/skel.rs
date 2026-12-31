@@ -176,7 +176,7 @@ pub(super) fn influences(
     let index: HashMap<&str, i32> = bones.iter().enumerate().map(|(i, n)| (n.as_str(), i as i32)).collect();
     let joints: Vec<Option<i32>> = mesh.vertex_groups.iter().map(|g| index.get(g.as_str()).copied()).collect();
     let count = mesh.positions.len();
-    let size = mesh.weights.iter().map(Vec::len).max().unwrap_or(0).max(1);
+    let size = mesh.weights.iter().map(<[_]>::len).max().unwrap_or(0).max(1);
     let mut indices = vec![0i32; count * size];
     let mut weights = vec![0f32; count * size];
     for (vertex, row) in mesh.weights.iter().take(count).enumerate() {

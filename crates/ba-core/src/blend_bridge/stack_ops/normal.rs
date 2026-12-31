@@ -158,6 +158,6 @@ pub(super) fn apply(
     out.set_layer(AttributeLayer::from_short_pairs("custom_normal", MeshDomain::Corner, &pairs));
     out.set_layer(AttributeLayer::from_bools("sharp_edge", MeshDomain::Edge, &sharp));
     out.custom_normals = Some(CustomNormals::Encoded(MeshDomain::Corner, pairs));
-    out.sharp_edge = sharp;
+    out.sharp_edge = sharp.into();
     Ok(out)
 }

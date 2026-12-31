@@ -81,7 +81,7 @@ pub(in crate::blend_bridge) fn split(mesh: &mut Mesh) {
         return;
     }
     let mut out = Mesh {
-        face_offsets: vec![0],
+        face_offsets: vec![0].into(),
         ..Mesh::default()
     };
     let mut normals = Vec::new();

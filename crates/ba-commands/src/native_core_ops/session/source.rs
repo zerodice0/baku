@@ -6,11 +6,11 @@ use super::super::NativeCommandContext;
 use super::super::support::{invalid_state, validation};
 use crate::state::{LoadedSource, SceneAccess};
 use ba_blend::{Blend, Value as Record};
-use ba_core::dom::{Handle, Kind, NativeEngine};
+use ba_core::dom::{Handle, NativeEngine};
 use ba_edit::lineage::{CheckedOut, Fluid, Inputs, Save, Scene};
 use ba_protocol::CommandError;
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 const OB_MESH: i64 = 1;
@@ -214,11 +214,6 @@ fn lineage_inputs(engine: &NativeEngine, path: &Path) -> Result<Inputs, String> 
         .active_scene()
         .and_then(|scene| engine.value(scene))
         .map_err(|e| e.message)?;
-    let handles: HashMap<u64, Handle> = engine
-        .items(Kind::Object)
-        .into_iter()
-        .map(|handle| (handle.old(), handle))
-        .collect();
     let mut collections = HashSet::new();
     let mut objects = Vec::new();
     if let Some(master) = scene.follow("master_collection") {
@@ -238,7 +233,10 @@ fn lineage_inputs(engine: &NativeEngine, path: &Path) -> Result<Inputs, String> 
         if !matches!(kind, OB_MESH | OB_POINTCLOUD) {
             continue;
         }
-        let Some(&handle) = handles.get(&object.old()) else {
+        if object.ptr("id.properties") == 0 {
+            continue;
+        }
+        let Some(handle) = engine.script_id_from_address(object.old()) else {
             continue;
         };
         let Some(raw) = CACHE_PATH_KEYS
@@ -356,6 +354,7 @@ pub(super) fn saved(
 mod tests {
     use super::super::super::testkit::Harness;
     use super::*;
+    use ba_core::dom::Kind;
     use ba_protocol::ErrorCode;
 
     /// Frame ranges no scene of Blender's holds.

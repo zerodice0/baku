@@ -448,10 +448,11 @@ pub(super) fn restore_order(original: &Mesh, output: &mut Mesh) {
         output.positions[dest] = p;
     }
     if output.weights.len() == output.positions.len() {
-        let old_w = output.weights[first..first + indices.len()].to_vec();
-        for (&dest, w) in indices.iter().zip(old_w) {
-            output.weights[dest] = w;
+        let mut from = (0..output.weights.len()).collect::<Vec<_>>();
+        for (i, &dest) in indices.iter().enumerate() {
+            from[dest] = first + i;
         }
+        output.weights = from.into_iter().map(|i| &output.weights[i]).collect();
     }
     for color in &mut output.colors {
         if color.domain == ba_blend::mesh::MeshDomain::Point
@@ -887,12 +888,12 @@ pub(super) fn restore_level_order(
             && key.refined_offsets == output.face_offsets,
         || LevelOrderKey {
             dimensions,
-            authored_edges: authored.edges.clone(),
-            authored_corners: authored.corner_verts.clone(),
-            authored_offsets: authored.face_offsets.clone(),
+            authored_edges: authored.edges.to_vec(),
+            authored_corners: authored.corner_verts.to_vec(),
+            authored_offsets: authored.face_offsets.to_vec(),
             coarse: Arc::clone(&cage.topology),
-            refined_corners: output.corner_verts.clone(),
-            refined_offsets: output.face_offsets.clone(),
+            refined_corners: output.corner_verts.to_vec(),
+            refined_offsets: output.face_offsets.to_vec(),
         },
         || {
             let plan = compile_level_order(authored, cage, levels, output);
@@ -934,13 +935,13 @@ pub(super) fn restore_level_order(
     for (&dest, &point) in target.iter().zip(&output.positions) {
         positions[dest as usize] = point;
     }
-    output.positions = positions;
+    output.positions = positions.into();
     if output.weights.len() == vcount {
-        let mut weights = vec![Vec::new(); vcount];
-        for (&dest, w) in target.iter().zip(std::mem::take(&mut output.weights)) {
-            weights[dest as usize] = w;
+        let mut order = vec![0; vcount];
+        for (source, &dest) in target.iter().enumerate() {
+            order[dest as usize] = source;
         }
-        output.weights = weights;
+        output.weights = order.into_iter().map(|i| &output.weights[i]).collect();
     }
     for color in &mut output.colors {
         if color.domain == ba_blend::mesh::MeshDomain::Point && color.values.len() == vcount {
@@ -1238,7 +1239,7 @@ fn reorder_loops(base: &BaseCage, levels: u32, output: &mut Mesh) -> Option<()> 
             fine_vertices: nverts,
             coarse_topology: Arc::clone(&base.topology),
             coarse_edges: base.edges.clone(),
-            source: output.corner_verts.clone(),
+            source: output.corner_verts.to_vec(),
         },
         || {
             let plan = loop_order(base, levels, nverts, quads);
@@ -1327,9 +1328,9 @@ pub(super) fn restore_loop_order(authored: &Mesh, levels: u32, output: &mut Mesh
 #[test]
 fn repeated_subdivision_faces_preserve_supported_winding() {
     let authored = Mesh {
-        positions: vec![[0.0; 3]; 4],
-        corner_verts: vec![0, 1, 2, 3, 3, 2, 1],
-        face_offsets: vec![0, 4, 7],
+        positions: vec![[0.0; 3]; 4].into(),
+        corner_verts: vec![0, 1, 2, 3, 3, 2, 1].into(),
+        face_offsets: vec![0, 4, 7].into(),
         ..Default::default()
     };
     let mut topology = Topology {

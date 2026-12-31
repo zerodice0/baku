@@ -48,7 +48,7 @@ mod cases {
     // Row-major quads with counter-clockwise corners seen from +Z.
     fn grid(w: usize, h: usize, mut z: impl FnMut() -> f32) -> Result<Mesh> {
         let mut mesh = Mesh {
-            face_offsets: vec![0],
+            face_offsets: vec![0].into(),
             ..Mesh::default()
         };
         for y in 0..=h {
@@ -330,7 +330,7 @@ mod cases {
                 }
             }
         }
-        (verts, total)
+        (verts.into_vec(), total)
     }
 
     #[test]
@@ -348,7 +348,7 @@ mod cases {
         };
         for &(w, h, sharp, faces) in BLENDER_SPLITS {
             let mut mesh = grid(w, h, || 0.)?;
-            mesh.sharp_edge = vec![false; mesh.edges.len()];
+            mesh.sharp_edge = vec![false; mesh.edges.len()].into();
             for &edge in sharp {
                 mesh.sharp_edge[edge] = true;
             }
@@ -369,7 +369,7 @@ mod cases {
                 [0., 1., 0.],
                 [1., 1., 0.1],
                 [0.5, -1., 0.],
-            ],
+            ].into(),
             edges: vec![
                 [0, 1],
                 [1, 2],
@@ -379,11 +379,11 @@ mod cases {
                 [5, 0],
                 [1, 4],
                 [4, 3],
-            ],
-            corner_verts: vec![0, 1, 2, 3, 0, 1, 5, 1, 0, 3, 4],
-            corner_edges: vec![0, 1, 2, 3, 0, 4, 5, 0, 3, 7, 6],
-            face_offsets: vec![0, 4, 7, 11],
-            sharp_edge: vec![true, false, false, false, false, false, false, false],
+            ].into(),
+            corner_verts: vec![0, 1, 2, 3, 0, 1, 5, 1, 0, 3, 4].into(),
+            corner_edges: vec![0, 1, 2, 3, 0, 4, 5, 0, 3, 7, 6].into(),
+            face_offsets: vec![0, 4, 7, 11].into(),
+            sharp_edge: vec![true, false, false, false, false, false, false, false].into(),
             ..Mesh::default()
         };
         let out = split(&fin)?;
@@ -610,7 +610,7 @@ mod cases {
             .context("moving normals")?;
             let lowered = |s: usize| {
                 let mut mesh = cage.clone();
-                mesh.positions.clone_from(&samples[s]);
+                mesh.positions = samples[s].clone().into();
                 mesh.normals.clear();
                 geometry::lower(&mesh, vec![[7; 16]])
             };
@@ -753,8 +753,8 @@ mod cases {
                     0.2 * unit(&mut next),
                     0.2 * unit(&mut next),
                     0.5 * unit(&mut next),
-                ]],
-                face_offsets: vec![0],
+                ]].into(),
+                face_offsets: vec![0].into(),
                 ..Mesh::default()
             };
             for k in 0..2 * valence {

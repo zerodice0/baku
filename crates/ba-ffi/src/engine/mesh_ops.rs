@@ -154,14 +154,14 @@ fn triangle_indices(geometry: &MeshGeometry) -> Result<Vec<[u32; 3]>> {
 
 fn geometry_from_mesh_record(mesh: &ba_blend::mesh::Mesh) -> MeshGeometry {
     MeshGeometry {
-        positions: mesh.positions.clone(),
-        edges: mesh.edges.clone(),
-        face_offsets: mesh.face_offsets.clone(),
-        corner_verts: mesh.corner_verts.clone(),
+        positions: mesh.positions.to_vec(),
+        edges: mesh.edges.to_vec(),
+        face_offsets: mesh.face_offsets.to_vec(),
+        corner_verts: mesh.corner_verts.to_vec(),
         uvs: mesh.uvs.as_ref().to_vec(),
-        material_indices: mesh.material_indices.clone(),
-        sharp_face: mesh.sharp_face.clone(),
-        sharp_edge: mesh.sharp_edge.clone(),
+        material_indices: mesh.material_indices.to_vec(),
+        sharp_face: mesh.sharp_face.to_vec(),
+        sharp_edge: mesh.sharp_edge.to_vec(),
     }
 }
 

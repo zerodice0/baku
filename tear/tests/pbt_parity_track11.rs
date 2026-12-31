@@ -4716,13 +4716,13 @@ mod cases {
                 }
             }
             Mesh {
-                positions: points.to_vec(),
-                edges,
-                corner_verts,
-                corner_edges,
+                positions: points.to_vec().into(),
+                edges: edges.into(),
+                corner_verts: corner_verts.into(),
+                corner_edges: corner_edges.into(),
                 face_offsets: (0..=6).map(|i| i * 4).collect(),
-                material_indices: vec![0; 6],
-                sharp_face: vec![false; 6],
+                material_indices: vec![0; 6].into(),
+                sharp_face: vec![false; 6].into(),
                 ..Default::default()
             }
         }
@@ -5216,10 +5216,10 @@ mod cases {
                 face_offsets.push(corner_verts.len() as i32);
             }
             Cage {
-                positions,
-                corner_verts,
-                face_offsets,
-                sharp_face: vec![false; faces],
+                positions: positions.into(),
+                corner_verts: corner_verts.into(),
+                face_offsets: face_offsets.into(),
+                sharp_face: vec![false; faces].into(),
                 ..Cage::default()
             }
         }
@@ -5495,8 +5495,8 @@ mod cases {
                 }
                 let raw = file.get(SMOOTH).context("smooth")?;
                 let mut mesh = Mesh {
-                    positions: positions.clone(),
-                    face_offsets: vec![0],
+                    positions: positions.clone().into(),
+                    face_offsets: vec![0].into(),
                     ..Mesh::default()
                 };
                 for face in &faces {
@@ -5790,7 +5790,7 @@ mod cases {
                     ba_geonodes_gpu::Mesh::new(&engine, &positions, Topology::default(), &[])?;
                 let armature = Armature {
                     bones: vec![Mat4::IDENTITY; bones],
-                    weights: weights.clone(),
+                    weights: weights.clone().into(),
                     dual_quaternion: false,
                 };
                 let mut program = armature.prepare_deform(&engine, &cage, &[])?;

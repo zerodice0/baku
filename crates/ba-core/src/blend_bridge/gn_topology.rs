@@ -481,8 +481,8 @@ pub(super) fn subsurf(
     let mut flags = uv_smooth;
     if let Some((vertices, edges)) = creases {
         flags |= alembic_subd::USE_CREASES;
-        mesh.crease_vertices = vertices;
-        mesh.crease_edges = edges;
+        mesh.crease_vertices = vertices.into();
+        mesh.crease_edges = edges.into();
         // The authored layers are overwritten with the socket inputs in
         // Blender and then removed again once subdivision has finished.
         mesh.layers.retain(|layer| !matches!(layer.name.as_str(), "crease_vert" | "crease_edge"));

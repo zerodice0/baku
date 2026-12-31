@@ -1117,12 +1117,18 @@ fn opening_a_layered_mesh_file_defers_evaluation_until_it_is_read() {
     let path = bench.scratch.path().join("layered.blend");
     bench.engine.file_save(&path, true, false).unwrap();
     let mut eager = ba_core::dom::NativeEngine::open(&path).unwrap();
-    let mut lazy = factory();
-    lazy.file_open_reclaiming_evaluation(&path).unwrap();
-    assert!(lazy.has_deferred_eval());
-    lazy.flush_deferred_eval().unwrap();
+    bench.engine = factory();
+    bench.engine.file_open_reclaiming_evaluation(&path).unwrap();
+    assert!(bench.engine.has_deferred_eval());
+    let lowers = ba_core::dom::eval::bsg_lower_calls();
+    assert_eq!(bench.result(r#"
+        const object = D.objects.get("Layered").evaluated_get(C.evaluated_depsgraph_get());
+        return [object.matrix_world[0][0], object.data.polygons.length];
+    "#), json!([1, 2]));
+    assert_eq!(ba_core::dom::eval::bsg_lower_calls(), lowers);
+    bench.engine.flush_deferred_eval().unwrap();
     eager.flush_deferred_eval().unwrap();
-    assert_eq!(lazy.snapshot().root(), eager.snapshot().root());
+    assert_eq!(bench.engine.snapshot().root(), eager.snapshot().root());
 }
 
 #[test]

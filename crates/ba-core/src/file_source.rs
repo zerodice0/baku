@@ -371,7 +371,13 @@ pub fn replace_file<E: From<io::Error>>(
     let mut pending = builder.tempfile_in(folder)?;
     // Structural overlays emit many small headers and medium payloads.
     // Combine them rather than writing each mesh array separately.
-    let mut out = BufWriter::with_capacity(128 * 1024, SpliceFile::new(pending.as_file_mut(), document));
+    // Match the splice threshold so BufWriter never copies a range that
+    // SpliceFile would otherwise hand directly to the kernel.
+    #[cfg(target_os = "linux")]
+    let capacity = SPLICE_MIN;
+    #[cfg(not(target_os = "linux"))]
+    let capacity = 128 * 1024;
+    let mut out = BufWriter::with_capacity(capacity, SpliceFile::new(pending.as_file_mut(), document));
     write(&mut out)?;
     out.flush()?;
     drop(out);

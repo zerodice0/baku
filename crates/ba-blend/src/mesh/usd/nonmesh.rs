@@ -59,7 +59,7 @@ pub fn read_composed_cache_nonmesh(
                 alembic::points(&positions, &radii)
             }
             Some("BasisCurves" | "NurbsCurves") if positions.is_empty() => Some(Mesh {
-                face_offsets: vec![0], ..Default::default()
+                face_offsets: vec![0].into(), ..Default::default()
             }),
             Some("BasisCurves") => alembic::sampled_mesh(&sample.basis(positions)?, render, 64_000_000),
             Some("NurbsCurves") => alembic::sampled_mesh(&sample.nurbs(positions)?, render, 64_000_000),

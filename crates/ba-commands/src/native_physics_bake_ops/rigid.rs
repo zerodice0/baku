@@ -954,9 +954,9 @@ mod tests {
                 [0., 0., 0.],
                 [2., 0., 0.],
                 [2., 1., 0.],
-            ],
-            corner_verts: vec![0, 1, 2, 3, 4, 5],
-            face_offsets: vec![0, 6],
+            ].into(),
+            corner_verts: vec![0, 1, 2, 3, 4, 5].into(),
+            face_offsets: vec![0, 6].into(),
             ..Default::default()
         };
         let triangles = mesh_triangles(&mesh, "L").unwrap();

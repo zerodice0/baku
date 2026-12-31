@@ -118,7 +118,7 @@ fn deform_positions(
         if mesh.positions.len() != points.len() {
             return None;
         }
-        mesh.positions.clone_from(points);
+        mesh.positions = std::sync::Arc::clone(points).into();
         mesh.normals.clear();
         mesh.custom_normals = None;
         let slots = vec![GEOMETRY; object.material_slots.len().max(1)];
@@ -237,7 +237,7 @@ fn sample_frame(
                     None
                 };
                 if let Some(positions) = positions {
-                    mesh.positions = positions;
+                    mesh.positions = positions.into();
                     mesh.normals.clear();
                     mesh.custom_normals = None;
                 }
@@ -350,7 +350,7 @@ fn normals_for_mesh(
     let offsets = mesh.face_offsets.clone();
     let corner_verts = mesh.corner_verts.clone();
     let mut lower = |points: &Vec<[f32; 3]>| {
-        mesh.positions.clone_from(points);
+        mesh.positions = points.clone().into();
         crate::blend_bridge::geometry::lower(&mesh, vec![GEOMETRY]).ok()
     };
     // The worker's static triangles come from the center sample.
@@ -526,7 +526,7 @@ fn seq_cache_deform(
                 let mut differs = false;
                 for (i, &rel) in step_rel_frames.iter().enumerate() {
                     if i == center_idx {
-                        steps.push(staged.mesh.positions.clone());
+                        steps.push(staged.mesh.positions.to_vec());
                         continue;
                     }
                     match stage_sequence_cache_for_object(
@@ -542,7 +542,7 @@ fn seq_cache_deform(
                                 && other.mesh.positions.iter().flatten().all(|&c| finite(c)) =>
                         {
                             differs |= other.mesh.positions != staged.mesh.positions;
-                            steps.push(other.mesh.positions);
+                            steps.push(other.mesh.positions.into_vec());
                         }
                         _ => {
                             all_same_topo = false;

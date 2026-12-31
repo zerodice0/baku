@@ -245,7 +245,7 @@ fn run_parity(seed: u64, gpu: &Engine) -> Result<()> {
     for dqs in [false, true] {
         let armature = Armature {
             bones: vec![Mat4::IDENTITY; scene.bone_count],
-            weights: scene.weights.clone(),
+            weights: scene.weights.clone().into(),
             dual_quaternion: dqs,
         };
         let mut cpu_program = armature.prepare_deform(&cpu, &cpu_mesh, &scene.deltas)?;

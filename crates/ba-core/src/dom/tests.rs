@@ -438,6 +438,36 @@ fn edits_survive_a_document_directory_that_cannot_hold_temporaries() -> Result<(
     Ok(())
 }
 
+#[test]
+fn moving_a_document_defers_only_changed_external_inputs() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let old = dir.path().join("scene.blend");
+    let new_dir = dir.path().join("moved");
+    std::fs::create_dir(&new_dir)?;
+    let new = new_dir.join("scene.blend");
+    let image_path = dir.path().join("image.png");
+    let mut engine = factory()?;
+    engine.file_set_filepath(Some(&old.to_string_lossy()))?;
+    let image = engine.create(Kind::Image, "External")?;
+    engine.set_image_filepath(image, &image_path.to_string_lossy())?;
+    engine.flush_deferred()?;
+    let snapshot = engine.snapshot();
+    let counts = engine.eval_cache_stats();
+    engine.file_set_filepath(Some(&new.to_string_lossy()))?;
+    assert!(!engine.is_dirty());
+    assert!(Arc::ptr_eq(&engine.snapshot(), &snapshot));
+    assert_eq!(engine.eval_cache_stats(), counts);
+
+    engine.set_image_filepath(image, "//image.png")?;
+    engine.flush_deferred()?;
+    let counts = engine.eval_cache_stats();
+    engine.file_set_filepath(Some(&old.to_string_lossy()))?;
+    assert!(engine.is_dirty());
+    assert_eq!(engine.image_filepath(image)?, "//image.png");
+    assert_eq!(engine.eval_cache_stats(), counts);
+    Ok(())
+}
+
 /// A triangle without UVs whose textured material is bound by its mesh slot
 /// or by an entity override.
 fn textured_triangle(overridden: bool) -> Result<ba_scene_graph::Snapshot> {

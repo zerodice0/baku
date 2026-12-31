@@ -776,7 +776,7 @@ pub fn handle_rig_transfer_weights(
             "source mesh '{source_name}' has no vertex groups to transfer"
         )));
     }
-    let mut source_weights = source_mesh.weights;
+    let mut source_weights = source_mesh.weights.to_rows();
     if source_weights.len() < source_pos.len() {
         source_weights.resize_with(source_pos.len(), Vec::new);
     } else if source_weights.len() > source_pos.len() {
@@ -915,7 +915,7 @@ pub fn handle_rig_reduce_game_rig(
         )));
     }
     let groups_before = group_names.len();
-    let mut weights = mesh.weights;
+    let mut weights = mesh.weights.to_rows();
     if weights.len() < n_verts {
         weights.resize_with(n_verts, Vec::new);
     } else if weights.len() > n_verts {

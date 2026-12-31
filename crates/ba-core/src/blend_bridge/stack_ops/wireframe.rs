@@ -163,7 +163,7 @@ fn construct_mapped(mesh: &Mesh, s: &Settings, edit:Option<(&[Vec3],Option<&[f32
         .or_else(||factors.get(i)).copied().unwrap_or(1.);
     let mut map = Remap::default();
     let mut out = Mesh {
-        face_offsets: vec![0],
+        face_offsets: vec![0].into(),
         ..Default::default()
     };
     if !replace {
@@ -404,11 +404,11 @@ mod tests {
     #[test]
     fn parity_modifiers_wireframe_open_face_boundaries() {
         let src = Mesh {
-            positions: vec![[0., 0., 0.], [1., 0., 0.], [1., 1., 0.], [0., 1., 0.]],
-            edges: vec![[0, 1], [1, 2], [2, 3], [3, 0]],
-            corner_verts: vec![0, 1, 2, 3],
-            corner_edges: vec![0, 1, 2, 3],
-            face_offsets: vec![0, 4],
+            positions: vec![[0., 0., 0.], [1., 0., 0.], [1., 1., 0.], [0., 1., 0.]].into(),
+            edges: vec![[0, 1], [1, 2], [2, 3], [3, 0]].into(),
+            corner_verts: vec![0, 1, 2, 3].into(),
+            corner_edges: vec![0, 1, 2, 3].into(),
+            face_offsets: vec![0, 4].into(),
             ..Default::default()
         };
         let s = Settings {

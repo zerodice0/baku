@@ -910,7 +910,7 @@ fn resolve_engine_cage(
     let mut cage_geo: Id = [0; 16];
     cage_geo.copy_from_slice(&cage_geo_hash.as_bytes()[..16]);
     let mut sg_mesh = GraphMesh {
-        positions: cage_mesh.positions.into(),
+        positions: cage_mesh.positions.shared_vec().map(Into::into).unwrap_or_default(),
         indices: indices.into(),
         ..Default::default()
     };

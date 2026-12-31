@@ -101,7 +101,7 @@ fn quality_normals(mesh: &Mesh, face_normals: &[Vec3], nonmanifold: &mut [bool])
 pub(super) fn mark_material_index(mesh: &mut Mesh) {
     if mesh.layer("material_index").is_none() {
         let values = if mesh.material_indices.len() == mesh.face_count() {
-            mesh.material_indices.clone()
+            mesh.material_indices.to_vec()
         } else {
             vec![0; mesh.face_count()]
         };

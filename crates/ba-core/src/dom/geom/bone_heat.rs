@@ -281,7 +281,7 @@ impl NativeEngine {
                 return Ok(Vec::new());
             }
             return Ok(self.object_polygon_mesh(object, evaluated, &mut Vec::new())?
-                .map_or_else(Vec::new, |mesh| mesh.positions))
+                .map_or_else(Vec::new, |mesh| mesh.positions.into_vec()))
         }
         Ok(crate::blend_bridge::nonmesh_vertex_parent_points(ob).unwrap_or_default())
     }

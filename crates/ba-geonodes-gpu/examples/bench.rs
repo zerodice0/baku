@@ -212,7 +212,7 @@ fn rig(e: &Engine, dual_quaternion: bool) -> Result<(Mesh, Armature)> {
     let base = Mesh::new(e, &p, topology, &[])?;
     let skin = Armature {
         bones: vec![Mat4::from_rotation_y(-0.35), Mat4::from_rotation_y(0.35)],
-        weights,
+        weights: weights.into(),
         dual_quaternion,
     };
     Ok((base, skin))

@@ -106,16 +106,385 @@ pub struct ColorAttribute {
     pub values: Vec<[f32; 4]>,
 }
 
+/// One immutable column shared by mesh clones, copied only when edited.
+#[derive(Clone)]
+pub struct MeshColumn<T>(Option<ColumnData<T>>);
+
+#[derive(Clone)]
+enum ColumnData<T> {
+    Vec(Arc<Vec<T>>),
+    Packed(Arc<BlockPayload>, fn(&[u8]) -> &[T]),
+}
+
+impl<T> Default for MeshColumn<T> {
+    fn default() -> Self { Self(None) }
+}
+
+impl<T: std::fmt::Debug> std::fmt::Debug for MeshColumn<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.as_slice().fmt(f)
+    }
+}
+
+impl<T> MeshColumn<T> {
+    pub fn as_slice(&self) -> &[T] {
+        match &self.0 {
+            None => &[],
+            Some(ColumnData::Vec(data)) => data.as_slice(),
+            Some(ColumnData::Packed(bytes, cast)) => cast(bytes),
+        }
+    }
+
+    pub fn clear(&mut self) { self.0 = None; }
+
+    pub fn capacity(&self) -> usize {
+        match &self.0 {
+            Some(ColumnData::Vec(data)) => data.capacity(),
+            _ => 0,
+        }
+    }
+
+    pub fn shares_storage(&self, other: &Self) -> bool {
+        match (&self.0, &other.0) {
+            (Some(ColumnData::Vec(a)), Some(ColumnData::Vec(b))) => Arc::ptr_eq(a, b),
+            (Some(ColumnData::Packed(a, _)), Some(ColumnData::Packed(b, _))) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        }
+    }
+}
+
+impl<T: Clone> MeshColumn<T> {
+    pub fn make_mut(&mut self) -> &mut Vec<T> {
+        if matches!(&self.0, Some(ColumnData::Packed(..))) {
+            self.0 = Some(ColumnData::Vec(Arc::new(self.as_slice().to_vec())));
+        }
+        let ColumnData::Vec(data) = self.0.get_or_insert_with(|| ColumnData::Vec(Arc::new(Vec::new())))
+        else { unreachable!() };
+        Arc::make_mut(data)
+    }
+
+    pub fn into_vec(self) -> Vec<T> {
+        match self.0 {
+            Some(ColumnData::Vec(data)) => Arc::unwrap_or_clone(data),
+            Some(ColumnData::Packed(bytes, cast)) => cast(&bytes).to_vec(),
+            None => Vec::new(),
+        }
+    }
+
+    pub fn shared_vec(&self) -> Option<Arc<Vec<T>>> {
+        match &self.0 {
+            Some(ColumnData::Vec(data)) => Some(Arc::clone(data)),
+            Some(ColumnData::Packed(..)) => Some(Arc::new(self.as_slice().to_vec())),
+            None => None,
+        }
+    }
+
+    pub fn push(&mut self, value: T) { self.make_mut().push(value); }
+
+    pub fn reserve(&mut self, additional: usize) { self.make_mut().reserve(additional); }
+
+    pub fn remove(&mut self, index: usize) -> T { self.make_mut().remove(index) }
+
+    pub fn pop(&mut self) -> Option<T> {
+        if self.is_empty() { None } else { self.make_mut().pop() }
+    }
+
+    pub fn drain(&mut self, range: impl std::ops::RangeBounds<usize>) -> std::vec::Drain<'_, T> {
+        self.make_mut().drain(range)
+    }
+
+
+    pub fn resize(&mut self, len: usize, value: T) {
+        if len != self.len() { self.make_mut().resize(len, value); }
+    }
+
+    pub fn truncate(&mut self, len: usize) {
+        if len < self.len() { self.make_mut().truncate(len); }
+    }
+
+    pub fn extend_from_slice(&mut self, items: &[T]) {
+        if !items.is_empty() { self.make_mut().extend_from_slice(items); }
+    }
+}
+
+impl<T> From<Arc<Vec<T>>> for MeshColumn<T> {
+    fn from(data: Arc<Vec<T>>) -> Self {
+        Self(Some(ColumnData::Vec(data)))
+    }
+}
+
+impl<T> From<Vec<T>> for MeshColumn<T> {
+    fn from(data: Vec<T>) -> Self {
+        Self((data.capacity() != 0).then(|| ColumnData::Vec(Arc::new(data))))
+    }
+}
+
+impl<T> FromIterator<T> for MeshColumn<T> {
+    fn from_iter<I: IntoIterator<Item = T>>(items: I) -> Self {
+        items.into_iter().collect::<Vec<_>>().into()
+    }
+}
+
+impl<T: Clone> Extend<T> for MeshColumn<T> {
+    fn extend<I: IntoIterator<Item = T>>(&mut self, items: I) {
+        self.make_mut().extend(items);
+    }
+}
+
+impl<T> std::ops::Deref for MeshColumn<T> {
+    type Target = [T];
+    fn deref(&self) -> &[T] { self.as_slice() }
+}
+
+impl<T: Clone> std::ops::DerefMut for MeshColumn<T> {
+    fn deref_mut(&mut self) -> &mut [T] {
+        if self.0.is_none() { &mut [] } else { self.make_mut().as_mut_slice() }
+    }
+}
+
+impl<T> AsRef<[T]> for MeshColumn<T> {
+    fn as_ref(&self) -> &[T] { self.as_slice() }
+}
+
+impl<T: PartialEq, U: AsRef<[T]> + ?Sized> PartialEq<U> for MeshColumn<T> {
+    fn eq(&self, other: &U) -> bool { self.as_slice() == other.as_ref() }
+}
+
+impl<T: PartialEq> PartialEq<MeshColumn<T>> for Vec<T> {
+    fn eq(&self, other: &MeshColumn<T>) -> bool { self.as_slice() == other.as_slice() }
+}
+
+impl<T: serde::Serialize> serde::Serialize for MeshColumn<T> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        self.as_slice().serialize(serializer)
+    }
+}
+
+impl<'de, T: serde::Deserialize<'de>> serde::Deserialize<'de> for MeshColumn<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        Vec::deserialize(deserializer).map(Self::from)
+    }
+}
+
+impl<'a, T> IntoIterator for &'a MeshColumn<T> {
+    type Item = &'a T;
+    type IntoIter = std::slice::Iter<'a, T>;
+    fn into_iter(self) -> Self::IntoIter { self.iter() }
+}
+
+impl<'a, T: Clone> IntoIterator for &'a mut MeshColumn<T> {
+    type Item = &'a mut T;
+    type IntoIter = std::slice::IterMut<'a, T>;
+    fn into_iter(self) -> Self::IntoIter { self.iter_mut() }
+}
+
+impl<T: Clone> IntoIterator for MeshColumn<T> {
+    type Item = T;
+    type IntoIter = std::vec::IntoIter<T>;
+    fn into_iter(self) -> Self::IntoIter { self.into_vec().into_iter() }
+}
+
+/// Ordered deform weights in compressed sparse row format. A zero-row
+/// stream (no layer) is distinct from a stream with one empty row per vertex.
+#[derive(Clone, Debug, Default)]
+pub struct DeformWeights(Option<Arc<WeightRows>>);
+
+impl PartialEq for DeformWeights {
+    fn eq(&self, other: &Self) -> bool {
+        if self.is_empty() && other.is_empty() { return true; }
+        self.0 == other.0
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct WeightRows {
+    ends: Vec<usize>,
+    entries: Vec<(u32, f32)>,
+}
+
+impl DeformWeights {
+    pub fn with_capacity(rows: usize, entries: usize) -> Self {
+        Self(Some(Arc::new(WeightRows {
+            ends: Vec::with_capacity(rows),
+            entries: Vec::with_capacity(entries),
+        })))
+    }
+
+    pub fn empty_rows(rows: usize) -> Self {
+        Self(Some(Arc::new(WeightRows { ends: vec![0; rows], entries: Vec::new() })))
+    }
+
+    pub fn len(&self) -> usize { self.0.as_ref().map_or(0, |data| data.ends.len()) }
+
+    pub fn is_empty(&self) -> bool { self.len() == 0 }
+
+    pub fn entry_count(&self) -> usize { self.0.as_ref().map_or(0, |data| data.entries.len()) }
+
+    pub fn has_entries(&self) -> bool { self.entry_count() != 0 }
+
+    /// Write rows directly into the contiguous entry stream.
+    pub fn try_from_rows<E>(
+        rows: usize,
+        capacity: usize,
+        mut emit: impl FnMut(usize, &mut Vec<(u32, f32)>) -> std::result::Result<(), E>,
+    ) -> std::result::Result<Self, E> {
+        let mut ends = Vec::with_capacity(rows);
+        let mut entries = Vec::with_capacity(capacity);
+        for row in 0..rows {
+            emit(row, &mut entries)?;
+            ends.push(entries.len());
+        }
+        Ok(Self(Some(Arc::new(WeightRows { ends, entries }))))
+    }
+
+    pub fn from_rows(
+        rows: usize, capacity: usize, mut emit: impl FnMut(usize, &mut Vec<(u32, f32)>),
+    ) -> Self {
+        Self::try_from_rows(rows, capacity, |i, out| {
+            emit(i, out);
+            Ok(())
+        }).unwrap_or_else(|never: std::convert::Infallible| match never {})
+    }
+
+    pub fn edited_rows(&self, rows: usize, mut edit: impl FnMut(usize, &mut Vec<(u32, f32)>)) -> Self {
+        let mut scratch = Vec::new();
+        Self::from_rows(rows, self.entry_count(), |i, out| {
+            scratch.clear();
+            scratch.extend_from_slice(self.get(i).unwrap_or_default());
+            edit(i, &mut scratch);
+            out.extend_from_slice(&scratch);
+        })
+    }
+
+    pub fn allocated_bytes(&self) -> usize {
+        self.0.as_ref().map_or(0, |data| {
+            data.ends.capacity() * size_of::<usize>() + data.entries.capacity() * size_of::<(u32, f32)>()
+        })
+    }
+
+    pub fn clear(&mut self) { self.0 = None; }
+
+    pub fn get(&self, row: usize) -> Option<&[(u32, f32)]> {
+        let data = self.0.as_ref()?;
+        let end = *data.ends.get(row)?;
+        let start = if row == 0 { 0 } else { data.ends[row - 1] };
+        Some(&data.entries[start..end])
+    }
+
+    pub fn iter(&self) -> DeformRows<'_> {
+        DeformRows { weights: self, rows: 0..self.len() }
+    }
+
+    pub fn resize_empty(&mut self, len: usize) {
+        if len == self.len() { return; }
+        if len == 0 {
+            self.clear();
+        } else if let Some(data) = &mut self.0 {
+            let data = Arc::make_mut(data);
+            let end = data.ends.get(len - 1).copied().unwrap_or(data.entries.len());
+            data.entries.truncate(end);
+            data.ends.resize(len, end);
+        } else {
+            *self = Self::empty_rows(len);
+        }
+    }
+
+    pub fn push_row(&mut self, row: impl IntoIterator<Item = (u32, f32)>) {
+        let data = Arc::make_mut(self.0.get_or_insert_with(|| Arc::new(WeightRows {
+            ends: Vec::new(),
+            entries: Vec::new(),
+        })));
+        data.entries.extend(row);
+        data.ends.push(data.entries.len());
+    }
+
+    pub fn to_rows(&self) -> Vec<Vec<(u32, f32)>> {
+        self.iter().map(<[_]>::to_vec).collect()
+    }
+}
+
+pub struct DeformRows<'a> {
+    weights: &'a DeformWeights,
+    rows: std::ops::Range<usize>,
+}
+
+impl<'a> Iterator for DeformRows<'a> {
+    type Item = &'a [(u32, f32)];
+    fn next(&mut self) -> Option<Self::Item> { self.rows.next().map(|i| &self.weights[i]) }
+    fn size_hint(&self) -> (usize, Option<usize>) { self.rows.size_hint() }
+}
+
+impl DoubleEndedIterator for DeformRows<'_> {
+    fn next_back(&mut self) -> Option<Self::Item> { self.rows.next_back().map(|i| &self.weights[i]) }
+}
+
+impl ExactSizeIterator for DeformRows<'_> {}
+
+impl<'a> IntoIterator for &'a DeformWeights {
+    type Item = &'a [(u32, f32)];
+    type IntoIter = DeformRows<'a>;
+    fn into_iter(self) -> Self::IntoIter { self.iter() }
+}
+
+impl serde::Serialize for DeformWeights {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.iter())
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for DeformWeights {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        struct Rows;
+        impl<'de> serde::de::Visitor<'de> for Rows {
+            type Value = DeformWeights;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a sequence of deform weight rows")
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<Self::Value, A::Error> {
+                let mut out = DeformWeights::with_capacity(seq.size_hint().unwrap_or(0), 0);
+                while let Some(row) = seq.next_element::<Vec<(u32, f32)>>()? {
+                    out.push_row(row);
+                }
+                Ok(out)
+            }
+        }
+        deserializer.deserialize_seq(Rows)
+    }
+}
+
+impl std::ops::Index<usize> for DeformWeights {
+    type Output = [(u32, f32)];
+    fn index(&self, i: usize) -> &Self::Output { self.get(i).expect("vertex weight row out of range") }
+}
+
+impl From<Vec<Vec<(u32, f32)>>> for DeformWeights {
+    fn from(rows: Vec<Vec<(u32, f32)>>) -> Self {
+        let mut out = Self::with_capacity(rows.len(), rows.iter().map(Vec::len).sum());
+        for row in rows { out.push_row(row); }
+        out
+    }
+}
+
+impl<R: AsRef<[(u32, f32)]>> FromIterator<R> for DeformWeights {
+    fn from_iter<I: IntoIterator<Item = R>>(items: I) -> Self {
+        let rows = items.into_iter();
+        let mut out = Self::with_capacity(rows.size_hint().0, 0);
+        for row in rows { out.push_row(row.as_ref().iter().copied()); }
+        out
+    }
+}
+
 /// Extracted polygon mesh with explicit edges, face offsets and layers.
 #[derive(Debug, Clone, Default)]
 pub struct Mesh {
     pub old: u64,
     pub name: String,
-    pub positions: Vec<[f32; 3]>,
-    pub edges: Vec<[i32; 2]>,
-    pub corner_verts: Vec<i32>,
-    pub corner_edges: Vec<i32>,
-    pub face_offsets: Vec<i32>,
+    pub positions: MeshColumn<[f32; 3]>,
+    pub edges: MeshColumn<[i32; 2]>,
+    pub corner_verts: MeshColumn<i32>,
+    pub corner_edges: MeshColumn<i32>,
+    pub face_offsets: MeshColumn<i32>,
     /// Coordinates of the active/default UV map, one per face corner.
     pub uvs: std::sync::Arc<[[f32; 2]]>,
     /// Corner-domain `float2` layers, including UV maps.
@@ -123,24 +492,24 @@ pub struct Mesh {
     /// Every `float2` attribute on any domain.
     pub float2_attributes: Vec<Float2Attribute>,
     /// Effective material slot per face, clamped as in Cycles (0 if none).
-    pub material_indices: Vec<i32>,
+    pub material_indices: MeshColumn<i32>,
     /// Evaluated data-block material slots, in the same index space as the faces.
     pub evaluated_material_slots: Option<std::sync::Arc<[u64]>>,
     /// Per-face flat-shading flag.
-    pub sharp_face: Vec<bool>,
+    pub sharp_face: MeshColumn<bool>,
     /// Per-edge sharp flag.
-    pub sharp_edge: Vec<bool>,
-    pub crease_edges: Vec<f32>,
-    pub crease_vertices: Vec<f32>,
+    pub sharp_edge: MeshColumn<bool>,
+    pub crease_edges: MeshColumn<f32>,
+    pub crease_vertices: MeshColumn<f32>,
     /// Vertex-group names in group-index order.
     pub vertex_groups: Vec<String>,
     /// Per-vertex `(group index, weight)` pairs, in stored order.
-    pub weights: Vec<Vec<(u32, f32)>>,
+    pub weights: DeformWeights,
     pub custom_normals: Option<CustomNormals>,
     /// Angle-weighted vertex normals. For encoded split normals these are
     /// geometric normals. Nonzero corner pairs are resolved into float
     /// normals in `custom_normals`; the original file is never patched.
-    pub normals: Vec<[f32; 3]>,
+    pub normals: MeshColumn<[f32; 3]>,
     /// All color attributes, byte colors decoded from sRGB to linear.
     pub colors: Vec<ColorAttribute>,
     /// Generic attributes in stored form, filled by modifier evaluation and
@@ -155,38 +524,11 @@ impl Mesh {
     pub fn with_replaced_positions(
         self: std::sync::Arc<Self>, positions: Vec<[f32; 3]>, preserve_normals: bool,
     ) -> Self {
-        match std::sync::Arc::try_unwrap(self) {
-            Ok(mut mesh) => {
-                mesh.positions = positions;
-                mesh.normals = Vec::new();
-                if !preserve_normals { mesh.custom_normals = None; }
-                mesh
-            }
-            Err(mesh) => Self {
-                old: mesh.old,
-                name: mesh.name.clone(),
-                positions,
-                edges: mesh.edges.clone(),
-                corner_verts: mesh.corner_verts.clone(),
-                corner_edges: mesh.corner_edges.clone(),
-                face_offsets: mesh.face_offsets.clone(),
-                uvs: mesh.uvs.clone(),
-                uv_maps: mesh.uv_maps.clone(),
-                float2_attributes: mesh.float2_attributes.clone(),
-                material_indices: mesh.material_indices.clone(),
-                evaluated_material_slots: mesh.evaluated_material_slots.clone(),
-                sharp_face: mesh.sharp_face.clone(),
-                sharp_edge: mesh.sharp_edge.clone(),
-                crease_edges: mesh.crease_edges.clone(),
-                crease_vertices: mesh.crease_vertices.clone(),
-                vertex_groups: mesh.vertex_groups.clone(),
-                weights: mesh.weights.clone(),
-                normals: Vec::new(),
-                custom_normals: if preserve_normals { mesh.custom_normals.clone() } else { None },
-                colors: mesh.colors.clone(),
-                layers: mesh.layers.clone(),
-            },
-        }
+        let mut mesh = Arc::unwrap_or_clone(self);
+        mesh.positions = positions.into();
+        mesh.normals.clear();
+        if !preserve_normals { mesh.custom_normals = None; }
+        mesh
     }
 
     pub fn decode_corner_normals(&mut self) -> Result<()> {
@@ -856,12 +1198,12 @@ fn extract_mesh<'a>(blend: &'a Blend<'a>, id: Value<'a>, normals: NormalPolicy, 
 
     let attrs = read_storage_attrs(id)?;
 
-    let decode_positions = || extract_positions(&attrs, verts_n);
-    let decode_edges = || extract_edges(&attrs, edges_n);
-    let decode_corners = || extract_corner_verts(&attrs, corners_n);
+    let decode_positions = || extract_positions(id, &attrs, verts_n);
+    let decode_edges = || extract_edges(id, &attrs, edges_n);
+    let decode_corners = || extract_corner_verts(id, &attrs, corners_n);
     let decode_polygon = |count| {
         Ok::<_, Error>((
-            extract_corner_edges(&attrs, Some(count))?,
+            extract_corner_edges(id, &attrs, Some(count))?,
             extract_face_offsets(id, &attrs, faces_n, count)?,
         ))
     };
@@ -984,7 +1326,7 @@ fn extract_mesh<'a>(blend: &'a Blend<'a>, id: Value<'a>, normals: NormalPolicy, 
         .list("vertex_group_names")
         .map(|group| group.string("name").to_string())
         .collect();
-    let weights = if read_weights { extract_weights(blend, id, positions.len(), &vertex_groups)? } else { Vec::new() };
+    let weights = if read_weights { extract_weights(blend, id, positions.len(), &vertex_groups)? } else { DeformWeights::default() };
     let derive = match normals {
         NormalPolicy::Derived => true,
         NormalPolicy::UnlessFlat => raw_faces_count == 0 || sharp_face.len() != raw_faces_count
@@ -1015,15 +1357,15 @@ fn extract_mesh<'a>(blend: &'a Blend<'a>, id: Value<'a>, normals: NormalPolicy, 
         uvs,
         uv_maps,
         float2_attributes,
-        material_indices,
+        material_indices: material_indices.into(),
         evaluated_material_slots: None,
-        sharp_face,
-        sharp_edge,
-        crease_edges,
-        crease_vertices,
+        sharp_face: sharp_face.into(),
+        sharp_edge: sharp_edge.into(),
+        crease_edges: crease_edges.into(),
+        crease_vertices: crease_vertices.into(),
         vertex_groups,
         weights,
-        normals,
+        normals: normals.into(),
         custom_normals,
         colors,
         layers: Vec::new(),
@@ -1049,9 +1391,9 @@ fn position_attr<'a, 'b>(attrs: &'a [RawAttr<'b>]) -> Option<&'a RawAttr<'b>> {
     attrs.iter().find(|attr| is_position_attr(attr))
 }
 
-fn extract_positions(attrs: &[RawAttr<'_>], verts_n: Option<usize>) -> Result<Vec<[f32; 3]>> {
+fn extract_positions(id: Value<'_>, attrs: &[RawAttr<'_>], verts_n: Option<usize>) -> Result<MeshColumn<[f32; 3]>> {
     if let Some(attr) = position_attr(attrs) {
-        let values = decode_packed_attr(attr, verts_n, decode_f32)?;
+        let values = decode_mesh_column(id, attr, verts_n, decode_f32)?;
         if let Some(expected) = verts_n
             && values.len() != expected
         {
@@ -1060,50 +1402,50 @@ fn extract_positions(attrs: &[RawAttr<'_>], verts_n: Option<usize>) -> Result<Ve
         return Ok(values);
     }
     if verts_n.unwrap_or(0) == 0 {
-        Ok(Vec::new())
+        Ok(MeshColumn::default())
     } else {
         Err(Error::Invalid("missing mesh positions"))
     }
 }
 
-fn extract_edges(attrs: &[RawAttr<'_>], edges_n: Option<usize>) -> Result<Vec<[i32; 2]>> {
+fn extract_edges(id: Value<'_>, attrs: &[RawAttr<'_>], edges_n: Option<usize>) -> Result<MeshColumn<[i32; 2]>> {
     if let Some(attr) = attrs.iter().find(|attr| {
         attr.name == ".edge_verts" && attr.domain == 1 && attr.data_type == DT_INT32_2D
     }) {
-        return decode_packed_attr(attr, edges_n, |bytes| {
+        return decode_mesh_column(id, attr, edges_n, |bytes| {
             Ok([i32_at(bytes, 0)?, i32_at(bytes, 4)?])
         });
     }
     if edges_n.unwrap_or(0) == 0 {
-        Ok(Vec::new())
+        Ok(MeshColumn::default())
     } else {
         Err(Error::Invalid("missing mesh edges"))
     }
 }
 
-fn extract_corner_verts(attrs: &[RawAttr<'_>], corners_n: Option<usize>) -> Result<Vec<i32>> {
+fn extract_corner_verts(id: Value<'_>, attrs: &[RawAttr<'_>], corners_n: Option<usize>) -> Result<MeshColumn<i32>> {
     if let Some(attr) = attrs
         .iter()
         .find(|attr| attr.name == ".corner_vert" && attr.domain == 3 && attr.data_type == DT_INT32)
     {
-        return decode_packed_attr(attr, corners_n, |bytes| i32_at(bytes, 0));
+        return decode_mesh_column(id, attr, corners_n, |bytes| i32_at(bytes, 0));
     }
     if corners_n.unwrap_or(0) == 0 {
-        Ok(Vec::new())
+        Ok(MeshColumn::default())
     } else {
         Err(Error::Invalid("missing mesh corners"))
     }
 }
 
-fn extract_corner_edges(attrs: &[RawAttr<'_>], corners_n: Option<usize>) -> Result<Vec<i32>> {
+fn extract_corner_edges(id: Value<'_>, attrs: &[RawAttr<'_>], corners_n: Option<usize>) -> Result<MeshColumn<i32>> {
     if let Some(attr) = attrs
         .iter()
         .find(|attr| attr.name == ".corner_edge" && attr.domain == 3 && attr.data_type == DT_INT32)
     {
-        return decode_packed_attr(attr, corners_n, |bytes| i32_at(bytes, 0));
+        return decode_mesh_column(id, attr, corners_n, |bytes| i32_at(bytes, 0));
     }
     if corners_n.unwrap_or(0) == 0 {
-        Ok(Vec::new())
+        Ok(MeshColumn::default())
     } else {
         Err(Error::Invalid("missing mesh corner edges"))
     }
@@ -1114,12 +1456,12 @@ fn extract_face_offsets(
     attrs: &[RawAttr<'_>],
     faces_n: Option<usize>,
     corners_count: usize,
-) -> Result<Vec<i32>> {
+) -> Result<MeshColumn<i32>> {
     if faces_n == Some(0) && corners_count != 0 {
         return Err(Error::Invalid("corners without faces"));
     }
     if faces_n == Some(0) && corners_count == 0 {
-        return Ok(Vec::new());
+        return Ok(MeshColumn::default());
     }
     let mut ptr = id.ptr("poly_offset_indices");
     if ptr == 0 {
@@ -1145,7 +1487,10 @@ fn extract_face_offsets(
         if bytes.len() < need {
             return Err(Error::Invalid("truncated face offsets"));
         }
-        let offsets = i32::read_packed(&bytes[..need], count)?;
+        let offsets = match MeshColumn::from_packed(id, ptr, &bytes[..need]) {
+            Some(column) => column,
+            None => i32::read_packed(&bytes[..need], count)?.into(),
+        };
         validate_face_offsets(&offsets, corners_count)?;
         return Ok(offsets);
     }
@@ -1158,14 +1503,14 @@ fn extract_face_offsets(
             Some(n) => Some(n.checked_add(1).ok_or(Error::Invalid("mesh too large"))?),
             None => None,
         };
-        let offsets = decode_packed_attr(attr, expected, |bytes| i32_at(bytes, 0))?;
+        let offsets = decode_mesh_column(id, attr, expected, |bytes| i32_at(bytes, 0))?;
         if !offsets.is_empty() {
             validate_face_offsets(&offsets, corners_count)?;
         }
         return Ok(offsets);
     }
     if faces_n.unwrap_or(0) == 0 {
-        Ok(Vec::new())
+        Ok(MeshColumn::default())
     } else {
         Err(Error::Invalid("missing mesh face offsets"))
     }
@@ -1380,7 +1725,7 @@ pub fn vertex_weights(
     blend: &Blend<'_>,
     id: Value<'_>,
     vertex_count: usize,
-) -> Result<(Vec<String>, Vec<Vec<(u32, f32)>>)> {
+) -> Result<(Vec<String>, DeformWeights)> {
     let groups: Vec<String> = id
         .list("vertex_group_names")
         .map(|group| group.string("name").to_string())
@@ -1394,12 +1739,15 @@ fn extract_weights(
     id: Value<'_>,
     vertex_count: usize,
     vertex_groups: &[String],
-) -> Result<Vec<Vec<(u32, f32)>>> {
+) -> Result<DeformWeights> {
     let Some(bytes) = find_deform_verts(blend, id)? else {
         if vertex_groups.is_empty() {
-            return Ok(Vec::new());
+            return Ok(DeformWeights::default());
         }
-        return filled_vec(Vec::new(), vertex_count);
+        return Ok(DeformWeights(Some(Arc::new(WeightRows {
+            ends: filled_vec(0, vertex_count)?,
+            entries: Vec::new(),
+        }))));
     };
     const STRIDE: usize = POINTER_SIZE + 8;
     let need = vertex_count
@@ -1408,7 +1756,7 @@ fn extract_weights(
     if bytes.len() < need {
         return Err(Error::Invalid("truncated vertex weights"));
     }
-    let row = |vertex: usize| -> Result<Vec<(u32, f32)>> {
+    let row = |vertex: usize| -> Result<&[[u8; 8]]> {
         let base = vertex * STRIDE;
         let dw_ptr = u64_at(bytes, base)?;
         let totweight_i = i32_at(bytes, base + POINTER_SIZE)?;
@@ -1418,7 +1766,7 @@ fn extract_weights(
         let totweight = usize::try_from(totweight_i)
             .map_err(|_| Error::Invalid("vertex weight count too large"))?;
         if totweight == 0 {
-            return Ok(Vec::new());
+            return Ok(&[]);
         }
         if dw_ptr == 0 {
             return Err(Error::Invalid("missing vertex weights"));
@@ -1432,36 +1780,49 @@ fn extract_weights(
         if dw_bytes.len() < need {
             return Err(Error::Invalid("truncated vertex weights"));
         }
-        let mut group_weights = vec_capacity(totweight)?;
-        for index in 0..totweight {
-            let entry = slice_at(dw_bytes, index * 8, 8)?;
-            let group = u32_at(entry, 0)?;
-            let weight = f32_at(entry, 4)?;
-            group_weights.push((group, weight));
-        }
-        Ok(group_weights)
+        Ok(dw_bytes[..need].as_chunks::<8>().0)
     };
-    let mut weights = vec_capacity(vertex_count)?;
-    // Every row is a block of its own, so large meshes decode in parallel. Four
-    // chunks keep the CPU time close to a sequential decode; more add CPU for
-    // little further gain.
-    const CHUNKS: usize = 4;
-    if vertex_count <= 1 << 15 {
-        for vertex in 0..vertex_count {
-            weights.push(row(vertex)?);
+    // Validate the blocks in vertex order, retaining only the row boundaries.
+    // Then allocate the packed result once and fill disjoint ranges.
+    let mut ends = vec_capacity(vertex_count)?;
+    let mut total = 0usize;
+    for vertex in 0..vertex_count {
+        total = total.checked_add(row(vertex)?.len()).ok_or(Error::Invalid("mesh too large"))?;
+        ends.push(total);
+    }
+    let decode = |first: usize, last: usize, out: &mut [(u32, f32)]| {
+        let base = if first == 0 { 0 } else { ends[first - 1] };
+        let mut at = base;
+        for (vertex, &end) in (first..last).zip(&ends[first..last]) {
+            if end > at {
+                let packed = row(vertex).expect("immutable row validated before decode");
+                for (&word, entry) in packed.iter().zip(&mut out[at - base..end - base]) {
+                    let [group, weight] = *word.as_chunks::<4>().0.first_chunk::<2>().unwrap();
+                    *entry = (u32::from_le_bytes(group), f32::from_le_bytes(weight));
+                }
+                at = end;
+            }
         }
-        return Ok(weights);
+    };
+    let mut entries = filled_vec((0, 0.), total)?;
+    if vertex_count >= 1 << 15 {
+        let chunk = vertex_count.div_ceil(4);
+        let mut remaining = entries.as_mut_slice();
+        let mut start = 0;
+        let mut ranges = Vec::with_capacity(4);
+        for i in (0..vertex_count).step_by(chunk) {
+            let last = (i + chunk).min(vertex_count);
+            let end = ends[last - 1];
+            let (out, tail) = remaining.split_at_mut(end - start);
+            ranges.push((i, last, out));
+            remaining = tail;
+            start = end;
+        }
+        ranges.into_par_iter().for_each(|(first, last, out)| decode(first, last, out));
+    } else {
+        decode(0, vertex_count, &mut entries);
     }
-    let size = vertex_count.div_ceil(CHUNKS);
-    let chunks: Vec<Result<Vec<_>>> = (0..CHUNKS)
-        .into_par_iter()
-        .map(|chunk| (chunk * size..vertex_count.min((chunk + 1) * size)).map(row).collect())
-        .collect();
-    // The first failing chunk reports, as the sequential decode would.
-    for chunk in chunks {
-        weights.extend(chunk?);
-    }
-    Ok(weights)
+    Ok(DeformWeights(Some(Arc::new(WeightRows { ends, entries }))))
 }
 
 /// Stored normal layers. Short pairs encode directions relative to a split
@@ -2180,7 +2541,8 @@ fn plain_mesh_columns_valid(blend: &Blend<'_>, mesh: Value<'_>) -> Result<bool> 
     Ok(!flat || has_distinct_face(corner_vertices, offsets))
 }
 
-trait PackedElement: Copy {
+// Implement only native-layout numeric types with no invalid bit patterns.
+trait PackedElement: bytemuck::Pod {
     fn read_packed(bytes: &[u8], count: usize) -> Result<Vec<Self>>;
 }
 
@@ -2215,6 +2577,35 @@ packed_element!([f32; 3], 12, |b: [u8; 12]| {
 packed_element!([f32; 4], 16, |b: [u8; 16]| {
     b.as_chunks::<4>().0.first_chunk::<4>().unwrap().map(f32::from_le_bytes)
 });
+
+impl<T: PackedElement> MeshColumn<T> {
+    fn from_packed(id: Value<'_>, ptr: u64, bytes: &[u8]) -> Option<Self> {
+        if bytes.is_empty() { return Some(Self::default()); }
+        if !cfg!(target_endian = "little") || !bytes.as_ptr().cast::<T>().is_aligned() {
+            return None;
+        }
+        let payload = id.file().retain_local_payload(id.old(), ptr)?.slice(0..bytes.len())?;
+        // Owner relocations and independently materialized pages may resolve
+        // to a different block. Share only the exact validated address.
+        if payload.as_ptr() != bytes.as_ptr() {
+            return None;
+        }
+        bytemuck::try_cast_slice::<u8, T>(&payload).ok()?;
+        Some(Self(Some(ColumnData::Packed(Arc::new(payload), bytemuck::cast_slice::<u8, T>))))
+    }
+}
+
+fn decode_mesh_column<T: PackedElement>(
+    id: Value<'_>, attr: &RawAttr<'_>, expected: Option<usize>, decode: impl Fn(&[u8]) -> Result<T>,
+) -> Result<MeshColumn<T>> {
+    if !attr.single && attr.stride == size_of::<T>()
+        && let Some(bytes) = attr.len(expected)?.checked_mul(attr.stride).and_then(|len| attr.bytes.get(..len))
+        && let Some(column) = MeshColumn::from_packed(id, attr.old, bytes)
+    {
+        return Ok(column);
+    }
+    decode_packed_attr(attr, expected, decode).map(Into::into)
+}
 
 fn decode_packed_attr<T: PackedElement>(
     attr: &RawAttr<'_>, expected: Option<usize>, decode: impl Fn(&[u8]) -> Result<T>,

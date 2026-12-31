@@ -462,7 +462,7 @@ impl NativeEngine {
                 engine.edit(|edit| resized_layers(edit, edit.value(mesh.key)?, mesh.key, 0, None, 0))?;
             }
             engine.mesh_replace_multires_base(mesh, &source)?;
-            if !source.weights.is_empty() { engine.replace_object_weights(object, &source.weights)?; }
+            if !source.weights.is_empty() { engine.replace_object_weights(object, &source.weights.to_rows())?; }
             for (name, domain, ty, values) in &attributes {
                 let values = match values {
                     Column::Floats(values) => Values::Floats(values),

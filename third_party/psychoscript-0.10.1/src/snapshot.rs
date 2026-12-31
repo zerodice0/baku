@@ -3436,7 +3436,7 @@ impl Dec<'_> {
                     Some(v) => self.val(v)?,
                     None => Value::Undef,
                 };
-                Kind::HostItems(Box::new([self.val(f(1)?)?, self.val(f(2)?)?, del]))
+                Kind::HostItems(Arc::new([self.val(f(1)?)?, self.val(f(2)?)?, del]))
             }
             "t" => Kind::Namespace(NsPath {
                 parent: match f(1)? {

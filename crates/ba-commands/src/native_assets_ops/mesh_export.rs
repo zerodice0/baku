@@ -759,10 +759,10 @@ fn instances(
                             .map_err(|error| failed(error.to_string()))?
                     };
                     let mesh = Arc::new(Mesh {
-                        positions,
-                        corner_verts,
-                        face_offsets,
-                        normals,
+                        positions: positions.into(),
+                        corner_verts: corner_verts.into(),
+                        face_offsets: face_offsets.into(),
+                        normals: normals.into(),
                         ..Mesh::default()
                     });
                     shared.insert(entity.geometry, mesh.clone());
@@ -1427,7 +1427,7 @@ pub(super) fn triangulated(mesh: &Mesh, map: &FaceMap, packed: Option<&[[i16; 2]
         name: mesh.name.clone(),
         positions: mesh.positions.clone(),
         edges: mesh.edges.clone(),
-        face_offsets: offsets.clone(),
+        face_offsets: offsets.clone().into(),
         crease_edges: mesh.crease_edges.clone(),
         crease_vertices: mesh.crease_vertices.clone(),
         evaluated_material_slots: mesh.evaluated_material_slots.clone(),
@@ -1437,8 +1437,9 @@ pub(super) fn triangulated(mesh: &Mesh, map: &FaceMap, packed: Option<&[[i16; 2]
         ..Mesh::default()
     };
     let key = |a: i32, b: i32| (a.min(b), a.max(b));
-    let mut indices: rustc_hash::FxHashMap<_, _> = out.edges.iter().enumerate()
-        .map(|(i, &[a, b])| (key(a, b), i as i32)).collect();
+    let reserve = out.edges.len() + faces.len().saturating_sub(mesh.face_count());
+    let mut indices = rustc_hash::FxHashMap::with_capacity_and_hasher(reserve, Default::default());
+    indices.extend(out.edges.iter().enumerate().map(|(i, &[a, b])| (key(a, b), i as i32)));
     out.corner_edges.reserve(corners.len());
     for slice in out.face_offsets.windows(2) {
         let ring = &corners[slice[0] as usize..slice[1] as usize];
@@ -1454,7 +1455,7 @@ pub(super) fn triangulated(mesh: &Mesh, map: &FaceMap, packed: Option<&[[i16; 2]
     fn gather<T: Copy>(values: &[T], at: &[usize]) -> Vec<T> {
         if values.is_empty() { Vec::new() } else { at.iter().filter_map(|&i| values.get(i).copied()).collect() }
     }
-    out.corner_verts = gather(&mesh.corner_verts, &corners);
+    out.corner_verts = gather(&mesh.corner_verts, corners).into();
     out.uvs = gather(&mesh.uvs, &corners).into();
     out.uv_maps = mesh
         .uv_maps
@@ -1494,8 +1495,8 @@ pub(super) fn triangulated(mesh: &Mesh, map: &FaceMap, packed: Option<&[[i16; 2]
     if !out.crease_edges.is_empty() {
         out.crease_edges.resize(out.edges.len(), 0.);
     }
-    out.material_indices = gather(&mesh.material_indices, &faces);
-    out.sharp_face = gather(&mesh.sharp_face, &faces);
+    out.material_indices = gather(&mesh.material_indices, faces).into();
+    out.sharp_face = gather(&mesh.sharp_face, faces).into();
     if !out.sharp_edge.is_empty() {
         out.sharp_edge.resize(out.edges.len(), false);
     }
@@ -2350,7 +2351,8 @@ fn model_pieces(model: &Model, file_from_world: Mat4) -> Vec<Piece> {
             let corner_verts: Vec<i32> = mesh.corners.iter().map(|&v| v as i32).collect();
             let mut edges: Vec<[i32; 2]> = mesh.edges.iter().map(|e| e.map(|v| v as i32)).collect();
             let mut corner_edges = vec![0; corner_verts.len()];
-            let mut seen = HashMap::new();
+            let expected = (corner_verts.len() / 2).min(mesh.positions.len().saturating_mul(3));
+            let mut seen = rustc_hash::FxHashMap::with_capacity_and_hasher(edges.len().max(expected), Default::default());
             for (i, edge) in edges.iter().enumerate() {
                 seen.insert((edge[0].min(edge[1]), edge[0].max(edge[1])), i as i32);
             }
@@ -2366,14 +2368,14 @@ fn model_pieces(model: &Model, file_from_world: Mat4) -> Vec<Piece> {
             }
             let color_name = mesh.colors.first().map(|c| c.0.clone()).unwrap_or_default();
             let built = Mesh {
-                positions: mesh.positions.clone(),
-                edges,
-                corner_verts,
-                corner_edges,
-                face_offsets,
+                positions: mesh.positions.clone().into(),
+                edges: edges.into(),
+                corner_verts: corner_verts.into(),
+                corner_edges: corner_edges.into(),
+                face_offsets: face_offsets.into(),
                 uvs: mesh.uvs.clone().into(),
                 material_indices: mesh.face_slots.iter().map(|&s| s as i32).collect(),
-                sharp_face: mesh.sharp_faces.clone().unwrap_or_default(),
+                sharp_face: mesh.sharp_faces.clone().unwrap_or_default().into(),
                 custom_normals: (!mesh.normals.is_empty())
                     .then(|| CustomNormals::Float(MeshDomain::Corner, mesh.normals.clone())),
                 colors: mesh

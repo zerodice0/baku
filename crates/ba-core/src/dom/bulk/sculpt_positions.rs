@@ -93,7 +93,7 @@ impl NativeEngine {
         if shape.is_some() && multires.is_none() {
             let points=self.mesh_shape_key_mix(h,mesh)?;
             if points.len()!=geometry.positions.len() {return Err(ShimError::value("shape key vertex count does not match sculpt mesh"));}
-            geometry.positions=points;
+            geometry.positions=points.into();
         }
         let mut inverse_deform=Vec::new();
         if evaluation.is_some() && multires.is_none() && !dyntopo && let Some((positions,mut matrices))=
@@ -102,7 +102,7 @@ impl NativeEngine {
                 *matrix=matrix.inverse();
                 if !matrix.is_finite(){return Err(ShimError::value("singular sculpt deformation matrix"));}
             }
-            geometry.positions=positions;
+            geometry.positions=positions.into();
             inverse_deform=matrices;
         }
         let tessellation = ba_sculpt::trace_sculpt("surface tessellation");
@@ -116,12 +116,12 @@ impl NativeEngine {
         let mut triangles = vec![[0; 3]; count];
         tessellate_sculpt_faces(&geometry, &face_triangles, 0, &mut triangles, &hide_face)?;
         drop(tessellation);
-        let mut surface=ba_sculpt::SculptSurface::new(geometry.positions, geometry.face_offsets,
-            geometry.corner_verts,hidden,mask,triangles,face_triangles,geometry.edges);
-        surface.set_face_materials(geometry.material_indices);
+        let mut surface=ba_sculpt::SculptSurface::new(geometry.positions.into_vec(), geometry.face_offsets.into_vec(),
+            geometry.corner_verts.into_vec(),hidden,mask,triangles,face_triangles,geometry.edges.into_vec());
+        surface.set_face_materials(geometry.material_indices.into_vec());
         surface.set_smooth_corner_edges(&geometry.corner_edges);
         if let (Some(grid),Some((faces,corners)))=(&multires,coarse) {
-            surface.set_grid_layout(grid.side,grid.vertices.clone(),faces,corners);
+            surface.set_grid_layout(grid.side,grid.vertices.clone(),faces.into_vec(),corners.into_vec());
         }
         Ok(SculptSurfaceCache {mesh,revision,shape,evaluation,inverse_deform,multires,surface})
     }
@@ -135,7 +135,7 @@ impl NativeEngine {
             let mut mesh=self.mesh_read(h)?;
             let (data,_)=self.mesh_and_object(h)?;
             if data.ptr("key")!=0 {
-                mesh.positions=self.mesh_shape_key_mix(h,self.handle(Key::id(data.old()))?)?;
+                mesh.positions=self.mesh_shape_key_mix(h,self.handle(Key::id(data.old()))?)?.into();
             }
             mesh
         };
@@ -173,7 +173,7 @@ impl NativeEngine {
                 if old.positions.len()==mesh.positions.len() && old.face_offsets.len()>1 {
                     let mut end=mesh.positions;
                     transform_points(&mut end,current_world);
-                    return triangle_surface(old,world,Some(end));
+                    return triangle_surface(old,world,Some(end.into_vec()));
                 }
             }
             triangle_surface(mesh,current_world,None)
@@ -227,8 +227,8 @@ fn triangle_surface(mut mesh:ba_blend::mesh::Mesh,transform:glam::Mat4,end:Optio
         }
         transform_points(&mut mesh.positions,transform);
         Ok(Some(if let Some(end)=end.filter(|end|*end!=mesh.positions){
-            ba_sculpt::TriangleSurface::swept(mesh.positions,triangles,&end)
-        }else{ba_sculpt::TriangleSurface::new(mesh.positions,triangles)}))
+            ba_sculpt::TriangleSurface::swept(mesh.positions.into_vec(),triangles,&end)
+        }else{ba_sculpt::TriangleSurface::new(mesh.positions.into_vec(),triangles)}))
 }
 
 impl NativeEngine {

@@ -55,8 +55,8 @@ mod cases {
         // One face per entry of `sizes`, each on its own vertices.
         fn lowered(points: &[[f32; 3]], sizes: &[usize]) -> Result<Vec<[u32; 3]>> {
             let mut mesh = Mesh {
-                positions: points.to_vec(),
-                face_offsets: vec![0],
+                positions: points.to_vec().into(),
+                face_offsets: vec![0].into(),
                 ..Mesh::default()
             };
             for &n in sizes {
@@ -361,7 +361,7 @@ mod cases {
                 let mesh = ba_geonodes_gpu::Mesh::new(&engine, &points, Topology::default(), &[])?;
                 let skin = Armature {
                     bones: bones.clone(),
-                    weights: weights.clone(),
+                    weights: weights.clone().into(),
                     dual_quaternion: false,
                 };
                 let mut plan = skin.prepare_deform(&engine, &mesh, &[])?;
@@ -641,8 +641,8 @@ mod cases {
                 faces.swap(i, next() as usize % (i + 1));
             }
             let mut mesh = Mesh {
-                positions,
-                face_offsets: vec![0],
+                positions: positions.into(),
+                face_offsets: vec![0].into(),
                 ..Mesh::default()
             };
             let mut ids = HashMap::new();
@@ -659,7 +659,7 @@ mod cases {
             for i in (1..order.len()).rev() {
                 order.swap(i, next() as usize % (i + 1));
             }
-            mesh.edges = vec![[0, 0]; ids.len()];
+            mesh.edges = vec![[0, 0]; ids.len()].into();
             for (&(a, b), &k) in &ids {
                 mesh.edges[order[k]] = if (a + b + k as i32) % 2 == 0 {
                     [a, b]
@@ -1176,7 +1176,7 @@ mod cases {
                 let mut next = rng(seed);
                 let (w, h) = (1 + next() as usize % 4, 1 + next() as usize % 4);
                 let mut mesh = Mesh {
-                    face_offsets: vec![0],
+                    face_offsets: vec![0].into(),
                     ..Mesh::default()
                 };
                 for y in 0..=h {
@@ -1255,16 +1255,16 @@ mod cases {
 
         fn polygons(positions: Vec<[f32; 3]>, faces: &[Vec<i32>]) -> Result<Mesh> {
             let mut mesh = Mesh {
-                positions,
-                face_offsets: vec![0],
+                positions: positions.into(),
+                face_offsets: vec![0].into(),
                 ..Mesh::default()
             };
             for face in faces {
-                mesh.corner_verts.extend(face);
+                mesh.corner_verts.extend_from_slice(face);
                 mesh.face_offsets.push(mesh.corner_verts.len() as i32);
             }
-            mesh.material_indices = vec![0; faces.len()];
-            mesh.sharp_face = vec![true; faces.len()];
+            mesh.material_indices = vec![0; faces.len()].into();
+            mesh.sharp_face = vec![true; faces.len()].into();
             stack_geometry::edges(&mut mesh)?;
             Ok(mesh)
         }
@@ -1372,7 +1372,7 @@ mod cases {
                 assert_eq!(out.vertex_groups, cage.vertex_groups, "trial {i}: vertex groups");
                 assert_eq!(out.weights.len(), out.positions.len(), "trial {i}: weight count");
                 for (p, weights) in out.positions.iter().zip(&out.weights) {
-                    assert_eq!(weights.as_slice(), &[(0, f32::from(u8::from(p[0] > center[0])))],
+                    assert_eq!(weights, &[(0, f32::from(u8::from(p[0] > center[0])))],
                         "trial {i}: vertex weights at {p:?}");
                 }
                 if i % 2 == 1 {
@@ -1665,7 +1665,7 @@ mod cases {
                 let mut mesh = polygons(vec![[0.; 3]; total], &scrambled)?;
                 mesh.edges.clear();
                 mesh.corner_edges.clear();
-                mesh.material_indices = owner;
+                mesh.material_indices = owner.into();
                 cage.sharp_edge = (0..cage.edges.len())
                     .map(|_| next().is_multiple_of(3))
                     .collect();
@@ -2078,7 +2078,7 @@ mod cases {
                     (0..4).map(|k| vec![0, 1 + k, 1 + (k + 1) % 4]).collect();
                 faces.push(vec![4, 3, 2, 1]);
                 let mut cage = polygons(positions.clone(), &faces)?;
-                cage.sharp_face = vec![false; 5];
+                cage.sharp_face = vec![false; 5].into();
                 cage.sharp_edge = cage
                     .edges
                     .iter()
@@ -2189,7 +2189,7 @@ mod cases {
 
                 // Solidify, on the grid without loose edges.
                 let mut shell = cage.clone();
-                shell.sharp_edge = flag(&mut next, shell.edges.len());
+                shell.sharp_edge = flag(&mut next, shell.edges.len()).into();
                 let chosen = flag(&mut next, faces.len());
                 shell.layers.push(ba_blend::mesh::AttributeLayer::from_bools(
                     ".select_poly",
@@ -2242,7 +2242,7 @@ mod cases {
                     }
                 }
                 if !i.is_multiple_of(4) {
-                    cage.sharp_edge = flag(&mut next, cage.edges.len());
+                    cage.sharp_edge = flag(&mut next, cage.edges.len()).into();
                 }
                 let count = cage.edges.len();
                 let loose = count > cage.corner_verts.len();

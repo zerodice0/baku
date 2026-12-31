@@ -516,12 +516,12 @@ fn blend_geometry(object: &Object, slot: Option<usize>) -> Result<BlendGeometry>
         _ => Vec::new(),
     };
     Ok(BlendGeometry {
-        positions: geometry.positions.clone(),
-        edges: Vec::new(),
-        face_offsets,
-        corner_verts,
+        positions: geometry.positions.clone().into(),
+        edges: Default::default(),
+        face_offsets: face_offsets.into(),
+        corner_verts: corner_verts.into(),
         uvs: Vec::new(),
-        material_indices,
+        material_indices: material_indices.into(),
     })
 }
 

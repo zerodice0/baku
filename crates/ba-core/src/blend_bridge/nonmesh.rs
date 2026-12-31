@@ -40,7 +40,7 @@ pub(crate) fn evaluated_surface(file:&Blend<'_>, object:&Object) -> Option<Mesh>
         .enumerate().filter_map(|(i,m)|(m.mode&(1<<6)!=0 || matches!(m.kind.as_str(),"HOOK"|"SOFT_BODY"|"MESH_DEFORM"))
             .then_some(i+1)).last().unwrap_or(0);
     let controls=if split==0 {None}else{
-        let cage=Mesh{positions:ba_blend::curves::surface_control_points(curve),..Mesh::default()};
+        let cage=Mesh{positions:ba_blend::curves::surface_control_points(curve).into(),..Mesh::default()};
         let count=cage.positions.len();
         let cage=super::surface_modifier_stack(file,object,cage,&modifiers[..split]).ok()?;
         if cage.positions.len()!=count{return None;}

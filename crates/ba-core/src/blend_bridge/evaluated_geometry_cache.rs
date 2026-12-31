@@ -401,13 +401,14 @@ impl Cache {
     }
 }
 
-const MAX_BYTES: usize = 128 * 1024 * 1024;
+pub(in crate::blend_bridge) const MAX_BYTES: usize = 128 * 1024 * 1024;
 
 // The document owns the budget. Rayon workers and its script thread share
 // entries, but closing it releases all evaluated geometry.
 #[derive(Default)]
 pub(in crate::blend_bridge) struct GeometryCache {
     cache: Mutex<Cache>,
+    pub(in crate::blend_bridge) topology: super::super::geometry::TopologyCache,
     pub(super) exact_overlap: crate::bmesh::ExactOverlapCache,
     pub(super) manifold_input: super::boolean::manifold::ImportCache,
     replay_frames: Mutex<HashMap<u64,(String,i32)>>,
@@ -435,6 +436,7 @@ impl GeometryCache {
         *self.cache.lock().unwrap_or_else(|e| e.into_inner()) = Cache::default();
         self.exact_overlap.clear();
         self.manifold_input.clear();
+        self.topology.clear();
     }
 
     pub(in crate::blend_bridge) fn isolated_failure(&self, owner: u64, key: Key) -> Option<Arc<[String]>> {
@@ -695,19 +697,20 @@ pub(in crate::blend_bridge) fn cage_bytes(mesh: &Mesh) -> usize {
     let uv = |layers: &Vec<ba_blend::mesh::Float2Attribute>| {
         allocation(layers) + layers.iter().map(|layer| layer.name.capacity() + size_of_val(layer.values.as_ref())).sum::<usize>()
     };
-    mesh.name.capacity() + allocation(&mesh.positions) + allocation(&mesh.edges)
-        + allocation(&mesh.corner_verts) + allocation(&mesh.corner_edges) + allocation(&mesh.face_offsets)
+    fn column<T>(items: &ba_blend::mesh::MeshColumn<T>) -> usize { items.capacity() * size_of::<T>() }
+    mesh.name.capacity() + column(&mesh.positions) + column(&mesh.edges)
+        + column(&mesh.corner_verts) + column(&mesh.corner_edges) + column(&mesh.face_offsets)
         + size_of_val(mesh.uvs.as_ref()) + uv(&mesh.uv_maps) + uv(&mesh.float2_attributes)
-        + allocation(&mesh.material_indices) + allocation(&mesh.sharp_face) + allocation(&mesh.sharp_edge)
-        + allocation(&mesh.crease_edges) + allocation(&mesh.crease_vertices)
+        + column(&mesh.material_indices) + column(&mesh.sharp_face) + column(&mesh.sharp_edge)
+        + column(&mesh.crease_edges) + column(&mesh.crease_vertices)
         + allocation(&mesh.vertex_groups) + mesh.vertex_groups.iter().map(String::capacity).sum::<usize>()
-        + allocation(&mesh.weights) + mesh.weights.iter().map(allocation).sum::<usize>()
+        + mesh.weights.allocated_bytes()
         + match &mesh.custom_normals {
             Some(CustomNormals::Encoded(_, data)) => allocation(data),
             Some(CustomNormals::Float(_, data)) => allocation(data),
             None => 0,
         }
-        + allocation(&mesh.normals)
+        + column(&mesh.normals)
         + allocation(&mesh.colors) + mesh.colors.iter().map(|c| c.name.capacity() + allocation(&c.values)).sum::<usize>()
 }
 

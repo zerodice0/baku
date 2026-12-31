@@ -103,7 +103,7 @@ fn compile(mesh: &Mesh, layout: &Layout) -> Option<Plan> {
             }
         }
     }
-    let base_edges = if authored { &mesh.corner_edges } else { &reconstructed };
+    let base_edges = if authored { mesh.corner_edges.as_slice() } else { reconstructed.as_slice() };
     let has_edges = edges != 0 && base_edges.len() == loops;
     let mut plan = Plan {
         offsets: Vec::with_capacity(copies * faces + 1),
@@ -158,10 +158,10 @@ fn plan(mesh: &Mesh, layout: Layout) -> Option<Plan> {
             && key.corner_edges == mesh.corner_edges,
         || PlanKey {
             layout,
-            offsets: mesh.face_offsets.clone(),
-            corners: mesh.corner_verts.clone(),
-            edges: mesh.edges.clone(),
-            corner_edges: mesh.corner_edges.clone(),
+            offsets: mesh.face_offsets.to_vec(),
+            corners: mesh.corner_verts.to_vec(),
+            edges: mesh.edges.to_vec(),
+            corner_edges: mesh.corner_edges.to_vec(),
         },
         || {
             let Some(plan) = compile(mesh, &layout) else { return (None, usize::MAX) };
@@ -263,7 +263,11 @@ fn write_layers(
         true
     });
     if copies > 1 && !extra.weights.is_empty() {
-        extra.weights = duplicate(&extra.weights, copies);
+        extra.weights = ba_blend::mesh::DeformWeights::from_rows(
+        extra.weights.len().saturating_mul(copies),
+        extra.weights.entry_count().saturating_mul(copies),
+        |i, out| out.extend_from_slice(&extra.weights[i % extra.weights.len()]),
+    );
     }
     extra.attach(result);
     let faces = source.face_count();
@@ -344,11 +348,11 @@ fn evaluate_repeat(mesh: &Mesh, step: &Step, remaining: &mut usize, array_uv_off
     let Some(plan) = plan(mesh, Layout { points, copies, winding }) else { return Ok(None) };
     charge(remaining, work)?;
     let mut out = Mesh {
-        positions: Vec::with_capacity(points * copies),
-        face_offsets: plan.offsets,
-        corner_verts: plan.corners,
-        edges: plan.edges,
-        corner_edges: plan.corner_edges,
+        positions: Vec::with_capacity(points * copies).into(),
+        face_offsets: plan.offsets.into(),
+        corner_verts: plan.corners.into(),
+        edges: plan.edges.into(),
+        corner_edges: plan.corner_edges.into(),
         old: mesh.old,
         ..Mesh::default()
     };
@@ -370,10 +374,10 @@ fn evaluate_repeat(mesh: &Mesh, step: &Step, remaining: &mut usize, array_uv_off
         if out.vertex_groups.is_empty() {
             out.vertex_groups.clone_from(&mesh.vertex_groups);
         }
-        out.crease_vertices = duplicate(&mesh.crease_vertices, copies);
+        out.crease_vertices = duplicate(&mesh.crease_vertices, copies).into();
         if out.edges.len() == mesh.edges.len() * copies {
-            out.crease_edges = duplicate(&mesh.crease_edges, copies);
-            out.sharp_edge = duplicate(&mesh.sharp_edge, copies);
+            out.crease_edges = duplicate(&mesh.crease_edges, copies).into();
+            out.sharp_edge = duplicate(&mesh.sharp_edge, copies).into();
         }
     }
     Ok(Some(out))

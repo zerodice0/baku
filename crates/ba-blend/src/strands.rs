@@ -537,14 +537,14 @@ impl Builder {
         let material_indices = vec![0; face_count];
         let sharp_face = vec![false; face_count];
         Some(Mesh {
-            positions: self.positions,
-            edges,
-            corner_verts,
-            corner_edges,
-            face_offsets,
-            material_indices,
-            sharp_face,
-            normals,
+            positions: self.positions.into(),
+            edges: edges.into(),
+            corner_verts: corner_verts.into(),
+            corner_edges: corner_edges.into(),
+            face_offsets: face_offsets.into(),
+            material_indices: material_indices.into(),
+            sharp_face: sharp_face.into(),
+            normals: normals.into(),
             ..Default::default()
         })
     }
@@ -1781,14 +1781,14 @@ fn tessellate_ribbon(
     let mut sharp_face = reserve_vec::<bool>(face_count, OOM)?;
     sharp_face.resize(face_count, false);
     Ok(Some(Mesh {
-        positions: out_pos,
-        edges,
-        corner_verts,
-        corner_edges,
-        face_offsets,
-        material_indices,
-        sharp_face,
-        normals,
+        positions: out_pos.into(),
+        edges: edges.into(),
+        corner_verts: corner_verts.into(),
+        corner_edges: corner_edges.into(),
+        face_offsets: face_offsets.into(),
+        material_indices: material_indices.into(),
+        sharp_face: sharp_face.into(),
+        normals: normals.into(),
         ..Default::default()
     }))
 }

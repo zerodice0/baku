@@ -2183,6 +2183,29 @@ impl NativeEngine {
         {
             return Ok(columns);
         }
+        if self.doc.dirty && self.doc.lazy.flushed.get().is_none()
+            && self.doc.stacks.is_empty()
+        {
+            if let Some(columns) = self.standalone_world_matrix(object)? {
+                return Ok(columns);
+            }
+            let frame = self.doc.transform_frame(object.old())?;
+            let Some(mut matrix) = frame.world(object.old()) else {
+                return Ok(Mat4::IDENTITY.to_cols_array());
+            };
+            if let Some(held) = self.world_matrix_with_held_animation(object) {
+                return Ok(held.to_cols_array());
+            }
+            let raw = self.doc.sampled_blend()?.get(object.old());
+            if let Some(raw) = raw.filter(|raw| matches!(raw.int("partype") & 15, 5 | 6))
+                && let Some(world) = frame.world(raw.ptr("parent"))
+                && let Ok(parent) = self.handle(Key::id(raw.ptr("parent")))
+                && let Some(parented) = self.vertex_parent_transform(raw, parent, world)?
+            {
+                matrix = parented;
+            }
+            return Ok(matrix.to_cols_array().map(|x| if x == 0. { 0. } else { x }));
+        }
         let doc = self.doc.evaluation()?;
         if let Some(a) = doc.graph.entity_transform(doc.evaluated().object_key(object.old())) {
             if let Some(matrix) = self.world_matrix_with_held_animation(object) {
@@ -2767,9 +2790,7 @@ impl NativeEngine {
                 }
                 let mesh = if real_users[&first] > meshes.len() as i64 {
                     let copy = e.copy_id(first)?;
-                    for &(object, _) in &meshes {
-                        e.set_ptr(object, "data", Some(copy))?;
-                    }
+                    e.link_object_data_to(active, meshes.iter().map(|&(object, _)| object), copy)?;
                     copy
                 } else {
                     first

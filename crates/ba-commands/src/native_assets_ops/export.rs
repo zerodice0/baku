@@ -3570,10 +3570,10 @@ fn build_entity_notes(
             }
             if let Some(Cow::Owned(map)) = map {
                 let entry = CornerMapCache {
-                    offsets: std::mem::take(&mut authored.face_offsets),
-                    corners: std::mem::take(&mut authored.corner_verts),
+                    offsets: std::mem::take(&mut authored.face_offsets).into_vec(),
+                    corners: std::mem::take(&mut authored.corner_verts).into_vec(),
                     triangles: bsg_mesh.indices.as_slice(),
-                    nearest: nearest.then(|| (std::mem::take(&mut authored.positions), bsg_mesh.positions.as_slice())),
+                    nearest: nearest.then(|| (std::mem::take(&mut authored.positions).into_vec(), bsg_mesh.positions.as_slice())),
                     map,
                 };
                 let bytes = entry.bytes();
@@ -3868,7 +3868,7 @@ fn bsg_from_authored(
     authored: &ba_blend::mesh::Mesh,
     existing_slots: &[ba_scene_graph::Id],
 ) -> ba_scene_graph::Mesh {
-    let positions: Vec<[f32; 3]> = authored.positions.clone();
+    let positions = authored.positions.to_vec();
     let mut indices = Vec::new();
     let mut tri_material = Vec::new();
     let mut normals = Vec::new();
@@ -4144,7 +4144,8 @@ fn stage_glb(
                 (!used).then_some(edge.map(|v| v as u32))
             }).collect();
             if !edges.is_empty() {
-                let positions = Arc::try_unwrap(mesh).map_or_else(|mesh| mesh.positions.clone(), |mesh| mesh.positions);
+                let positions = Arc::try_unwrap(mesh)
+                    .map_or_else(|mesh| mesh.positions.to_vec(), |mesh| mesh.positions.into_vec());
                 line_notes.insert(id, ba_core::glb::LineNote { positions, edges });
             }
         }
@@ -4838,9 +4839,9 @@ mod tests {
     #[test]
     fn gltf_nearest_corner_preserves_first_authored_vertex_on_ties() {
         let authored = ba_blend::mesh::Mesh {
-            positions: vec![[1., 0., 0.], [-1., 0., 0.], [0., 2., 0.], [-1., 0., 0.]],
-            face_offsets: vec![0, 4],
-            corner_verts: vec![0, 1, 2, 3],
+            positions: vec![[1., 0., 0.], [-1., 0., 0.], [0., 2., 0.], [-1., 0., 0.]].into(),
+            face_offsets: vec![0, 4].into(),
+            corner_verts: vec![0, 1, 2, 3].into(),
             ..Default::default()
         };
         let evaluated = ba_scene_graph::Mesh {

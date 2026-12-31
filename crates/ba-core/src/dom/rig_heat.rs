@@ -108,7 +108,7 @@ impl NativeEngine {
         let points: Vec<_> = if subdivide && mesh.face_count() != 0 {
             crate::blend_bridge::coarse_limit_positions(&mesh).map_err(ShimError::invalid)?.into_iter().map(point).collect()
         } else { mesh.positions.iter().copied().map(point).collect() };
-        let mut rows = std::mem::take(&mut mesh.weights);
+        let mut rows = mesh.weights.to_rows();
         rows.resize_with(points.len(), Vec::new);
         let mut changed = false;
         let selected = |i: usize| mask.as_ref().is_none_or(|m| m[i]);

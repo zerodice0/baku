@@ -536,7 +536,7 @@ mod tests {
                 [1., -1., 1.],
                 [1., 1., -1.],
                 [1., 1., 1.],
-            ],
+            ].into(),
             edges: vec![
                 [2, 0],
                 [0, 1],
@@ -550,13 +550,13 @@ mod tests {
                 [5, 4],
                 [0, 4],
                 [5, 1],
-            ],
+            ].into(),
             corner_verts: vec![
                 0, 1, 3, 2, 2, 3, 7, 6, 6, 7, 5, 4, 4, 5, 1, 0, 2, 6, 4, 0, 7, 3, 1, 5,
-            ],
-            face_offsets: vec![0, 4, 8, 12, 16, 20, 24],
-            crease_edges: vec![0.7, 0., 0., 0.43, 0.24, 0., 0., 0., 0., 0., 0., 0.],
-            crease_vertices: vec![0., 0., 0., 0., 0., 0., 0.5, 0.],
+            ].into(),
+            face_offsets: vec![0, 4, 8, 12, 16, 20, 24].into(),
+            crease_edges: vec![0.7, 0., 0., 0.43, 0.24, 0., 0., 0., 0., 0., 0., 0.].into(),
+            crease_vertices: vec![0., 0., 0., 0., 0., 0., 0.5, 0.].into(),
             ..Default::default()
         };
         for (level, target) in [

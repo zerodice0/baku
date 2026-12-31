@@ -55,7 +55,7 @@ pub(super) fn apply(
 fn subset(mesh: &Mesh, fraction: f32, random: Option<u32>) -> Result<Mesh> {
     let mut remap = Remap::default();
     let mut out = Mesh {
-        face_offsets: vec![0],
+        face_offsets: vec![0].into(),
         ..Default::default()
     };
     let mut points = vec![-1; mesh.positions.len()];
@@ -137,12 +137,12 @@ mod tests {
                 [0., 1., 0.],
                 [0., 0., 1.],
                 [2., 0., 0.],
-            ],
-            edges: vec![[0, 1], [1, 2], [0, 2], [0, 3], [1, 3], [2, 4]],
-            face_offsets: vec![0, 3, 6],
-            corner_verts: vec![0, 1, 2, 0, 3, 1],
-            corner_edges: vec![0, 1, 2, 3, 4, 0],
-            material_indices: vec![2, 3],
+            ].into(),
+            edges: vec![[0, 1], [1, 2], [0, 2], [0, 3], [1, 3], [2, 4]].into(),
+            face_offsets: vec![0, 3, 6].into(),
+            corner_verts: vec![0, 1, 2, 0, 3, 1].into(),
+            corner_edges: vec![0, 1, 2, 3, 4, 0].into(),
+            material_indices: vec![2, 3].into(),
             ..Default::default()
         };
         let built = subset(&mesh, 0.5, None).unwrap();

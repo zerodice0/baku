@@ -396,6 +396,7 @@ impl Actor {
             &self.config,
             &self.registered_names,
             cached,
+            false, // Shared reads live GPU state only when serving status.
         );
         self.cached_entities = Some((generation, count));
         shared.publish_status(snapshot);
@@ -730,7 +731,7 @@ pub(crate) fn defer_preview(engine: &NativeEngine, command: &str) -> bool {
     match command {
         "session.save" => !engine.save_needs_evaluation(),
         "script.run" | "program.run" | "session.info" | "session.open" | "session.reset"
-        | "snapshot.restore" => engine.can_defer_mesh_row_evaluation(),
+        | "snapshot.restore" => true,
         _ => false,
     }
 }
@@ -1113,9 +1114,9 @@ fn handle_dispatch(actor: &mut Actor, shared: &Shared, msg: ActorMsg) {
         command: req.cmd.clone(),
         since: Instant::now(),
     });
-    // Validated geometry can stay authored-only for metadata and script reads.
-    // Do not lower the old scene just to discard it on open, reset or restore.
-    // A save writes the authored stream, so it evaluates nothing either.
+    // Authored-only operations do not publish geometry. In particular,
+    // scripts and metadata reads request evaluation at their actual consumers,
+    // and replacing the document must not lower the scene it discards.
     let defer_preview = defer_preview(&actor.engine, &req.cmd);
     let eval_started=studio_started.filter(|_|!defer_preview).map(|_|Instant::now());
     if !defer_preview {
@@ -1135,11 +1136,11 @@ fn handle_dispatch(actor: &mut Actor, shared: &Shared, msg: ActorMsg) {
         );
         Response::err(req.id.clone(), error.to_body(), 0.0)
     } else {
+        let revision = |engine: &ba_core::dom::NativeEngine| {
+            if defer_preview { engine.published_scene_revision() } else { engine.snapshot().revision() }
+        };
         cmd_jobs::with_request_cancel(gone, || match &work {
             Work::Command(admitted) | Work::Invoke(admitted) => {
-                let revision = |engine: &ba_core::dom::NativeEngine| {
-                    if defer_preview { engine.published_scene_revision() } else { engine.snapshot().revision() }
-                };
                 let before_gen = actor.engine.doc_generation();
                 let before_rev = revision(&actor.engine);
                 let before_touch = actor.state.script_touch_epoch;
@@ -1158,11 +1159,11 @@ fn handle_dispatch(actor: &mut Actor, shared: &Shared, msg: ActorMsg) {
             }
             Work::Panel(admitted) => {
                 let before_gen = actor.engine.doc_generation();
-                let before_rev = actor.engine.snapshot().revision();
+                let before_rev = revision(&actor.engine);
                 let before_touch = actor.state.script_touch_epoch;
                 let response = actor.dispatch(&req, admitted);
                 if actor.engine.doc_generation() != before_gen
-                    || actor.engine.snapshot().revision() != before_rev
+                    || revision(&actor.engine) != before_rev
                     || actor.state.script_touch_epoch != before_touch
                 {
                     actor.playback.invalidate();

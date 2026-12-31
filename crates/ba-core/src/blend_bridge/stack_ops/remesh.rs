@@ -70,7 +70,7 @@ pub(super) fn apply(
     // material index, normal and deform layers (unlike Object voxel remesh).
     let quad_corners = contour.quads.len() * 4;
     let mut corners = Vec::with_capacity(quad_corners + contour.triangles.len() * 3);
-    let offsets = (0..=contour.quads.len()).map(|i| (4 * i) as i32)
+    let offsets: Vec<_> = (0..=contour.quads.len()).map(|i| (4 * i) as i32)
         .chain((1..=contour.triangles.len()).map(|i| (quad_corners + 3 * i) as i32))
         .collect();
     corners.extend(contour.quads.into_iter().flatten());
@@ -78,13 +78,13 @@ pub(super) fn apply(
     let mut result = Mesh {
         old: mesh.old,
         name: mesh.name.clone(),
-        positions: contour.positions,
-        face_offsets: offsets,
-        corner_verts: corners,
+        positions: contour.positions.into(),
+        face_offsets: offsets.into(),
+        corner_verts: corners.into(),
         ..Default::default()
     };
     if flags & 2 == 0 {
-        result.sharp_face = vec![true; result.face_count()];
+        result.sharp_face = vec![true; result.face_count()].into();
     }
     stack_geometry::calc_edges(&mut result)?;
     Ok(result)

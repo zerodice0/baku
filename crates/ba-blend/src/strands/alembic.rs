@@ -386,7 +386,7 @@ pub fn archive_splines(
     if positions.is_empty() {
         return Some((
             Mesh {
-                face_offsets: vec![0],
+                face_offsets: vec![0].into(),
                 ..Default::default()
             },
             knots.is_empty(),
@@ -451,7 +451,7 @@ pub fn archive_splines(
 pub fn points(positions: &[[f32; 3]], radii: &[f32]) -> Option<Mesh> {
     if positions.is_empty() {
         return Some(Mesh {
-            face_offsets: vec![0],
+            face_offsets: vec![0].into(),
             ..Default::default()
         });
     }

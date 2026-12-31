@@ -790,14 +790,14 @@ pub(super) fn evaluate(
     let material_indices = vec![0i32; face_count];
     Some((
         Mesh {
-            positions,
-            edges,
-            corner_verts,
-            corner_edges,
-            face_offsets,
-            material_indices,
-            sharp_face,
-            sharp_edge,
+            positions: positions.into(),
+            edges: edges.into(),
+            corner_verts: corner_verts.into(),
+            corner_edges: corner_edges.into(),
+            face_offsets: face_offsets.into(),
+            material_indices: material_indices.into(),
+            sharp_face: sharp_face.into(),
+            sharp_edge: sharp_edge.into(),
             ..Mesh::default()
         },
         material_old,

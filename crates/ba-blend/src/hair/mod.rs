@@ -408,7 +408,7 @@ fn group_weights(mesh: &Mesh, psys: Value<'_>, index: usize, neg: i64) -> Option
     let target = u32::try_from(group - 1).ok()?;
     let flip = neg & (1 << index) != 0;
     let mut out = Vec::with_capacity(mesh.positions.len());
-    for w in &mesh.weights {
+    for w in mesh.weights.iter() {
         let value = w.iter().find(|(g, _)| *g == target).map_or(0., |(_, w)| *w);
         out.push(if flip { 1. - value } else { value });
     }

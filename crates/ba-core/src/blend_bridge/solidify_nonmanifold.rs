@@ -1718,7 +1718,7 @@ pub(super) fn finish(mesh: &Mesh, positions: Vec<[f32; 3]>, out: Output, finish:
     let mut weights: Vec<Vec<(u32, f32)>> = if mesh.weights.is_empty() {
         Vec::new()
     } else {
-        point.iter().map(|&v| mesh.weights.get(v).cloned().unwrap_or_default()).collect()
+        point.iter().map(|&v| mesh.weights.get(v).unwrap_or_default().to_vec()).collect()
     };
     for (group, marked) in [(finish.shell_group, &out.shell_verts), (finish.rim_group, &out.rim_verts)] {
         let Some(group) = group else { continue };
@@ -1758,24 +1758,24 @@ pub(super) fn finish(mesh: &Mesh, positions: Vec<[f32; 3]>, out: Output, finish:
     Mesh {
         old: mesh.old,
         name: mesh.name.clone(),
-        positions,
+        positions: positions.into(),
         uvs: gather(&mesh.uvs, corner, corners).into(),
         uv_maps: mesh.uv_maps.iter().map(float2).collect(),
         float2_attributes: mesh.float2_attributes.iter().map(float2).collect(),
-        material_indices: out.materials,
+        material_indices: out.materials.into(),
         evaluated_material_slots: mesh.evaluated_material_slots.clone(),
-        sharp_face: gather(&mesh.sharp_face, face, faces),
-        sharp_edge: gather(&mesh.sharp_edge, edge, edges),
-        crease_edges: if finish.crease { out.crease } else { Vec::new() },
-        crease_vertices: if finish.drop_vert_crease {
+        sharp_face: gather(&mesh.sharp_face, face, faces).into(),
+        sharp_edge: gather(&mesh.sharp_edge, edge, edges).into(),
+        crease_edges: (if finish.crease { out.crease } else { Vec::new() }).into(),
+        crease_vertices: (if finish.drop_vert_crease {
             Vec::new()
         } else {
             gather(&mesh.crease_vertices, point, verts)
-        },
+        }).into(),
         vertex_groups: mesh.vertex_groups.clone(),
-        weights,
+        weights: weights.into(),
         custom_normals,
-        normals: Vec::new(),
+        normals: Default::default(),
         colors: mesh
             .colors
             .iter()
@@ -1789,9 +1789,9 @@ pub(super) fn finish(mesh: &Mesh, positions: Vec<[f32; 3]>, out: Output, finish:
             })
             .collect(),
         layers,
-        edges: out.edges,
-        corner_verts: out.corner_verts,
-        corner_edges: out.corner_edges,
-        face_offsets: out.face_offsets,
+        edges: out.edges.into(),
+        corner_verts: out.corner_verts.into(),
+        corner_edges: out.corner_edges.into(),
+        face_offsets: out.face_offsets.into(),
     }
 }

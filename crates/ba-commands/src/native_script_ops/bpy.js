@@ -103,7 +103,8 @@ function __idprop_get(h, key) {
 }
 
 /* ---- live vectors: ob.location.x = 1 writes the document ---- */
-let __host;
+let __host, __identitySpace = 0;
+function __newIdentitySpace() { return ++__identitySpace; }
 const __KINDS = { location: "v", scale: "v", translation: "v", rotation: "v", relative_offset_displace: "v", constant_offset_displace: "v", delta_location: "v", delta_scale: "v", head: "v", tail: "v", instance_offset: "v", rotation_euler: "u", delta_rotation_euler: "u", rotation_quaternion: "q", view_location: "v", view_rotation: "q", color: "k", diffuse_color: "k" };
 function __leaf(key) { const i = key.lastIndexOf("."); return i < 0 ? key : key.slice(i + 1); }
 function __seti(self, n, value) { if (self.__set !== undefined) { const a = self.toArray(); a[n] = value; self.__set(a); return; } __host.seti(self.__o, self.__k, n, value); }
@@ -203,18 +204,18 @@ function __live_vector(h, key, proto) {
   return Object.preventExtensions(v);
 }
 let __LOCATION;
-function __object_location(h) {
-  const other = __host.obloc(h, -2);
-  if (other !== undefined) return other;
-  if (__LOCATION === undefined) {
-    const p = Object.create(__vec_proto(3, "v"));
-    __hidden(p, "toArray", function () { return __host.obloc(this.__o); });
-    for (const [key, i] of [[0, 0], [1, 1], [2, 2], ["x", 0], ["y", 1], ["z", 2], ["r", 0], ["g", 1], ["b", 2]]) {
-      Object.defineProperty(p, key, { get() { return __host.obloc(this.__o, i); }, set(v) { __seti(this, i, v); } });
-    }
-    __LOCATION = p;
+function __location_template() {
+  const p = Object.create(__vec_proto(3, "v"));
+  __hidden(p, "__k", "location");
+  __hidden(p, "toArray", function () { return __host.obloc(this.__o); });
+  const component = [__host.locx, __host.locy, __host.locz];
+  for (const [key, i] of [[0, 0], [1, 1], [2, 2], ["x", 0], ["y", 1], ["z", 2], ["r", 0], ["g", 1], ["b", 2]]) {
+    Object.defineProperty(p, key, { get: component[i], set(v) { __seti(this, i, v); } });
   }
-  return __live_vector(h, "location", __LOCATION);
+  return Object.preventExtensions(__hidden(Object.create(p), "__o", 0));
+}
+function __object_location(h) {
+  return __host.obloc(h, -2, __LOCATION ??= __location_template());
 }
 function __custom_vec(len, sub, get, set) {
   const v = Object.create(__vec_proto(len, sub));
@@ -277,7 +278,9 @@ const __CYCLES_SUBS = {
 };
 const __SC = new Map(), __imageFormatScenes = new WeakMap();
 function __sub(h, prefix, type, sdna) {
-  const id = h + ":" + prefix; let o = __SC.get(id); if (o !== undefined) return o;
+  let space = __SC.get(prefix);
+  if (space === undefined) { space = __newIdentitySpace(); __SC.set(prefix, space); }
+  const known = __host.cached(space, h); if (known !== undefined) return known;
   const sub_proto = {}, cycle = __CYCLES_SUBS[type]?.[prefix];
   __adStruct(sub_proto, false);
   __adSub(sub_proto, h, prefix, type, sdna);
@@ -325,7 +328,7 @@ function __sub(h, prefix, type, sdna) {
     __method(sub_proto, "driver_add", function (data_path, index) { const r = __host.drvadd(h, propertyPath(data_path), index === undefined ? -1 : index).map(__wrap); return index === undefined || index < 0 ? (r.length === 1 ? r[0] : r) : r[0]; });
     __method(sub_proto, "driver_remove", function (data_path, index) { return __host.drvrem(h, propertyPath(data_path), index === undefined ? -1 : index); });
   }
-  o = __host.hi(sub_proto, function (k) {
+  const o = __host.hi(sub_proto, function (k) {
     if (k === "then" || k === "toJSON") return undefined;
     if (prefix === "render" && k === "image_settings") return __sub(h, "render.image_settings", type);
     if (prefix === "render.image_settings" && k === "stereo_3d_format") return __sub(h, prefix + ".stereo_3d_format", type);
@@ -345,7 +348,7 @@ function __sub(h, prefix, type, sdna) {
     throw __err(TypeError, "'" + type + "." + path + "' is not a property this engine writes", "RNA_TYPE");
   });
   if (prefix === "render.image_settings") __imageFormatScenes.set(o, h);
-  __SC.set(id, o); return o;
+  return __host.cached(space, h, o);
 }
 const __LIGHT_SUBTYPE_PROPERTIES = {
   angle: ["SUN"],
@@ -1060,7 +1063,7 @@ function __pointGeometryAttributes(owner, type, domains) {
 function __curves_members(p) {
   __member(p, "attributes", function () { return __pointGeometryAttributes(this, "AttributeGroupCurves", ["POINT", "CURVE"]); });
 }
-const __EBC = new Map();
+const __EBC = __newIdentitySpace();
 const __EBP = {};
 __hidden(__EBP, "__type", "EditBone");
 __member(__EBP, "id_data", function () { return __wrap(__host.iddata(this.__h)); });
@@ -1082,12 +1085,11 @@ __member(__EBP, "parent", function () { return __wrap_eb(__host.ebget(this.__h, 
 __apiEditBoneMembers(__EBP);
 function __wrap_eb(h) {
   if (h === null || h === undefined || h < 0) return null;
-  const known = __EBC.get(h); if (known !== undefined) return known;
+  const known = __host.cached(__EBC, h); if (known !== undefined) return known;
   __host.info(h);
   const o = Object.create(__EBP);
   __hidden(o, "__h", h);
-  __EBC.set(h, o);
-  return o;
+  return __host.cached(__EBC, h, o);
 }
 function __nodes_install(coll) {
   __member(coll, "active", function () { const h = __host.ntact(this.__h); return h < 0 ? null : __wrap(h); }, function (node) { __host.ntact(this.__h, node === null ? null : __unwrap(node)); });
@@ -1346,10 +1348,18 @@ __method(__CB, "values", function () {
 });
 __method(__CB, Symbol.iterator, function () {
   if (this.values !== __CB.values) return this.values()[Symbol.iterator]();
-  const owner = this.__h, items = __host.items(owner, true);
-  return __iter(items.length, __origins === null
-    ? i => __wrap(items[i])
-    : i => __noted(__wrap(items[i]), owner, i, false));
+  const owner = this.__h, items = __host.items(owner, true), len = items.length;
+  if (__origins === null) {
+    if (this.__type === "BlendDataObjects" && len !== 0) {
+      const template = __OBJECT_TEMPLATE ??= __wrapper_template("Object");
+      let i = 0;
+      return { [Symbol.iterator]() { return this; }, next() {
+        return __host.nextObject(items, i < len ? i++ : i, template, __wrap);
+      } };
+    }
+    return __iter(len, i => __wrap(items[i]));
+  }
+  return __iter(len, i => __noted(__wrap(items[i]), owner, i, false));
 });
 __collection_protocol(__CB);
 __method(__CB, "new", function (...args) { return __wrap(__host.make(this.__h, ...args.map(__unwrap))); });
@@ -1363,29 +1373,30 @@ __method(__CB, "write", function () { __host.fnrefuse(this.__type, "write"); });
 __method(__CB, "toString", function () { return "<" + this.__type + ">"; });
 
 /* ---- wrappers ---- */
-const __WC = Object.create(null);
-let __OBJECT_PROTO;
+let __OBJECT_TEMPLATE, __MESH_TEMPLATE;
+function __wrapper_template(type) {
+  if (type === "Object") {
+    __host.cached(0xffffffff, 0, __RG);
+    __host.cached(0xffffffff, 1, __LOCATION ??= __location_template());
+  }
+  const value = __host.hi(__proto(type), type === "Object" ? __host.obget : __RG, __RS, __RD);
+  if (type === "Mesh") __hidden(value, "__rna_label", type);
+  return __hidden(value, "__h", 0);
+}
 function __wrap(h) {
   if (h >= 0x100000000 && h < 0x200000000) {
-    h -= 0x100000000;
-    const known = __WC[h]; if (known !== undefined) return known;
-    const o = __host.hi(__OBJECT_PROTO ??= __proto("Object"), __RG, __RS, __RD);
-    return __WC[h] = __hidden(o, "__h", h);
+    return __host.typed(h - 0x100000000, __OBJECT_TEMPLATE ??= __wrapper_template("Object"));
   }
   if (h === null || h === undefined || h < 0) return null;
-  const mesh = h >= 0x200000000;
-  if (mesh) h -= 0x200000000;
-  const known = __WC[h]; if (known !== undefined) return known;
-  const info = mesh ? "Mesh" : __host.info(h, true);
+  if (h >= 0x200000000) {
+    return __host.typed(h - 0x200000000, __MESH_TEMPLATE ??= __wrapper_template("Mesh"));
+  }
+  const known = __host.cached(0, h); if (known !== undefined) return known;
+  const info = __host.info(h, true);
+  if (info === "Mesh") return __host.typed(h, __MESH_TEMPLATE ??= __wrapper_template("Mesh"));
+  if (info === "Object") return __host.typed(h, __OBJECT_TEMPLATE ??= __wrapper_template("Object"));
   let o;
-  if (info === "Mesh") {
-    o = __host.hi(__proto(info), __RG, __RS, __RD);
-    __hidden(o, "__rna_label", info);
-  }
-  else if (info === "Object") {
-    o = __host.hi(__OBJECT_PROTO ??= __proto("Object"), __RG, __RS, __RD);
-  }
-  else if (info.k === "coll") {
+  if (info.k === "coll") {
     const p = Object.create(__CB); __hidden(p, "__type", info.t);
     if (info.p !== undefined) __identify(p, () => __wrap(info.p), info.of, __COLLECTION_RNA[info.of]);
     if (info.of === "nodes") { __nodes_install(p); }
@@ -1446,7 +1457,7 @@ function __wrap(h) {
     __hidden(o, "__rna_label", info.label);
   }
   else { throw new TypeError("not a data-block handle"); }
-  return __WC[h] = __hidden(o, "__h", h);
+  return __host.cached(0, h, __hidden(o, "__h", h));
 }
 /* ---- D and C ---- */
 let __DH, __CH, __D, __C;

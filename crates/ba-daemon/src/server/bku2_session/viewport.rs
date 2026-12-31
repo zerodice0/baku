@@ -104,10 +104,10 @@ impl Draw {
     }
 
     fn face_mesh(&mut self, mesh: ba_blend::mesh::Mesh) {
-        self.points = mesh.positions;
+        self.points = mesh.positions.into_vec();
         self.edges = mesh.edges.into_iter().map(|e| e.map(|i| i as u32)).collect();
-        self.offsets = mesh.face_offsets;
-        self.corners = mesh.corner_verts;
+        self.offsets = mesh.face_offsets.into_vec();
+        self.corners = mesh.corner_verts.into_vec();
     }
 
     fn pack(self, face_dots: bool) -> Result<([Column; 9], [Arc<Vec<u8>>; 9]), String> {
@@ -427,9 +427,9 @@ fn geometry(engine: &NativeEngine, object: Value<'_>, handle: Option<ba_core::do
                 && !evaluated.authored {
                 let mesh=&evaluated.mesh;
                 out.colors=paint_colors(mesh,mode,name,group);
-                out.points.clone_from(&mesh.positions);
-                out.offsets.clone_from(&mesh.face_offsets);
-                out.corners.clone_from(&mesh.corner_verts);
+                mesh.positions.as_ref().clone_into(&mut out.points);
+                mesh.face_offsets.as_ref().clone_into(&mut out.offsets);
+                mesh.corner_verts.as_ref().clone_into(&mut out.corners);
                 out.edges.extend(mesh.edges.iter().map(|e|e.map(|i|i as u32)));
                 return Ok(out);
             }
@@ -450,7 +450,7 @@ fn geometry(engine: &NativeEngine, object: Value<'_>, handle: Option<ba_core::do
             }
             if let Some(h) = handle.filter(|_| mode & 1 != 0) {
                 if let Some(points)=engine.object_edit_cage_positions(h,&mesh).map_err(|e|e.to_string())? {
-                    mesh.positions=points;
+                    mesh.positions=points.into();
                 }
                 out.flags=engine.mesh_edit_draw_flags(h).map_err(|e|e.to_string())?;
             }

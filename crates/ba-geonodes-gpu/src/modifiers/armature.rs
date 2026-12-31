@@ -6,7 +6,7 @@ pub use deform::DeformProgram;
 #[derive(Clone, Debug)]
 pub struct Armature {
     pub bones: Vec<Mat4>,
-    pub weights: Vec<Vec<(u32, f32)>>,
+    pub weights: ba_blend::mesh::DeformWeights,
     pub dual_quaternion: bool,
 }
 

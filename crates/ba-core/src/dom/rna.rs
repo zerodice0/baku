@@ -30,8 +30,11 @@ impl RnaRef {
         }
     }
     fn id_rows(engine: &NativeEngine, kind: Kind) -> impl Iterator<Item = (Handle, ba_blend::Value<'_>)> {
+        let lifetimes = &engine.doc.lifetimes;
         engine.document().ids(kind.code()).filter_map(move |value| {
-            Some((engine.handle(super::Key::id(value.old())).ok()?, value))
+            let key = super::Key::id(value.old());
+            let generation = lifetimes.known_id(key.old)?;
+            Some((Handle { key, generation, row: None }, value))
         })
     }
 
