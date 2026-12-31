@@ -770,27 +770,28 @@ fn p_bb_22d_02_offline_revoked_worker_clears_pairing() {
         "{prop}: paired sibling keeps home broker active"
     );
 
-    let _resumed = w0.resume_worker(&[]).expect("resume offline-revoked w0");
-    let mut last_paired = true;
-    let mut last_lock_held = false;
+    let resumed = w0.resume_worker(&[]).expect("resume offline-revoked w0");
+    // Before the admin socket exists, admin id takes the exclusive trust
+    // lock itself. Observe the resumed process without competing for it.
     wait_until(
         Duration::from_secs(20),
-        Duration::from_millis(100),
-        "offline-revoked worker clears pairing",
-        || {
-            let (_, paired) = admin_id(&w0.sb);
-            last_paired = paired;
-            last_lock_held = is_flock_held(&farm_path(&w0.sb, "broker.lock"));
-            !paired && !last_lock_held
-        },
+        Duration::from_millis(25),
+        "offline-revoked worker exits",
+        || !process_alive(resumed),
     )
     .unwrap_or_else(|e| {
-        panic!(
-            "{prop}: {e:#}: offline-revoked worker kept local pairing (paired={last_paired}, broker_lock_held={last_lock_held})\nhome:\n{}\nworker:\n{}",
-            home.dump_logs(),
-            w0.dump_logs()
-        )
+        panic!("{prop}: {e:#}\nhome:\n{}\nworker:\n{}", home.dump_logs(), w0.dump_logs())
     });
+    assert_eq!(
+        admin_id(&w0.sb),
+        (wid0.clone(), false),
+        "{prop}: offline-revoked worker kept local pairing:\n{}",
+        w0.dump_logs()
+    );
+    assert!(
+        !is_flock_held(&farm_path(&w0.sb, "broker.lock")),
+        "{prop}: offline-revoked worker kept the broker lock"
+    );
     let status = home.status().expect("home status");
     assert!(
         farm_worker(&status, &wid0).is_none_or(|w| w["state"].as_str() != Some("idle")),

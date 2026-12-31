@@ -353,6 +353,7 @@ fn p_bb_26_03_late_joining_workers_admitted_mid_sequence() {
     );
 
     let idx1 = cluster.add_worker().expect("add late worker 1");
+    set_node_cycles_delay(&cluster.workers[idx1].sb, 0.8);
     let wid1 = cluster.worker_ids[idx1].clone();
     let ticket1 = cluster
         .pair_worker("film", idx1)
@@ -361,9 +362,9 @@ fn p_bb_26_03_late_joining_workers_admitted_mid_sequence() {
         !ticket1.is_empty(),
         "{prop}: fresh late worker 1 must receive a pairing ticket"
     );
-    set_node_cycles_delay(&cluster.workers[idx1].sb, 0.8);
 
     let idx2 = cluster.add_worker().expect("add late worker 2");
+    set_node_cycles_delay(&cluster.workers[idx2].sb, 0.8);
     let wid2 = cluster.worker_ids[idx2].clone();
     let ticket2 = cluster
         .pair_worker("film", idx2)
@@ -372,7 +373,6 @@ fn p_bb_26_03_late_joining_workers_admitted_mid_sequence() {
         !ticket2.is_empty(),
         "{prop}: fresh late worker 2 must receive a pairing ticket"
     );
-    set_node_cycles_delay(&cluster.workers[idx2].sb, 0.0);
 
     cluster
         .home
