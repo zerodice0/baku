@@ -43,6 +43,11 @@ pub(crate) fn builtin_sources() -> &'static [(&'static str, String)] {
     })
 }
 
+struct DocumentAccess {
+    access: crate::state::SceneAccess,
+    loaded_source: Option<crate::state::LoadedSource>,
+}
+
 /// The session as a running program reaches it.
 struct SessionCommands<'a> {
     state: &'a mut SessionState,
@@ -54,12 +59,23 @@ struct SessionCommands<'a> {
     /// run, and after each command the program called.
     clean: Checkpoint,
     atomic: bool,
+    was_dirty: bool,
+    document_before: Option<DocumentAccess>,
     inputs_before: Option<crate::render_inputs::Inputs>,
     clipboard_input: Option<Option<&'a str>>,
     clipboard_output: Option<Vec<u8>>,
 }
 
 impl SessionCommands<'_> {
+    fn checkpoint_access(&mut self) {
+        if self.atomic && self.document_before.is_none() {
+            self.document_before = Some(DocumentAccess {
+                access: self.state.access.clone(),
+                loaded_source: self.state.loaded_source.clone(),
+            });
+        }
+    }
+
     fn checkpoint_inputs(&mut self) {
         if self.atomic && self.inputs_before.is_none() {
             self.inputs_before = Some(self.state.inputs.clone());
@@ -118,6 +134,7 @@ impl CommandHost for SessionCommands<'_> {
     }
 
     fn factory_startup_opened(&mut self) {
+        self.checkpoint_access();
         self.checkpoint_inputs();
         crate::render_executor::reset();
         self.state.metal_tile_cap = None;
@@ -206,6 +223,9 @@ impl CommandHost for SessionCommands<'_> {
             ));
         }
         let warnings = canonicalize(cmd, &mut params)?;
+        if matches!(cmd, "session.open" | "session.reset" | "session.save" | "snapshot.restore") {
+            self.checkpoint_access();
+        }
         self.checkpoint_inputs();
         // What the program wrote through D, C and bulk since the last command is the
         // session's to save, whatever this command leaves the flag at.
@@ -475,6 +495,11 @@ impl FileTracking for SessionCommands<'_> {
         let Some(point) = self.state.file_run else {
             return Ok(Default::default());
         };
+        if let Some(before) = self.document_before.take() {
+            self.state.access = before.access;
+            self.state.loaded_source = before.loaded_source;
+        }
+        self.state.dirty = self.was_dirty;
         if let Some(inputs) = self.inputs_before.take() {
             self.state.inputs = inputs;
         }
@@ -488,6 +513,7 @@ impl FileTracking for SessionCommands<'_> {
 
     fn end(&mut self) {
         self.atomic = false;
+        self.document_before = None;
         self.inputs_before = None;
         self.state.file_run = None;
         self.state.forget_files();
@@ -509,6 +535,8 @@ fn with_session<T>(
     let mut commands = SessionCommands {
         clean: ctx.engine.checkpoint(),
         atomic: false,
+        was_dirty: ctx.state.dirty,
+        document_before: None,
         inputs_before: None,
         state: &mut *ctx.state,
         config: &mut *ctx.config,

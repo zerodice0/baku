@@ -94,15 +94,15 @@ fn looks_like_path(name: &str, schema: &Value) -> bool {
     if name == "images" || PATH_TOKENS.iter().any(|token| tokens.contains(token)) {
         return true;
     }
-    // A string whose description names a path is one too, whatever its name.
-    let Some(description) = schema.get("description").and_then(Value::as_str) else {
-        return false;
-    };
-    let description = description.to_ascii_lowercase();
-    let mentions = ["path", "directory", "folder", "file"]
-        .iter()
-        .any(|word| description.contains(word));
-    mentions && takes_strings(schema)
+    // Titles and descriptions both document path parameters whose names don't.
+    takes_strings(schema) && ["description", "title"].iter().any(|field| {
+        schema.get(field).and_then(Value::as_str).is_some_and(|text| {
+            let text = text.to_ascii_lowercase();
+            ["path", "directory", "folder", "file"]
+                .iter()
+                .any(|word| text.contains(word))
+        })
+    })
 }
 
 /// Whether a schema accepts a string (directly, as array items or through anyOf).

@@ -181,10 +181,10 @@ fn render_overrides_leave_the_scene_unchanged() {
         ("render.frame", json!({"preset":"workbench","view":pose})),
         (
             "render.contact_sheet",
-            json!({"preset":"workbench","views":[pose]}),
+            json!({"preset":"workbench","views":[pose],"detail":true}),
         ),
     ] {
-        assert_eq!(ok!(cmd, params.clone())["engine"], "BLENDER_WORKBENCH");
+        assert_eq!(ok!(cmd, params.clone())["engine"], "BLENDER_WORKBENCH", "{cmd}");
         params["path"] = json!(failed_output);
         let error = call(cmd, params).unwrap_err();
         let (code, message) = if cmd == "render.frame" {
@@ -291,49 +291,42 @@ fn render_overrides_leave_the_scene_unchanged() {
         "GPU"
     );
 
-    // EEVEE accepts GPU, reaching the GPU-free session gate. CPU is still invalid.
+    // The native realtime engines can render in software. GPU selection still
+    // reaches the session gate, and EEVEE does not accept Cycles backends.
     let gpu = call(
         "render.frame",
         json!({"path": out, "engine":"BLENDER_EEVEE", "device":"GPU"}),
     )
     .unwrap_err();
     assert_eq!(gpu.code, ErrorCode::InvalidState, "{gpu:?}");
-    let eevee = call(
+    let unsupported = call(
         "render.frame",
-        json!({"path": out, "engine": "BLENDER_EEVEE", "device": "CPU"}),
+        json!({"path": out, "engine": "BLENDER_EEVEE", "device": "OPTIX"}),
     )
     .unwrap_err();
-    assert_eq!(eevee.code, ErrorCode::ValidationError, "{eevee:?}");
-    assert!(
-        eevee.message.contains("device CPU applies to Cycles")
-            && eevee
-                .message
-                .contains("BLENDER_EEVEE (the engine parameter)"),
-        "{}",
-        eevee.message
-    );
-    let preset = call(
-        "render.frame",
-        json!({"path": out, "preset": "eevee_fast", "device": "CPU"}),
-    )
-    .unwrap_err();
-    assert!(
-        preset.message.contains("BLENDER_EEVEE (preset eevee_fast)"),
-        "{}",
-        preset.message
-    );
-    let sheet = call(
-        "render.contact_sheet",
-        json!({"frames": [1], "preset": "workbench", "device": "CPU"}),
-    )
-    .unwrap_err();
-    assert!(
-        sheet
-            .message
-            .contains("BLENDER_WORKBENCH (preset workbench)"),
-        "{}",
-        sheet.message
-    );
+    assert_eq!(unsupported.code, ErrorCode::ValidationError, "{unsupported:?}");
+    assert_eq!(unsupported.message, "BLENDER_EEVEE does not use the OPTIX Cycles backend");
+    for (cmd, params, engine) in [
+        (
+            "render.frame",
+            json!({"path": out, "engine": "BLENDER_EEVEE", "device": "CPU"}),
+            "BLENDER_EEVEE",
+        ),
+        (
+            "render.frame",
+            json!({"path": out, "preset": "eevee_fast", "device": "CPU"}),
+            "BLENDER_EEVEE",
+        ),
+        (
+            "render.contact_sheet",
+            json!({"frames": [1], "preset": "workbench", "device": "CPU", "detail": true}),
+            "BLENDER_WORKBENCH",
+        ),
+    ] {
+        let rendered = ok!(cmd, params);
+        assert_eq!(rendered["engine"], engine, "{rendered}");
+        assert_eq!(rendered["device"], "CPU", "{rendered}");
+    }
     let gpu = call("render.frame", json!({"path": out, "device": "GPU"})).unwrap_err();
     assert_eq!(gpu.code, ErrorCode::InvalidState, "{gpu:?}");
     assert!(gpu.message.contains("device GPU needs the GPU"), "{gpu:?}");

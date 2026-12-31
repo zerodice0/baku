@@ -297,7 +297,7 @@ fn master_resync_keeps_shot_controls_and_exact_copy_origin() {
         s.ok("session.open", json!({"path":master}));
         s.script("D.collections.get('Hero').objects.link(D.objects.new('New',null));return true;");
         s.ok("session.save", json!({"path":master}));
-        s.ok("session.open", json!({"path":shot}));
+        let opened = s.ok("session.open", json!({"path":shot}));
         let result = s.script(
             r#"
             const s=C.scene, a=[!!s.objects.get('New')];
@@ -307,7 +307,7 @@ fn master_resync_keeps_shot_controls_and_exact_copy_origin() {
             }
             return a;"#,
         );
-        assert_eq!(result[0], true);
+        assert_eq!(result[0], true, "open: {opened}; evaluated: {result}");
         for (i, value) in [(1, 0.75), (2, 0.25)] {
             assert!(
                 (result[i].as_f64().unwrap() - value).abs() < 1e-6,

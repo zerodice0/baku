@@ -1301,16 +1301,22 @@ fn write_image_pixels(
     handle: Handle,
     pixels: &ba_core::dom::media::ImagePixels,
 ) -> Rna<()> {
-    let was_unpacked = run.engine.image_packed_bytes(handle)?.is_none()
-        || run.engine.image_is_ephemeral_packed(handle);
-    let is_float = run.engine.value(handle)?.int("gen_flag") & 1 != 0
+    let image = run.engine.value(handle)?;
+    let tile = if image.int("source") == 6 {
+        Some(image.follow("tiles.first")
+            .ok_or_else(|| ShimError::missing("tiled image has no first tile"))?
+            .int("tile_number"))
+    } else {
+        None
+    };
+    let is_float = image.int("gen_flag") & 1 != 0
         || pixels
             .rgba
             .iter()
             .any(|&v| !(0.0..=1.0).contains(&v) || (v * 255.0 - (v * 255.0).round()).abs() > 1e-4);
     let fmt = if is_float { "OPEN_EXR" } else { "PNG" };
-    run.engine.set_image_pixels_as(handle, pixels, fmt)?;
-    run.engine.image_mark_painted(handle, was_unpacked);
+    let encoded = ba_core::dom::media::encode_image_pixels(fmt, pixels)?;
+    run.engine.image_editor_store_pixels(handle, tile, &encoded)?;
     run.touched = true;
     Ok(())
 }

@@ -141,6 +141,11 @@ const bone = arm.edit_bones.new("root");
 bone.head = [0, 0, 0];
 bone.tail = [0, 0, 1];
 await bpy.ops.object.mode_set({mode: "OBJECT"}, {object: rig});
+const human = cube("Human", [0, 0, 0]);
+human.vertex_groups.new({name: "root"}).add([0,1,2,3,4,5,6,7], 1, "REPLACE");
+const deform = human.modifiers.new("Armature", "ARMATURE");
+deform.object = rig;
+cube("Jacket", [0, 0, 0]).scale = [1.05, 1.05, 1.05];
 for (const name of ["BrushedCopper","RoughStone","SurfaceMat","Eyes","Mat"]) D.materials.new(name);
 return "built";
 "#;
@@ -430,6 +435,7 @@ return 1;
                 positions: vec![[0., 0., 0.], [1., 0., 0.], [1., 1., 0.25], [0., 1., 0.25]],
                 normals: vec![[0., 0., 1.]; 4],
                 surface: vec![[0.; 4]; 4],
+                velocities: vec![[0.; 3]; 4],
                 indices: vec![0, 1, 2, 0, 2, 3],
                 ..Default::default()
             },

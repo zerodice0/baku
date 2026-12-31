@@ -210,14 +210,14 @@ fn preset_schema() -> Value {
     })
 }
 
-/// Per-call Cycles device of render.frame, render.contact_sheet and render.sequence.
+/// Per-call device of render.frame, render.contact_sheet and render.sequence.
 fn device_schema() -> Value {
     json!({
         "title": "Render device",
         "type": "string",
         "enum": ["AUTO", "GPU", "CPU", "OPTIX", "METAL"],
         "default": "AUTO",
-        "description": "Processor this Cycles render runs on, whatever the session's device (config cycles_device, session.info gpu.cycles_device) and the scene's cycles.device are. AUTO follows the scene; fresh GPU sessions on macOS default to GPU with AUTO or METAL. CPU: render on the CPU, taking no GPU slot and not waiting for GPU admission, so it goes ahead while other sessions hold the slots. GPU: a Cycles GPU backend (OPTIX, CUDA, HIP, METAL, ONEAPI), INVALID_STATE when none is usable. AUTO reports why Cycles ran on CPU. EEVEE accepts GPU or AUTO; Workbench accepts AUTO. The override leaves the scene unchanged."
+        "description": "Processor this render runs on, overriding the session and scene for this call only. In Cycles, AUTO follows the scene and reports why it ran on CPU; fresh GPU sessions on macOS default to GPU with AUTO or METAL. GPU selects a Cycles GPU backend (OPTIX, CUDA, HIP, METAL, ONEAPI), with INVALID_STATE when none is usable. EEVEE and Workbench accept CPU for software rendering or GPU for the native GPU renderer. CPU rendering takes no GPU slot."
     })
 }
 

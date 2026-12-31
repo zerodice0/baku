@@ -210,7 +210,7 @@ return true;"#,
     }
     let err = h.fails("bake.physics", json!({"kind":"FLUID","solver":"MANTAFLOW"}));
     assert_eq!(err.code, ErrorCode::InvalidState, "{err:?}");
-    assert!(err.message.contains("MANTAFLOW"), "{err:?}");
+    assert_eq!(err.message, "No selected fluid domain found");
     let err = h.fails("bake.clear", json!({"kind":"FLUID"}));
     assert_eq!(err.code, ErrorCode::InvalidState, "{err:?}");
 
@@ -345,11 +345,12 @@ return true;"#,
     };
     assert_eq!(
         row("ClothA")["modifiers"],
-        json!([{"name": "Cloth", "type": "CLOTH"}])
+        json!([{"name": "Cloth", "type": "CLOTH", "type_int": 22, "show_viewport": true, "show_render": true}])
     );
     assert_eq!(
         row("RBCube")["constraints"],
-        json!([{"name": "Copy Location", "type": "COPY_LOCATION"}])
+        json!([{"name": "Copy Location", "type": "COPY_LOCATION", "target": null,
+                "subtarget": null, "influence": 1.0, "mute": false}])
     );
     h.checked("scene.object_inspect", json!({"name": "ClothA"}));
     h.checked("scene.object_inspect", json!({"name": "RBCube"}));

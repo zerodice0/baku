@@ -161,6 +161,9 @@ prepareLive(["beauty","shadow_mult","indirect_add"]);
 return await ba.render.frame({file_format:"OPEN_EXR",path:params.path,frame:8,samples:1,attach:"none"});"#,
         json!({"path":dir.path().join("live.exr")}),
     );
-    assert_eq!(live["render_window"], json!([0, 0, 64, 48]));
+    assert_eq!(live["canvas"], json!([64, 48]));
+    assert_eq!(live["render_window"], json!([16, 12, 40, 30]));
+    assert_eq!(live["dataWindow"], json!([16, 12, 55, 41]));
+    assert_eq!(live["displayWindow"], json!([0, 0, 63, 47]));
     assert_eq!(live["border"], json!([0.25, 0.125, 0.875, 0.75]));
 }

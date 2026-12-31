@@ -4,7 +4,7 @@
 //! scene is as it was; a call that says it does not keeps no copy (a run of only it reports no
 //! `changed`), and after a no-op write that makes the run digest the scene, `changed` shows
 //! nothing it did. camera.fit with and without apply is the case the two sides meet on.
-//! GPU-free, on the shared engine.
+//! GPU cases verify refusal by default and exercise successful writes with BAKU_TEST_GPU.
 
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::{BaConfig, CommandError};
@@ -92,7 +92,7 @@ bpy.ops.object.mode_set({mode:"OBJECT"}, {object:rig});
  cloth.modifiers.new("Cloth", "CLOTH");
  const soft = mesh("Soft", [[0,0,0],[1,0,0],[0,1,0],[0,0,1]], [[0,2,1],[0,1,3],[1,2,3],[2,0,3]], [6,0,3]);
  soft.modifiers.new("Soft", "SOFT_BODY");
- const rigid = D.objects.new("Rigid", cube.data); s.collection.objects.link(rigid);
+ const rigid = D.objects.new("Rigid", cube.data.copy()); s.collection.objects.link(rigid);
  rigid.location = [-6, 0, 3];
  rig.select_set(false);
  rigid.select_set(true);
@@ -148,9 +148,13 @@ fn nothing_changed(v: &Value) -> bool {
 fn a_script_run_keeps_its_pre_run_state_exactly_for_the_calls_that_change_the_scene() {
     let root = tempfile::tempdir().unwrap();
     let dir = root.path().to_path_buf();
-    ba_protocol::platform::with_runtime_dir(&dir.join("runtime"), || shared_engine(|eng| {
+    let runtime = dir.join("runtime");
+    std::fs::create_dir(&runtime).unwrap();
+    let gpu = std::env::var_os("BAKU_TEST_GPU").is_some();
+    ba_protocol::platform::with_runtime_dir(&runtime, || shared_engine(|eng| {
         let path = |name: &str| dir.join(name).to_string_lossy().into_owned();
-        let mut s = Session::new(eng, &format!("teartest-scene-write-{}", std::process::id()), &dir);
+        // Use a regular session ID so the fixture has a journal for macro.record.
+        let mut s = Session::new(eng, &format!("scene-write-test-{}", std::process::id()), &dir);
         // A library to read and load from, and the scene file session.open reopens.
         s.ok("session.reset", json!({}));
         s.ok("script.run", json!({"code": SCENE}));
@@ -186,7 +190,7 @@ fn a_script_run_keeps_its_pre_run_state_exactly_for_the_calls_that_change_the_sc
         )
         .unwrap();
         let config_log_level = s.ok("config.get", json!({}))["config"]["log_level"].clone();
-        s.ok("macro.save", json!({"project":dir, "name":"probe", "code":"return 0;"}));
+        let probe = s.ok("macro.save", json!({"project":dir, "name":"probe", "code":"return 0;"}))["path"].clone();
         let cube = |extra: Value| {
             let mut p = json!({"objects": ["Cube"]});
             p.as_object_mut()
@@ -249,7 +253,8 @@ fn a_script_run_keeps_its_pre_run_state_exactly_for_the_calls_that_change_the_sc
             json!({"kind":"CLOTH", "objects":["Cloth"], "frame_start":1, "frame_end":2, "solver":"BLENDER"}),
         );
         command("cloth.presets", json!({}));
-        command("cloth.solve", json!({"objects":["Cloth"],"frames":2}));
+        // The default can bake natively with the GPU off; a GPU preset cannot.
+        command("cloth.solve", json!({"objects":["Cloth"],"frames":2,"preset":"wool_coat"}));
         command("softbody.presets", json!({}));
         command(
             "softbody.solve",
@@ -367,9 +372,9 @@ fn a_script_run_keeps_its_pre_run_state_exactly_for_the_calls_that_change_the_sc
         command("image.resize", json!({"path":path("panel.png"), "out":path("resized.png"), "width":8, "height":8}));
         command("macro.list", json!({"project":dir}));
         command("macro.record", json!({"project":dir, "name":"recorded", "last":1}));
-        command("macro.run", json!({"project":dir, "macro":"probe", "inputs":[path("library.blend")], "dry_run":true}));
+        command("macro.run", json!({"project":dir, "macro":probe, "inputs":[path("library.blend")], "dry_run":true}));
         command("macro.save", json!({"project":dir, "name":"saved", "code":"return 0;"}));
-        command("macro.show", json!({"project":dir, "name":"probe"}));
+        command("macro.show", json!({"project":dir, "name":probe}));
         command("mocap.apply_bmot", json!({"path":path("input.bmot"), "actor":"Rig"}));
         command("mocap.export_bmot", json!({"path":path("export.bmot"), "actor":"Rig"}));
         command("mocap.info", json!({"path":path("input.bmot")}));
@@ -447,6 +452,7 @@ fn a_script_run_keeps_its_pre_run_state_exactly_for_the_calls_that_change_the_sc
             s.state.shutdown_requested = false;
             s.ok("script.run", json!({"code": FINGERPRINT}))["result"].take()
         };
+        s.eng.set_gpu_enabled(gpu);
         let mut failures = Vec::new();
         for (name, params, js) in &cases {
             let spec = s
@@ -471,8 +477,17 @@ fn a_script_run_keeps_its_pre_run_state_exactly_for_the_calls_that_change_the_sc
                 );
                 continue;
             }
-            if matches!(*name, "mesh.remesh" | "mesh.boolean")
-                && std::env::var_os("BAKU_TEST_GPU").is_none()
+            if *name == "bake.maps" && !gpu {
+                assert_eq!(writes, params["pack"].as_bool().unwrap());
+                let before = fresh(&mut s);
+                let error = s.run(js).unwrap_err();
+                assert_eq!(error.code, ba_protocol::ErrorCode::InvalidState, "{error:?}");
+                assert!(error.message.contains("bake.maps needs a GPU"), "{error:?}");
+                assert_eq!(error.details.unwrap()["rolled_back"] == true, writes);
+                assert_eq!(s.ok("script.run", json!({"code": FINGERPRINT}))["result"], before);
+                continue;
+            }
+            if matches!(*name, "mesh.remesh" | "mesh.boolean") && !gpu
             {
                 assert!(writes);
                 continue;

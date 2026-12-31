@@ -1233,8 +1233,18 @@ impl Repair {
 }
 
 impl Save {
-    pub fn validate(&self, inputs: &Inputs) -> Result<()> {
+    pub fn validate(
+        &self,
+        inputs: &Inputs,
+        receipts: &BTreeMap<PathBuf, Option<String>>,
+    ) -> Result<()> {
         Dependencies::capture(&self.scene.project, inputs, false)?;
+        for (name, loaded) in self.scene.loaded_libraries(inputs, receipts)? {
+            ensure!(
+                digest(&self.scene.project, &name)? == loaded,
+                "linked library changed: {name}; restore it and reopen the shot"
+            );
+        }
         Ok(())
     }
     pub fn publish(self, inputs: &Inputs) -> Result<Value> {

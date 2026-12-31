@@ -1211,9 +1211,7 @@ pub fn record_session_command(session_id: &str, cmd: &str, params: &Value) {
     if super::script::in_script() {
         return;
     }
-    let runtime = std::env::var_os("BAKU_RUNTIME_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(ba_protocol::platform::runtime_dir);
+    let runtime = ba_protocol::platform::runtime_dir();
     if runtime.is_dir() {
         record_journal_entry(&runtime, session_id, cmd, params);
     }
@@ -2500,7 +2498,6 @@ fn exec_record(
 
     let rt = runtime_dir
         .map(Path::to_path_buf)
-        .or_else(|| std::env::var_os("BAKU_RUNTIME_DIR").map(PathBuf::from))
         .unwrap_or_else(ba_protocol::platform::runtime_dir);
     let (header, formatted, recorded_steps) = crystallize_journal(&rt, session_id, last, desc)?;
 

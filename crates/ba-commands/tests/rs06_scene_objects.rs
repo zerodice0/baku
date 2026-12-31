@@ -319,14 +319,15 @@ fn rs06_bmesh_ops_checks_each_op_against_its_params() {
             json!([{"op": "extrude", "selection": "some"}]),
             json!([{"op": "extrude", "selection": {"loops": [0]}}]),
             json!([{"op": "recalc_normals"}, {"op": "smooth", "factor": "x"}]),
-            json!([{"op": "spin"}]),
+            json!([{"op": "spin", "steps": 0}]),
+            json!([{"op": "not_an_op"}]),
             json!([{"op": 3}]),
             json!([{"cuts": 2}]),
             json!([]),
         ] {
             let err = h
                 .call("mesh.bmesh_ops", json!({"object": "B", "ops": bad.clone()}))
-                .unwrap_err();
+                .expect_err(&format!("accepted invalid operations: {bad}"));
             assert_eq!(err.code, ErrorCode::ValidationError, "{bad}: {err:?}");
         }
         let err = h

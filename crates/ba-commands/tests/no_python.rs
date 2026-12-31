@@ -382,10 +382,10 @@ fn file_generation_advances_and_stale_handles_fail_cleanly() {
                 .as_array()
                 .unwrap_or_else(|| panic!("{key}: {out}"));
             assert_eq!(row[0], json!("stale"), "{key}: {out}");
-            let message = row[1].as_str().unwrap_or("");
             assert!(
-                (message.contains("stale") && message.contains("re-read"))
-                    || message.contains("removed or its file replaced"),
+                row[1].as_str().unwrap_or("").contains(
+                    "session.open replaced the document, re-read the data-block from bpy.context or bpy.data"
+                ),
                 "{key} must name the replacement: {out}"
             );
         }
@@ -418,8 +418,10 @@ fn file_generation_advances_and_stale_handles_fail_cleanly() {
                 .unwrap_or_else(|| panic!("{key}: {out}"));
             assert_eq!(row[0], json!("stale"), "{key}: {out}");
             assert!(
-                row[1].as_str().unwrap_or("").contains("stale"),
-                "{key}: {out}"
+                row[1].as_str().unwrap_or("").contains(
+                    "session.reset replaced the document, re-read the data-block from bpy.context or bpy.data"
+                ),
+                "{key} must name the replacement: {out}"
             );
         }
 

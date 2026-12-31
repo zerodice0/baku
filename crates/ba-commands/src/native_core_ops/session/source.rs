@@ -309,7 +309,8 @@ pub(super) fn before_save(
             ctx.state.access.lease.as_ref(),
         )
         .map_err(checkout_error)?;
-    save.validate(&inputs).map_err(error)?;
+    save.validate(&inputs, ctx.state.inputs.library_receipts())
+        .map_err(error)?;
     Ok(Some((save, dest)))
 }
 

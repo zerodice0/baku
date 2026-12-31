@@ -48,8 +48,8 @@ pub struct CommandSpec {
     pub plane: CommandPlane,
 }
 
-/// When a command changes the scene: never (reads, or daemon state only), always, or only
-/// when a boolean parameter is true (a report-only mode otherwise).
+/// When a command changes the scene: never (reads or daemon state only), always,
+/// or when a flag is true or an optional string selects a scene target.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SceneWrite {
@@ -65,7 +65,11 @@ impl CommandSpec {
         match &self.scene_write {
             SceneWrite::Never => false,
             SceneWrite::Always => true,
-            SceneWrite::When(param) => params.get(param).and_then(Value::as_bool) == Some(true),
+            SceneWrite::When(param) => match params.get(param) {
+                Some(Value::Bool(value)) => *value,
+                Some(Value::String(target)) => !target.is_empty(),
+                _ => false,
+            },
         }
     }
 

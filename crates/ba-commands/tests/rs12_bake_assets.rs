@@ -482,7 +482,7 @@ for (const name of ["ClothA", "ClothB"]) D.objects.get(name).modifiers.new("Clot
         &specs,
         &names,
         HandlerRegistry::shared().handler("bake.clear").unwrap(),
-        json!({"type": "cloth", "objects": ["ClothA"]}),
+        json!({"kind": "CLOTH", "objects": ["ClothA"]}),
     )
     .expect("cloth clear");
     assert_eq!(cleared["cleared_count"], 1, "clear: {}", cleared);
@@ -594,13 +594,13 @@ mod.node_group = ng;
         &specs,
         &names,
         HandlerRegistry::shared().handler("bake.clear").unwrap(),
-        json!({"type": "geometry_nodes"}),
+        json!({"kind": "GEONODES"}),
     )
     .expect("geonodes clear");
     assert_eq!(cleared["cleared_count"], 1, "geonodes clear: {}", cleared);
 
     // Bake validation errors.
-    let bad_type = expect_err(
+    let bad_kind = expect_err(
         call(
             &mut eng,
             &mut state,
@@ -608,11 +608,11 @@ mod.node_group = ng;
             &specs,
             &names,
             HandlerRegistry::shared().handler("bake.physics").unwrap(),
-            json!({"type": "teleport"}),
+            json!({"kind": "teleport"}),
         ),
         ba_protocol::ErrorCode::ValidationError,
     );
-    assert!(bad_type.fix_hint.is_some());
+    assert!(bad_kind.fix_hint.is_some());
 
     let bad_range = expect_err(
         call(
@@ -622,7 +622,7 @@ mod.node_group = ng;
             &specs,
             &names,
             HandlerRegistry::shared().handler("bake.physics").unwrap(),
-            json!({"type": "cloth", "frame_start": 8, "frame_end": 2}),
+            json!({"kind": "CLOTH", "frame_start": 8, "frame_end": 2}),
         ),
         ba_protocol::ErrorCode::ValidationError,
     );
