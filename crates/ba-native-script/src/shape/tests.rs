@@ -321,6 +321,6 @@ fn vertical_rounds_preserve_islands_holes_and_open_boundaries() -> Result<()> {
             "{r}"
         );
     }
-    assert!(r[2].as_str().unwrap().contains("closed"), "{r}");
+    assert!(r[2].as_str().unwrap().contains("the mesh is open"), "{r}");
     Ok(())
 }

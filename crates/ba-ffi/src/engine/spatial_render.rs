@@ -2325,7 +2325,7 @@ mod tests {
             for (preset, device, steps, rejected) in [
                 ("bad_preset", "CPU", 12, "bad_preset"),
                 ("ortho3", "bad_device", 12, "bad_device"),
-                ("turntable", "CPU", 0, "steps 0"),
+                ("turntable", "CPU", 0, "\"turntable\" with 0 steps"),
             ] {
                 let err = render_views_direct(
                     &mut engine, &mut overlay, preset, SIZE, SIZE, 1, 0, device, 0, false, steps,
