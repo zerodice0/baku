@@ -1009,7 +1009,7 @@ fn p_bb_21_1_mcp_legacy_framing_and_jsonrpc_errors() {
             "ba_call",
             &["command", "params", "args", "session", "root", "attach"][..],
         ),
-        ("ba_guide", &["topic", "search", "describe", "full"][..]),
+        ("ba_guide", &["topic", "search", "describe", "full", "errors"][..]),
         (
             "ba_status",
             &["action", "session", "job_id", "path", "root", "timeout_ms"][..],
@@ -1204,6 +1204,14 @@ fn p_bb_21_1_mcp_legacy_framing_and_jsonrpc_errors() {
         guide.get("structuredContent").is_none(),
         "P-BB-21-1: compact result has no structuredContent: {guide}"
     );
+    let catalog = sb.ba(&["guide", "--errors", "--json"]).expect("CLI error catalog");
+    catalog.assert_ok("P-BB-21-1");
+    let catalog = catalog.json().expect("CLI catalog JSON");
+    for args in [json!({"errors": true}), json!({"topic": "errors"})] {
+        let reply = mcp_tool_raw(&mut c, "ba_guide", args);
+        assert_eq!(reply["isError"], json!(false), "P-BB-21-1: {reply}");
+        assert_eq!(compact_json(&reply), catalog, "P-BB-21-1: shared error catalog");
+    }
     let bad_topic = mcp_tool_raw(&mut c, "ba_guide", json!({"topic": "no-such-topic-xyz"}));
     assert_eq!(bad_topic["isError"], json!(true));
     assert_eq!(

@@ -301,6 +301,8 @@ struct FixMesh {
     velocities: Vec<[f32; 3]>,
     stain: Vec<[f32; 4]>,
     glaze: Vec<f32>,
+    // Cumulative thermal depths in a 2×2 grid over [-1, 1)²; x varies fastest.
+    melt_depths: Option<[f32; 4]>,
 }
 
 #[derive(Clone)]
@@ -373,6 +375,7 @@ fn quad_mesh(z: f32, extras: bool) -> FixMesh {
         velocities: vec![[0.0, 0.0, 0.0]; 4],
         stain,
         glaze,
+        melt_depths: None,
     }
 }
 
@@ -415,6 +418,7 @@ fn grid_mesh(
         velocities: vec![[0.0, 0.0, 0.0]; 9],
         stain: stain.map(|s| vec![s; 9]).unwrap_or_default(),
         glaze: glaze.map(|g| vec![g; 9]).unwrap_or_default(),
+        melt_depths: None,
     }
 }
 
@@ -537,6 +541,9 @@ fn encode_bsnow001(f: &FixFrame) -> Vec<u8> {
     }
     if has_cling {
         end_len = align16(end_len) + 4 + f.cling.len() * 64;
+    }
+    if mesh.melt_depths.is_some() {
+        end_len = align16(end_len) + 24 + 4 * 4;
     }
     let mut bytes = vec![PAD_BYTE; end_len];
 
@@ -694,6 +701,20 @@ fn encode_bsnow001(f: &FixFrame) -> Vec<u8> {
             end += 64;
         }
     }
+    if let Some(depths) = mesh.melt_depths {
+        let start = align16(end);
+        put_u32(&mut bytes, start, 1); // column layout version
+        put_f32(&mut bytes, start + 4, -1.0);
+        put_f32(&mut bytes, start + 8, -1.0);
+        put_f32(&mut bytes, start + 12, 1.0);
+        put_u32(&mut bytes, start + 16, 2);
+        put_u32(&mut bytes, start + 20, 2);
+        end = start + 24;
+        for depth in depths {
+            put_f32(&mut bytes, end, depth);
+            end += 4;
+        }
+    }
     assert_eq!(end, end_len);
 
     let mut flags = 0u32;
@@ -711,6 +732,9 @@ fn encode_bsnow001(f: &FixFrame) -> Vec<u8> {
     }
     if has_cling {
         flags |= 16;
+    }
+    if mesh.melt_depths.is_some() {
+        flags |= 32;
     }
     bytes[..8].copy_from_slice(b"BSNOW001");
     put_u32(&mut bytes, 8, 1);
@@ -1496,6 +1520,7 @@ fn oracle_write_coverage(
     has_initial: bool,
     base_z: f32,
     normal: [f32; 3],
+    melt: f32,
 ) {
     let Some(c) = cur else {
         let Some(i) = init else {
@@ -1503,7 +1528,6 @@ fn oracle_write_coverage(
         };
         let height = base_z;
         let delta = base_z - i.height;
-        let melt = (i.height - base_z).max(0.0);
         out.covered_mask[idx] = true;
         out.height_m[idx] = height;
         out.normal[idx] = encode_norm_map([0.0, 0.0, 1.0]);
@@ -1513,20 +1537,11 @@ fn oracle_write_coverage(
         return;
     };
     let wet = c.surface[2];
-    let melt_prog = c.surface[1].max(0.0);
     let stain_amt = c.stain[3];
-    let (delta, melt) = match init {
-        Some(i) => {
-            let delta = c.height - i.height;
-            let gate = melt_prog.max(if stain_amt > 0.0 || wet > 0.05 {
-                1.0
-            } else {
-                0.0
-            });
-            (delta, (i.height - c.height).max(0.0) * gate)
-        }
-        None if has_initial => (c.height - base_z, 0.0),
-        None => (0.0, melt_prog),
+    let delta = if has_initial {
+        c.height - init.map_or(base_z, |i| i.height)
+    } else {
+        0.0
     };
     out.covered_mask[idx] = true;
     out.height_m[idx] = c.height;
@@ -1627,6 +1642,16 @@ fn bake_oracle(
             }
             let normal = cur.map_or([0.0, 0.0, 1.0], |s| s.normal);
             let idx = (row * width + col) as usize;
+            let melt = current.melt_depths.map_or(0.0, |depths| {
+                if !(-1.0..1.0).contains(&x) || !(-1.0..1.0).contains(&y) {
+                    return 0.0;
+                }
+                let column = usize::from(x >= 0.0) + 2 * usize::from(y >= 0.0);
+                let before = initial
+                    .and_then(|mesh| mesh.melt_depths)
+                    .map_or(0.0, |depths| depths[column]);
+                (depths[column] - before).max(0.0)
+            });
             oracle_write_coverage(
                 &mut out,
                 idx,
@@ -1635,6 +1660,7 @@ fn bake_oracle(
                 initial.is_some(),
                 min[2],
                 normal,
+                melt,
             );
         }
     }
@@ -1662,6 +1688,16 @@ fn bake_oracle(
         oracle_dilate(&mut out, margin);
     }
     out
+}
+
+fn normalized_height(oracle: &MapOracle, idx: usize) -> f64 {
+    let min = f64::from(oracle.height_min);
+    let max = f64::from(oracle.height_max);
+    if min == max {
+        1.0
+    } else {
+        ((f64::from(oracle.height_m[idx]) - min) / (max - min)).clamp(0.0, 1.0)
+    }
 }
 
 fn exr_planes(path: &Path, names: &[&str]) -> (usize, usize, Vec<Vec<f32>>) {
@@ -3017,6 +3053,7 @@ fn p_bb_17_4_bsnow002_dedup_chunks_and_corruption_matrix() {
             velocities: vec![[0.0; 3]],
             stain: Vec::new(),
             glaze: Vec::new(),
+            melt_depths: None,
         },
         air: Vec::new(),
         contacts: Vec::new(),
@@ -3145,14 +3182,16 @@ fn p_bb_17_3_bake_snow_maps_exr_oracle_and_png_formats() {
     let prop = "P-BB-17-3";
     let cache = sb.path("cache");
     let cache_s = cache.to_string_lossy().into_owned();
-    let current = grid_mesh(
+    let mut current = grid_mesh(
         0.8,
         true,
         [0.25, 0.5, 0.8, 0.9],
         Some([0.8, 0.2, 0.1, 0.6]),
         Some(0.4),
     );
-    let initial = grid_mesh(1.0, false, [0.0; 4], None, None);
+    current.melt_depths = Some([0.0, 0.125, 0.375, 0.5]);
+    let mut initial = grid_mesh(1.0, false, [0.0; 4], None, None);
+    initial.melt_depths = Some([0.0, 0.125, 0.125, 0.125]);
     write_pair(&cache, &current, &initial);
     let oracle = bake_oracle(
         &current,
@@ -3311,7 +3350,7 @@ fn p_bb_17_3_bake_snow_maps_exr_oracle_and_png_formats() {
     for idx in 0..64usize {
         let x = (idx % 8) as u32;
         let y = (idx / 8) as u32;
-        let want_h = (oracle.height_m[idx].clamp(0.0, 1.0) * 255.0).round() as i32;
+        let want_h = (normalized_height(&oracle, idx) * 255.0).round() as i32;
         let got_h = i32::from(height8.pixel(x, y)[0]);
         assert!(
             (got_h - want_h).abs() <= 1,
@@ -3369,7 +3408,7 @@ fn p_bb_17_3_bake_snow_maps_exr_oracle_and_png_formats() {
     for idx in 0..64usize {
         let x = (idx % 8) as u32;
         let y = (idx / 8) as u32;
-        let want_h = (f64::from(oracle.height_m[idx].clamp(0.0, 1.0)) * 65535.0).round() as i32;
+        let want_h = (normalized_height(&oracle, idx) * 65535.0).round() as i32;
         let got_h = i32::from(height16.pixel(x, y)[0]);
         assert!(
             (got_h - want_h).abs() <= 2,
@@ -3461,21 +3500,22 @@ fn p_bb_17_3_bake_snow_maps_property() {
             gens::f32_range(0.0..=1.0),
             gens::f32_range(0.0..=1.0),
             gens::f32_range(0.0..=1.0),
+            gens::f32_range(0.0..=0.4),
         )),
-        |_cx, (center_z, wet, melt_prog, stain_amt, glaze)| {
+        |_cx, (center_z, wet, broken_bonds, stain_amt, glaze, melt_depth)| {
             let r2 = |v: f32| (f64::from(v) * 100.0).round() as f32 / 100.0;
             let z = r2(center_z);
             let wet_v = r2(wet);
-            let melt_v = r2(melt_prog);
             let stain_v = r2(stain_amt);
             let glaze_v = r2(glaze);
-            let current = grid_mesh(
+            let mut current = grid_mesh(
                 z,
                 false,
-                [0.25, melt_v, wet_v, 0.9],
+                [0.25, r2(broken_bonds), wet_v, 0.9],
                 Some([0.8, 0.2, 0.1, stain_v]),
                 Some(glaze_v),
             );
+            current.melt_depths = Some([melt_depth, 0.0, melt_depth * 0.5, 0.0]);
             write_pair(&cache, &current, &initial);
             let oracle = bake_oracle(
                 &current,
@@ -3528,7 +3568,8 @@ fn p_bb_17_3_bake_snow_target_uv_and_edge_cases() {
     let prop = "P-BB-17-3";
     let cache = sb.path("cache");
     let cache_s = cache.to_string_lossy().into_owned();
-    let flat = quad_mesh(0.8, false);
+    let mut flat = quad_mesh(0.8, false);
+    flat.melt_depths = Some([0.0, 0.125, 0.25, 0.375]);
     let init = quad_mesh(1.0, false);
     write_pair(&cache, &flat, &init);
 
@@ -3553,7 +3594,7 @@ pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
                 "output_dir": out_dir.to_string_lossy(),
                 "frame": 1,
                 "initial_frame": 0,
-                "maps": ["height", "normal"],
+                "maps": ["height", "normal", "soak"],
                 "format": "exr32",
                 "width": 4,
                 "height": 4,
@@ -3578,6 +3619,14 @@ pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
         let want = [0.5f32, 0.5, 1.0][ch];
         for &v in &n[ch] {
             approx(v, want, 0.01, "P-BB-17-3 target tangent normal");
+        }
+    }
+    approx(res["melt_max"].as_f64().unwrap() as f32, 0.375, 1e-5, "P-BB-17-3 target UV melt");
+    let (_, _, soak) = exr_planes(&out_dir.join("soak.exr"), &["B"]);
+    for (row, values) in soak[0].chunks_exact(4).enumerate() {
+        let expected = if row < 2 { [0.25, 0.25, 0.375, 0.375] } else { [0.0, 0.0, 0.125, 0.125] };
+        for (&value, want) in values.iter().zip(expected) {
+            approx(value, want, 1e-5, "P-BB-17-3 target UV soak.B");
         }
     }
     // Missing target object and missing UV layer are reported loudly.
@@ -3714,8 +3763,10 @@ pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
     let res = cmd_ok(&out, prop);
     assert_eq!(res["covered"], json!(16), "{prop}");
     approx(res["delta_max_abs"].as_f64().unwrap() as f32, 0.0, 1e-5, "P-BB-17-3 no initial delta");
-    approx(res["melt_max"].as_f64().unwrap() as f32, 0.3, 0.005, "P-BB-17-3 no initial melt");
+    assert_eq!(res["melt_max"].as_f64(), Some(0.0), "{prop}: legacy cache has no thermal history");
     approx(res["height_min"].as_f64().unwrap() as f32, 0.6, 0.002, "P-BB-17-3 f2 height");
+    let (_, _, soak) = exr_planes(&out_dir.join("soak.exr"), &["B"]);
+    assert_eq!(soak[0], vec![0.0; 16], "{prop}: broken bonds are not melt");
 
     // Empty mesh: declared region gives covered=0; no region is an error.
     let empty_cache = sb.path("empty_mesh");
@@ -3730,6 +3781,7 @@ pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
             velocities: Vec::new(),
             stain: Vec::new(),
             glaze: Vec::new(),
+            melt_depths: None,
         },
         air: Vec::new(),
         contacts: Vec::new(),

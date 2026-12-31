@@ -43,6 +43,18 @@ struct BuildArgs {
     conform: crate::conform::Conform,
 }
 
+/// Invalid arguments for a build that supplies a conform cut.
+#[derive(Debug)]
+pub struct BuildArgsError(serde_json::Error);
+
+impl std::fmt::Display for BuildArgsError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "invalid conform arguments: {}", self.0)
+    }
+}
+
+impl std::error::Error for BuildArgsError {}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Batch {
@@ -197,24 +209,32 @@ fn operation(op: &str) -> Result<Value> {
 }
 
 pub fn request(project: &Path, input: Value) -> Result<Value> {
-    request_with_media_root(project, None, input)
+    request_inner(project, None, input, false)
 }
 
-/// Run an edit request with an optional secondary media root (such as the
-/// invoking shell's working directory for `ba edit conform`). Project-relative
-/// paths always win; `media_root` is only consulted for `build` with `conform`
-/// when a relative media path is absent from `project`.
+/// Run a local edit request, creating the project directory for a valid conform
+/// cut if needed. Project-relative paths always win; `media_root` is only
+/// consulted for `build` with `conform` when relative media is absent there.
 pub fn request_with_media_root(
     project: &Path,
     media_root: Option<&Path>,
     input: Value,
+) -> Result<Value> {
+    request_inner(project, media_root, input, true)
+}
+
+fn request_inner(
+    project: &Path,
+    media_root: Option<&Path>,
+    input: Value,
+    create_conform_project: bool,
 ) -> Result<Value> {
     let Request {
         gpu,
         action,
         rev,
         id,
-        args,
+        mut args,
     } = from_value(input)?;
     ensure!(args.is_object(), "args must be an object");
     ensure!(
@@ -236,10 +256,17 @@ pub fn request_with_media_root(
         }
         return Ok(help());
     }
+    let build_args = if action == "build" && !args.as_object().is_some_and(|a| a.is_empty()) {
+        Some(from_value::<BuildArgs>(std::mem::take(&mut args)).map_err(BuildArgsError)?)
+    } else {
+        None
+    };
+    if create_conform_project && build_args.is_some() {
+        std::fs::create_dir_all(project)?;
+    }
     let mut p = Project::open(project)?.with_gpu(gpu.unwrap_or(true));
     if let Some(mr) = media_root
-        && action == "build"
-        && args.get("conform").is_some()
+        && build_args.is_some()
     {
         p = p.with_media_root(mr)?;
     }
@@ -484,11 +511,10 @@ pub fn request_with_media_root(
             }
             let mut stems = None;
             let b = if action == "build" {
-                let rev = if args == empty() {
-                    rev
-                } else {
-                    let BuildArgs { conform } = from_value(args)?;
+                let rev = if let Some(BuildArgs { conform }) = build_args {
                     Some(p.conform(conform.timeline(&p)?, rev)?)
+                } else {
+                    rev
                 };
                 p.build(rev)?
             } else if args == json!({"stems":true}) {

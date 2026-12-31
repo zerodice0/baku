@@ -51,7 +51,7 @@ pub(super) fn camera(
     let float = |out: &mut Out, name: &str, value: f32, fallback: f32| {
         out.sparse(name, "float", Value::Float(value), Value::Float(fallback), time);
     };
-    float(out, "focalLength", camera.float("lens") / tenth, 50.);
+    out.attr(None, "focalLength", "float", Value::Float(camera.float("lens") / tenth), time);
     float(out, "horizontalAperture", aperture[0] / tenth, 20.955);
     float(out, "verticalAperture", aperture[1] / tenth, 15.2908);
     float(out, "horizontalApertureOffset", sensor * camera.float("shiftx") / tenth, 0.);

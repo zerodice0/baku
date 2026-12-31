@@ -1737,18 +1737,42 @@ fn p_bb_01_5_commands_describe_search_guide_lookdev() {
     describe_no_args.assert_ok("P-BB-01-5");
     assert!(describe_no_args.stdout.starts_with("Baku CLI"));
 
-    let describe_errors = sb
-        .ba(&["describe", "session.ping", "--errors"])
-        .expect("describe --errors");
-    let env = expect_error_code(&describe_errors, "P-BB-01-16", "PARSE_ERROR", 2);
-    assert!(
-        env["error"]["message"].as_str().is_some_and(|m| m.contains("unknown flag '--errors'")),
-        "P-BB-01-16: --errors must be rejected: {env}"
+    for command in ["describe", "guide"] {
+        let out = sb.ba(&[command, "session.ping", "--errors"]).expect("named --errors");
+        let env = expect_error_code(&out, "P-BB-01-16", "PARSE_ERROR", 2);
+        assert_eq!(env["error"]["message"], json!("--errors takes no command name"));
+    }
+
+    let errors_json = |command| {
+        let out = sb.ba(&[command, "--errors", "--json"]).expect("JSON error catalog");
+        out.assert_ok("P-BB-01-16");
+        assert!(out.stderr.is_empty(), "P-BB-01-16: {}", out.summary());
+        out.json().expect("error catalog JSON")
+    };
+    let errors = errors_json("describe");
+    assert_eq!(errors_json("guide"), errors, "P-BB-01-16: shared JSON error catalog");
+    assert_eq!(
+        errors["exit_codes"],
+        json!({
+            "0": "ok", "1": "failure", "2": "usage", "3": "not found",
+            "5": "state or conflict", "6": "check failed (the command ran and its result says ok: false)"
+        })
     );
-    let describe_errors_json = sb
-        .ba(&["describe", "--errors", "--json"])
-        .expect("describe --errors --json");
-    expect_error_code(&describe_errors_json, "P-BB-01-16", "PARSE_ERROR", 2);
+    let entries = errors["errors"].as_array().expect("error entries");
+    let parse_error = entries.iter().find(|entry| entry["code"] == "PARSE_ERROR").expect("PARSE_ERROR entry");
+    assert_eq!(parse_error["exit"], json!(2));
+    assert_eq!(parse_error["retryable"], json!(false));
+    assert!(parse_error["meaning"].as_str().is_some_and(|s| !s.is_empty()));
+    assert!(parse_error["fix"].as_str().is_some_and(|s| !s.is_empty()));
+    let errors_text = |command| {
+        let out = sb.ba(&[command, "--errors"]).expect("text error catalog");
+        out.assert_ok("P-BB-01-16");
+        assert!(out.stderr.is_empty(), "P-BB-01-16: {}", out.summary());
+        out.stdout
+    };
+    let text = errors_text("describe");
+    assert_eq!(errors_text("guide"), text, "P-BB-01-16: shared text error catalog");
+    assert!(text.lines().any(|line| line == "PARSE_ERROR (exit 2)"));
 
     let describe_unknown = sb.ba(&["describe", "no.such.command"]).expect("describe unknown");
     let env = expect_error_code(&describe_unknown, "P-BB-01-5", "UNKNOWN_COMMAND", 2);

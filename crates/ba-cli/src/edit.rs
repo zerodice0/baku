@@ -941,8 +941,7 @@ pub(crate) fn run(globals: &Globals, tokens: &[String]) -> i32 {
             copy_out,
             auto_apply_meta,
         }) => (|| -> Result<Value, CliError> {
-            if (input["action"] == "init"
-                || (input["action"] == "build" && input["args"].get("conform").is_some()))
+            if input["action"] == "init"
                 && let Err(e) = std::fs::create_dir_all(&project)
             {
                 return Err(failure(e));
@@ -963,11 +962,17 @@ pub(crate) fn run(globals: &Globals, tokens: &[String]) -> i32 {
             }
             let mut val = if input["action"] == "export" {
                 export(project, input)?
-            } else if input["action"] == "build" && input["args"].get("conform").is_some() {
-                let cwd = std::env::current_dir().ok();
-                ba_edit::request_with_media_root(&project, cwd.as_deref(), input).map_err(failure)?
             } else {
-                ba_edit::request(&project, input).map_err(failure)?
+                let result = if input["action"] == "build" && input["args"].get("conform").is_some() {
+                    let cwd = std::env::current_dir().ok();
+                    ba_edit::request_with_media_root(&project, cwd.as_deref(), input)
+                } else {
+                    ba_edit::request(&project, input)
+                };
+                result.map_err(|error| match error.downcast_ref::<ba_edit::BuildArgsError>() {
+                    Some(parse) => bad(parse.to_string()),
+                    None => failure(error),
+                })?
             };
             if let Some(dst) = copy_out {
                 copy_output_artifact(&mut val, &dst)?;

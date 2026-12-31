@@ -406,6 +406,18 @@ fn invalid_edit_command(case: u32, value: u32) -> Vec<String> {
 /// `PARSE_ERROR` envelope (message + fix_hint), no stdout, and no project side effects.
 #[test]
 fn p_bb_14_1_cli_parse_error_grammar() {
+    let prop = "P-BB-14-1";
+    let sb = Sandbox::new("t14-conform-args").unwrap();
+    for (action, args, message) in [
+        ("conform", "{}", "missing field `clips`"),
+        ("conform", r#"{"clips":true}"#, "expected a sequence"),
+        ("build", r#"{"conform":{}}"#, "missing field `clips`"),
+    ] {
+        let err = fail(&sb, &["edit", action, "--project", "reel", "--args", args], prop, 2, "PARSE_ERROR");
+        assert!(err["error"]["message"].as_str().unwrap().contains(message), "{prop}: {err}");
+        assert!(!sb.path("reel").exists(), "{prop}: invalid cut created a project");
+    }
+
     bb_property(
         "P-BB-14-1",
         24,
