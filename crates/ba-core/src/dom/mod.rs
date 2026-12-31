@@ -59,6 +59,7 @@ mod ids;
 pub use ids::{GpSelectionEdit, SingleUserOptions};
 mod inspect;
 mod library;
+pub use library::LibraryRead;
 mod outliner_collections;
 mod outliner_previews;
 pub mod outliner_tree;
@@ -1147,6 +1148,7 @@ struct Document {
     next_addr: u64,
     dirty: bool,
     external_reads: bool,
+    library_reads: im::OrdMap<u64, (PathBuf, LibraryRead)>,
     /// A Stretch To constraint may still need its first evaluated length recorded.
     stretch_unmeasured: bool,
     validate_library_geometry: bool,
@@ -1478,6 +1480,7 @@ impl Document {
             undo_bytes: previous.map_or(0, |d| d.undo_bytes),
             dirty: defer_evaluation,
             external_reads: false,
+            library_reads: Default::default(),
             stretch_unmeasured: previous.is_some_and(|doc| doc.stretch_unmeasured),
             validate_library_geometry: false,
             lazy: Arc::new(LazyDoc::default()),
@@ -1984,6 +1987,7 @@ impl Document {
             next_addr,
             dirty: true,
             external_reads: true,
+            library_reads: previous.library_reads.clone(),
             stretch_unmeasured: previous.stretch_unmeasured,
             validate_library_geometry: false,
             lazy: Arc::new(LazyDoc::default()),
@@ -2412,6 +2416,7 @@ fn open_linked_libraries(
     blend: &mut Blend<'static>,
     original: &mut Option<Arc<Vec<u8>>>,
     path: &Path,
+    reads: &mut library::LibraryReads,
 ) -> Result<HashSet<u64>> {
     if path.as_os_str().is_empty() || blend.libraries().next().is_none() {
         return Ok(HashSet::new());
@@ -2420,22 +2425,22 @@ fn open_linked_libraries(
     // Materialize the references first, then resync the override hierarchy from its operations.
     if blend.blocks().iter().any(|block| block.code == *b"ID\0\0") {
         let libraries = blend.ids("ID").map(|id| id.ptr("lib")).filter(|&id| id != 0).collect();
-        ba_blend::linker::materialize_file_links(blend, path, |input| {
-            crate::blend_bridge::external_read(input)
-        })?;
+        ba_blend::linker::materialize_file_links(blend, path, |input| reads.read_external(input))?;
         return Ok(libraries);
     }
-    let reloaded = if crate::blend_bridge::external_reads_confined() {
-        ba_blend::linker::reload_libraries_with(blend, Some(path), |input| {
-            match crate::blend_bridge::external_read(input) {
-                Ok(bytes) => Ok(Some(bytes)),
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
-                Err(err) => Err(err.into()),
-            }
-        })?
-    } else {
-        ba_blend::linker::reload_libraries(blend, path)?
-    };
+    let canonical = (!crate::blend_bridge::external_reads_confined())
+        .then(|| std::fs::canonicalize(path).ok())
+        .flatten();
+    let reloaded = ba_blend::linker::reload_libraries_with(blend, Some(path), |input| {
+        if canonical.is_some() && std::fs::canonicalize(input).ok() == canonical {
+            return Ok(None);
+        }
+        match reads.read_external(Path::new(input)) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(err.into()),
+        }
+    })?;
     if let Some(bytes) = reloaded {
         *blend = Blend::from_owned_bytes(bytes, usize::MAX)?;
         *original = None;
@@ -2541,7 +2546,8 @@ impl NativeEngine {
         if blend.clean_file_paths()? {
             original = None;
         }
-        let materialized = open_linked_libraries(&mut blend, &mut original, path)?;
+        let mut reads = library::LibraryReads::default();
+        let materialized = open_linked_libraries(&mut blend, &mut original, path, &mut reads)?;
         if ids::repair_image_stereo_formats(&mut blend)? {
             original = None;
         }
@@ -2549,6 +2555,7 @@ impl NativeEngine {
             None, path.to_owned(), None, None, None, None, defer_evaluation, || Ok(blend),
         )?;
         doc.original = original;
+        doc.library_reads = reads.bind(doc.blend(), &doc.path, |_| true);
         let mut engine = Self::from_document(doc);
         if !materialized.is_empty() {
             let resync = |engine: &mut Self| engine.transaction(|engine| engine.resync_library_overrides(&materialized));
@@ -4767,8 +4774,9 @@ impl NativeEngine {
         if blend.clean_file_paths()? {
             original = None;
         }
+        let mut reads = library::LibraryReads::default();
         if reload_libraries {
-            open_linked_libraries(&mut blend, &mut original, &home)?;
+            open_linked_libraries(&mut blend, &mut original, &home, &mut reads)?;
         }
         if ids::repair_image_stereo_formats(&mut blend)? {
             original = None;
@@ -4784,6 +4792,7 @@ impl NativeEngine {
             || Ok(blend),
         )?;
         doc.original = original;
+        doc.library_reads = reads.bind(doc.blend(), &doc.path, |_| true);
         let count = doc.file.blend().object_count() as i32;
         let graph = (*doc.graph).clone();
         self.publish(doc, graph)?;

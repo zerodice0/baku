@@ -1062,6 +1062,7 @@ pub(super) fn with_globals(
     ext_project: Option<PathBuf>,
     file_carried: bool,
 ) -> Runtime {
+    let (storage_name, storage) = ba_native_script::mathutils_storage_binding();
     runtime.globals(move |run| {
         let mut ba = bindings.ba.clone();
         if !file_carried && let HostValue::Object(entries) = &mut ba {
@@ -1075,6 +1076,7 @@ pub(super) fn with_globals(
             ("bulk", bindings.bulk.clone()),
             ("params", HostValue::from_json(&data)),
             ("__rna", bindings.rna.clone()),
+            (storage_name, storage.clone().into()),
             ("fs", bindings.fs.clone()),
             ("__ext", ext.clone()),
             ("__baku_load_operators", bindings.operator_loader.clone()),

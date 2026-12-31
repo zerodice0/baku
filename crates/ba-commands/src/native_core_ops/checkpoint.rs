@@ -441,6 +441,7 @@ pub fn restore(
     state.oracle_cache = None;
     state.shot_tiles = Default::default();
     state.shutdown_requested = false;
+    inputs.restore_library_receipts(engine);
     state.inputs = inputs;
     state.dirty = dirty;
     state.loaded_source = loaded_source;
@@ -1240,7 +1241,7 @@ mod tests {
             .expect("link");
         h.state.inputs.imported(&h.engine).unwrap();
         h.state.inputs.verify_libraries().expect("just linked");
-        let receipts = h.state.inputs.library_receipts().clone();
+        let receipts = h.state.inputs.library_receipts();
         assert_eq!(receipts.len(), 1);
 
         let park = h.dir.path().join("epoch");
@@ -1255,7 +1256,7 @@ mod tests {
             state.inputs.clone()
         };
         let inputs = wake();
-        assert_eq!(*inputs.library_receipts(), receipts);
+        assert_eq!(inputs.library_receipts(), receipts);
         inputs.verify_libraries().expect("library unchanged");
 
         let mut edited = bytes.clone();

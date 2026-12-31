@@ -29,15 +29,6 @@ impl RnaRef {
             _ => Err(ShimError::invalid("expected data or context")),
         }
     }
-    fn id_rows(engine: &NativeEngine, kind: Kind) -> impl Iterator<Item = (Handle, ba_blend::Value<'_>)> {
-        let lifetimes = &engine.doc.lifetimes;
-        engine.document().ids(kind.code()).filter_map(move |value| {
-            let key = super::Key::id(value.old());
-            let generation = lifetimes.known_id(key.old)?;
-            Some((Handle { key, generation, row: None }, value))
-        })
-    }
-
     /// Visit an ID collection in RNA order with its already resolved record.
     pub fn map_ids<'a, T, F>(
         engine: &'a NativeEngine, kind: Kind, mut map: F,

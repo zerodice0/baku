@@ -437,7 +437,6 @@ dependencies = [
 name = "ba-cli-bootstrap"
 version = "0.7.5"
 dependencies = [
- "ba-iroh-transport",
  "ba-protocol",
  "libloading 0.8.9",
 ]
@@ -819,6 +818,7 @@ dependencies = [
  "ba-ext",
  "ba-ffi",
  "ba-imaging",
+ "ba-iroh-transport",
  "ba-protocol",
  "ba-remote-edit",
  "ba-scene-graph",

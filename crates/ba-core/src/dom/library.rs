@@ -6,7 +6,10 @@ use super::{Edit, Handle, Key, Kind, NativeEngine, Result, ShimError};
 use ba_blend::{Blend, Compression, Value as Record};
 use ba_blend::linker::{self, Mode};
 use serde_json::{Map, Value as Json, json};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs::File;
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
 /// Linkable ID codes in the order Blender's ID type table reports them,
@@ -88,6 +91,173 @@ fn read_library(path: &str) -> Result<Vec<u8>> {
 
 fn parse_library<'a>(bytes: &'a [u8], path: &str) -> Result<Blend<'a>> {
     Blend::parse(bytes).map_err(|_| io_library_error(path))
+}
+
+/// Proof from the actual library read. A disk-backed read need not hash or retain
+/// the contents at open time; it can hash the same revision when a caller needs it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LibraryRead {
+    Bytes(blake3::Hash),
+    File(LibraryFileStamp),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LibraryFileStamp {
+    len: u64,
+    modified: std::time::SystemTime,
+    #[cfg(unix)]
+    identity: (u64, u64, i64, i64),
+    #[cfg(not(unix))]
+    created: std::time::SystemTime,
+}
+
+impl LibraryFileStamp {
+    fn capture(meta: std::fs::Metadata) -> std::io::Result<Self> {
+        if !meta.is_file() {
+            return Err(std::io::Error::other("library must be a regular file"));
+        }
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        Ok(Self {
+            len: meta.len(),
+            modified: meta.modified()?,
+            #[cfg(unix)]
+            identity: (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec()),
+            #[cfg(not(unix))]
+            created: meta.created()?,
+        })
+    }
+
+    fn matches(&self, meta: std::io::Result<std::fs::Metadata>) -> bool {
+        meta.and_then(Self::capture).is_ok_and(|now| *self == now)
+    }
+}
+
+impl LibraryRead {
+    pub fn content_hash(&self, path: &Path) -> Option<blake3::Hash> {
+        match self {
+            Self::Bytes(hash) => Some(*hash),
+            Self::File(before) => {
+                if !before.matches(std::fs::symlink_metadata(path)) {
+                    return None;
+                }
+                let mut file = File::open(path).ok()?;
+                if !before.matches(file.metadata()) {
+                    return None;
+                }
+                let mut hasher = blake3::Hasher::new();
+                hasher.update_reader(&mut file).ok()?;
+                (before.matches(file.metadata()) && before.matches(std::fs::symlink_metadata(path)))
+                    .then(|| hasher.finalize())
+            }
+        }
+    }
+
+    pub fn is_current(&self, path: &Path) -> bool {
+        match self {
+            Self::File(before) => before.matches(std::fs::symlink_metadata(path)),
+            Self::Bytes(hash) => std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file())
+                && File::open(path).is_ok_and(|file| {
+                    let mut hasher = blake3::Hasher::new();
+                    hasher.update_reader(file).is_ok() && *hash == hasher.finalize()
+                }),
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct LibraryReads(BTreeMap<PathBuf, LibraryRead>);
+
+impl LibraryReads {
+    fn record_bytes(&mut self, path: &str, bytes: &[u8]) {
+        self.0.insert(PathBuf::from(absolute_path("", path)), LibraryRead::Bytes(blake3::hash(bytes)));
+    }
+
+    fn record_file(&mut self, path: &str, file: &File, before: LibraryFileStamp) -> std::io::Result<()> {
+        if !before.matches(file.metadata()) {
+            return Err(std::io::Error::other("library changed while reading"));
+        }
+        self.0.insert(PathBuf::from(absolute_path("", path)), LibraryRead::File(before));
+        Ok(())
+    }
+
+    pub(super) fn capture(&mut self, path: &str, bytes: Vec<u8>) -> Vec<u8> {
+        self.record_bytes(path, &bytes);
+        bytes
+    }
+
+    pub(super) fn read_external(&mut self, path: &Path) -> std::io::Result<Vec<u8>> {
+        let mut file = crate::blend_bridge::external_open(path)?;
+        let before = LibraryFileStamp::capture(file.metadata()?)?;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        self.record_file(&path.to_string_lossy(), &file, before)?;
+        Ok(bytes)
+    }
+
+    pub(super) fn bind(
+        &self, file: &Blend<'_>, document: &Path, include: impl FnMut(u64) -> bool,
+    ) -> im::OrdMap<u64, (PathBuf, LibraryRead)> {
+        if self.0.is_empty() {
+            return im::OrdMap::new();
+        }
+        bind_library_reads(file, document, include, |path| self.0.get(path).cloned())
+    }
+}
+
+fn library_source_path(file: &Blend<'_>, document: &str, library: &ba_blend::library::Library) -> PathBuf {
+    let mut parent = file.get(library.old).map_or(0, |record| record.ptr("parent"));
+    if parent == 0 {
+        return stored_library_path(document, &library.path).into();
+    }
+    let mut parents = Vec::new();
+    while parent != 0 {
+        if parents.contains(&parent) {
+            return PathBuf::new();
+        }
+        parents.push(parent);
+        let Some(record) = file.get(parent).filter(|record| record.ty() == "Library") else {
+            return PathBuf::new();
+        };
+        parent = record.ptr("parent");
+    }
+    let mut base = document.to_owned();
+    for parent in parents.into_iter().rev() {
+        let Some(record) = file.get(parent) else { return PathBuf::new(); };
+        let field = if record.field("filepath").is_some() { "filepath" } else { "name" };
+        base = stored_library_path(&base, record.string(field));
+    }
+    stored_library_path(&base, &library.path).into()
+}
+
+fn bind_library_reads(
+    file: &Blend<'_>, document: &Path, mut include: impl FnMut(u64) -> bool,
+    mut get: impl FnMut(&Path) -> Option<LibraryRead>,
+) -> im::OrdMap<u64, (PathBuf, LibraryRead)> {
+    let document = document.to_string_lossy();
+    file.libraries().filter(|library| {
+        library.packed.is_none() && library.archive_parent == 0 && include(library.old)
+    }).filter_map(|library| {
+        let path = library_source_path(file, &document, &library);
+        get(&path).map(|read| (library.old, (path, read)))
+    }).collect()
+}
+
+fn project_library_file(
+    mut file: File,
+    selection: linker::Projection<'_>,
+    reads: Option<(&mut LibraryReads, &str)>,
+) -> ba_blend::Result<Option<Blend<'static>>> {
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(ba_blend::Error::Invalid("library must be a regular file"));
+    }
+    let before = reads.is_some().then(|| LibraryFileStamp::capture(metadata)).transpose()?;
+    let blend = linker::read_selected(&mut file, selection)?;
+    if let (Some(before), Some((reads, path)), Some(_)) = (before, reads, &blend) {
+        reads.record_file(path, &file, before)?;
+    }
+    Ok(blend)
 }
 
 /// Resolve a path payload the way Blender's BLI_path_abs/normalize does:
@@ -1675,14 +1845,11 @@ impl NativeEngine {
     }
 
     pub fn library_json(&mut self, op: &str, payload: &str) -> Result<String> {
-        self.library_json_with_projection(op, payload, read_library, |path, selected| {
-            let path = Path::new(path);
+        self.library_json_with_projection(op, payload, read_library, |path| {
             if !std::fs::metadata(path)?.is_file() {
                 return Err(ba_blend::Error::Invalid("library must be a regular file"));
             }
-            let file = std::fs::File::open(path)?;
-            if !file.metadata()?.is_file() { return Err(ba_blend::Error::Invalid("library must be a regular file")); }
-            linker::read_selected(file, selected)
+            Ok(Some(File::open(path)?))
         })
     }
 
@@ -1690,19 +1857,33 @@ impl NativeEngine {
         &mut self, op: &str, payload: &str,
         read: impl FnMut(&str) -> Result<Vec<u8>>,
     ) -> Result<String> {
-        self.library_json_with_projection(op, payload, read, |_, _| Ok(None))
+        self.library_json_with_projection(op, payload, read, |_| Ok(None))
     }
 
     pub fn library_json_with_projection(
         &mut self, op: &str, payload: &str,
         mut read: impl FnMut(&str) -> Result<Vec<u8>>,
-        mut project: impl FnMut(&str, linker::Projection<'_>) -> ba_blend::Result<Option<Blend<'static>>>,
+        mut open: impl FnMut(&str) -> ba_blend::Result<Option<File>>,
     ) -> Result<String> {
         let payload = payload_object(payload)?;
         match op {
-            "list" => list_library(self, &payload, &mut read, &mut project),
+            "list" => list_library(self, &payload, &mut read, &mut |path, selection| {
+                open(path)?.map_or(Ok(None), |file| project_library_file(file, selection, None))
+            }),
             "previews" => library_previews(self, &payload, &mut read),
-            "load" => load_library(self, &payload, &mut read, &mut project),
+            "load" => {
+                let reads = RefCell::new(LibraryReads::default());
+                let before = self.document().clone_shared();
+                let loaded = load_library(self, &payload, &mut |path| {
+                    read(path).map(|bytes| reads.borrow_mut().capture(path, bytes))
+                }, &mut |path, selection| {
+                    open(path)?.map_or(Ok(None), |file| {
+                        project_library_file(file, selection, Some((&mut reads.borrow_mut(), path)))
+                    })
+                })?;
+                self.record_library_merge(&before, reads.into_inner());
+                Ok(loaded)
+            }
             "reopen_losses" => {
                 let limit = payload.get("limit").and_then(Json::as_u64).unwrap_or(3) as usize;
                 Ok(reopen_losses(self.document(), &self.file_path(), limit).to_string())
@@ -1743,6 +1924,43 @@ impl NativeEngine {
         } else {
             path
         })
+    }
+
+    /// Proof for every external Library ID currently naming this source.
+    pub fn loaded_library(&self, path: &Path) -> Option<&LibraryRead> {
+        let file = self.document();
+        let document = self.doc.path.to_string_lossy();
+        let mut proof = None;
+        for library in file.libraries().filter(|library| library.packed.is_none() && library.archive_parent == 0) {
+            if library_source_path(file, &document, &library) != path {
+                continue;
+            }
+            let read = self.loaded_library_at(library.old, path)?;
+            if proof.is_some_and(|previous| previous != read) {
+                return None;
+            }
+            proof = Some(read);
+        }
+        proof
+    }
+
+    /// Look up a receipt for an already-resolved Library ID and source path.
+    pub fn loaded_library_at(&self, id: u64, path: &Path) -> Option<&LibraryRead> {
+        let (origin, read) = self.doc.library_reads.get(&id)?;
+        (origin == path).then_some(read)
+    }
+
+    /// Restore content receipts authenticated by a parked session's exact scene.
+    pub fn restore_library_receipts(&mut self, mut get: impl FnMut(&Path) -> Option<blake3::Hash>) {
+        self.doc.library_reads = bind_library_reads(self.document(), &self.doc.path, |_| true, |path| {
+            get(path).map(LibraryRead::Bytes)
+        });
+    }
+
+    fn record_library_merge(&mut self, before: &Blend<'_>, reads: LibraryReads) {
+        // An ordinary link does not refresh already-materialized IDs; only reload does.
+        let new = reads.bind(self.document(), &self.doc.path, |old| before.get(old).is_none());
+        self.doc.library_reads.extend(new);
     }
 
     pub fn library_id(&self, address: &str) -> Result<Handle> {
@@ -1793,7 +2011,8 @@ impl NativeEngine {
         &mut self, library: Handle, mut read: impl FnMut(&str) -> Result<Vec<u8>>,
     ) -> Result<()> {
         let path = self.library_path(library)?;
-        let bytes = read(&path)?;
+        let mut reads = LibraryReads::default();
+        let bytes = reads.capture(&path, read(&path)?);
         let source = parse_library(&bytes, &path)?;
         let record = self.document().libraries().find(|l| l.old == library.old())
             .ok_or_else(|| ShimError::removed("library no longer exists"))?;
@@ -1805,12 +2024,20 @@ impl NativeEngine {
         self.transaction(|engine| {
             engine.record_override_operations(false)?;
             let output = linker::reload_document(engine.document(), &source, &base, &record,
-                &path, |path| read(path).map_err(|e| std::io::Error::other(e.message).into()))?;
+                &path, |path| read(path).map(|bytes| reads.capture(path, bytes))
+                    .map_err(|e| std::io::Error::other(e.message).into()))?;
+            let before = engine.document().clone_shared();
             engine.replace_blend(output, None)?;
             if record.packed.is_some() {
                 engine.library_set_packed(library, Some(&bytes))?;
             }
-            engine.resync_library_overrides(&HashSet::from([library.old()]))
+            engine.resync_library_overrides(&HashSet::from([library.old()]))?;
+            let key = Path::new(&path);
+            if record.packed.is_none() && let Some((key, read)) = reads.0.remove_entry(key) {
+                engine.doc.library_reads.insert(library.old(), (key, read));
+            }
+            engine.record_library_merge(&before, reads);
+            Ok(())
         })
     }
 
@@ -1862,6 +2089,7 @@ impl NativeEngine {
             if requests.is_empty() { break; }
             let path = absolute_path(&document, raw);
             if path == absolute_path("", &base) { return Err(ShimError::value("Cannot relocate library to current blend file")); }
+            let mut reads = LibraryReads::default();
             let bytes = read(&path)?;
             let source = parse_library(&bytes, &path)?;
             let mut matched = Vec::new();
@@ -1875,8 +2103,12 @@ impl NativeEngine {
             let roots = matched.iter().map(|(_, id)| *id).collect::<Vec<_>>();
             let stored = storage_path(&document, &path, relative);
             let (file, result) = linker::merge_document(self.document(), &source, &path, &stored, &roots,
-                linker::Mode::Link, Some(&base), |p| read(p).map_err(|e| std::io::Error::other(e.message).into()))?;
+                linker::Mode::Link, Some(&base), |p| read(p).map(|bytes| reads.capture(p, bytes))
+                    .map_err(|e| std::io::Error::other(e.message).into()))?;
+            reads.capture(&path, bytes);
+            let before = self.document().clone_shared();
             self.replace_blend(file, None)?;
+            self.record_library_merge(&before, reads);
             for ((old, _), new) in matched.into_iter().zip(result) {
                 if old != new { replacements.insert(old, new); }
             }
@@ -1932,8 +2164,10 @@ impl NativeEngine {
         if old.name == name && self.library_path(self.handle(Key::id(old.library))?)? == absolute_path(&self.file_path(), path) {
             return Err(ShimError::value("Selected ID is the same as the relocated ID, use Reload instead"));
         }
-        self.library_relocate_sources(vec![(id.old(), code.to_owned(), name.to_owned())], &[path.to_owned()], relative, &mut read)
-            .map(|count| count != 0)
+        self.transaction(|engine| {
+            engine.library_relocate_sources(vec![(id.old(), code.to_owned(), name.to_owned())],
+                &[path.to_owned()], relative, &mut read).map(|count| count != 0)
+        })
     }
 
     pub fn library_set_path(&mut self, library: Handle, absolute: &str) -> Result<()> {
@@ -2547,7 +2781,15 @@ impl NativeEngine {
         let (blend, merged) = linker::merge_document(self.document(), source, path, path, roots, mode, None,
             |_| Err(ba_blend::Error::Invalid("external library needs a resolver")))?;
         self.transaction(|engine| {
-            if !blend.same_bytes(engine.document()) { engine.replace_blend(blend, None)?; }
+            if !blend.same_bytes(engine.document()) {
+                let before = engine.document().clone_shared();
+                engine.replace_blend(blend, None)?;
+                if matches!(mode, Mode::Link | Mode::Override) {
+                    let mut reads = LibraryReads::default();
+                    reads.record_bytes(path, source.as_bytes());
+                    engine.record_library_merge(&before, reads);
+                }
+            }
             merged.into_iter().map(|old| engine.handle(Key::id(old))).collect()
         })
     }
@@ -2560,6 +2802,7 @@ impl NativeEngine {
         roots: &[u64],
         mode: Mode,
     ) -> Result<Vec<super::Handle>> {
+        let mut reads = LibraryReads::default();
         let merged = linker::merge_with(
             self.document(),
             source,
@@ -2567,10 +2810,16 @@ impl NativeEngine {
             stored_path,
             roots,
             mode,
-            |nested| std::fs::read(nested).map_err(ba_blend::Error::Io),
+            |nested| std::fs::read(nested).map(|bytes| reads.capture(nested, bytes))
+                .map_err(ba_blend::Error::Io),
         )?;
+        if matches!(mode, Mode::Link | Mode::Override) {
+            reads.record_bytes(source_path, source.as_bytes());
+        }
         self.transaction(|engine| {
+            let before = engine.document().clone_shared();
             engine.replace_bytes(merged.bytes)?;
+            engine.record_library_merge(&before, reads);
             merged
                 .roots
                 .into_iter()

@@ -309,8 +309,12 @@ pub(super) fn before_save(
             ctx.state.access.lease.as_ref(),
         )
         .map_err(checkout_error)?;
-    save.validate(&inputs, ctx.state.inputs.library_receipts())
-        .map_err(error)?;
+    save.validate(&inputs, |path| {
+        let Some(read) = ctx.engine.loaded_library(path) else { return Ok(None); };
+        read.content_hash(path)
+            .map(|hash| Some(hash.to_hex().to_string()))
+            .ok_or_else(|| format!("linked library changed or is unreadable: {}", path.display()))
+    }).map_err(error)?;
     Ok(Some((save, dest)))
 }
 
@@ -498,6 +502,33 @@ mod tests {
         assert_eq!(inputs.libraries.as_slice(), std::slice::from_ref(&inside));
         let saved = h.ok("session.save", json!({"path": text(&shot)}));
         assert!(saved.get("source_warnings").is_none(), "{saved}");
+
+        let before = std::fs::read(&shot).unwrap();
+        let mut updated = NativeEngine::open(&inside).unwrap();
+        let cube = updated.find(Kind::Object, "Cube").unwrap();
+        updated.set_vec(cube, "location", &[2., 0., 0.]).unwrap();
+        updated.file_save_exact(&inside).unwrap();
+        let refused = h.err("session.save", json!({"path": text(&shot)}));
+        assert_eq!(refused.code, ErrorCode::InvalidState);
+        assert!(refused.message.contains("linked library changed"), "{refused:?}");
+        assert_eq!(std::fs::read(&shot).unwrap(), before);
+
+        let library = h.engine.items(Kind::Library)[0];
+        h.engine.library_reload(library, |path| Ok(std::fs::read(path)?)).unwrap();
+        h.ok("session.save", json!({"path": text(&shot)}));
+
+        // A receipt for a second linked library does not verify IDs redirected to it.
+        let second = root.join("assets/second.blend");
+        std::fs::copy(&inside, &second).unwrap();
+        link(&mut h, &second);
+        h.ok("session.save", json!({"path": text(&shot)}));
+        let before = std::fs::read(&shot).unwrap();
+        h.engine.library_set_path(library, &text(&second)).unwrap();
+        let refused = h.err("session.save", json!({"path": text(&shot)}));
+        assert_eq!(refused.code, ErrorCode::InvalidState);
+        assert!(refused.message.contains("unverified linked library"), "{refused:?}");
+        assert_eq!(std::fs::read(&shot).unwrap(), before);
+        h.engine.library_set_path(library, &text(&inside)).unwrap();
 
         link(&mut h, &outside);
         let inputs = lineage_inputs(&h.engine, &shot).unwrap();

@@ -322,7 +322,8 @@ fn script_prelude_binds_every_private_bytecode_dependency() {
     // Read the bindings in a regular script: typeof alone would hide missing globals.
     let identifiers = globals.iter().map(String::as_str).collect::<Vec<_>>().join(",");
     let mut bench = Bench::new();
-    assert_eq!(bench.result(&format!("return [{identifiers}].length;")), json!(globals.len()));
+    assert_eq!(bench.result(&format!("return [[{identifiers}].length, Vector([1,2,3])[2]];")),
+        json!([globals.len(), 3]));
 }
 
 #[test]

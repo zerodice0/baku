@@ -1236,10 +1236,14 @@ impl Save {
     pub fn validate(
         &self,
         inputs: &Inputs,
-        receipts: &BTreeMap<PathBuf, Option<String>>,
+        mut receipt: impl FnMut(&Path) -> std::result::Result<Option<String>, String>,
     ) -> Result<()> {
         Dependencies::capture(&self.scene.project, inputs, false)?;
-        for (name, loaded) in self.scene.loaded_libraries(inputs, receipts)? {
+        for path in &inputs.libraries {
+            let name = local_name(&self.scene.project, path)?;
+            let loaded = receipt(path).map_err(anyhow::Error::msg)?.with_context(|| {
+                format!("missing or unverified linked library {name}; restore it and reopen the shot")
+            })?;
             ensure!(
                 digest(&self.scene.project, &name)? == loaded,
                 "linked library changed: {name}; restore it and reopen the shot"

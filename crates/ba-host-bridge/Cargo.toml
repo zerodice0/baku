@@ -18,6 +18,7 @@ farm = [
     "ba-protocol/farm",
     "ba-supervisor/farm",
     "ba-commands/farm",
+    "dep:ba-iroh-transport",
     "dep:ba-remote-edit",
     "dep:memmap2",
     "dep:tokio",
@@ -33,6 +34,7 @@ ba-core = { path = "../ba-core", default-features = false }
 ba-ext = { path = "../ba-ext" }
 ba-ffi = { path = "../ba-ffi" }
 ba-imaging = { path = "../ba-imaging" }
+ba-iroh-transport = { path = "../ba-iroh-transport", optional = true }
 ba-protocol = { path = "../ba-protocol" }
 ba-remote-edit = { path = "../ba-remote-edit", optional = true }
 ba-scene-graph = { path = "../ba-scene-graph" }

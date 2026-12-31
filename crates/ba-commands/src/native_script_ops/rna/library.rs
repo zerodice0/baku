@@ -9,7 +9,7 @@ use crate::handlers::assets::{Journal, SessionFiles};
 use crate::native_script_ops::fs::Jail;
 use crate::native_assets_ops::{
     files::{DirectFiles, FileHost, Output},
-    library::{project_library, read_library_file},
+    library::{open_library_file, read_library_file},
 };
 use ba_blend::linker::Mode;
 use std::path::Path;
@@ -76,11 +76,11 @@ pub(super) fn library(args: Vec<HostValue>) -> Host {
                     return DirectFiles.read(&resolved).map_err(|error|ShimError::invalid(error.message));
                 }
                 read_library_file(&files, path)
-            }, |path, selected| {
+            }, |path| {
                 if clipboard.as_ref().is_some_and(|(expected, _)| Path::new(path) == expected.as_path()) {
                     return Ok(None);
                 }
-                project_library(&files, path, selected)
+                open_library_file(&files, path)
             })
             .map(|answer| {
                 if op != "list" {

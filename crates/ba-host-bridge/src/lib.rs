@@ -6,9 +6,10 @@
 
 #![deny(unsafe_op_in_unsafe_fn)]
 
-// Re-export every public item (including all `#[unsafe(no_mangle)]` C ABI
-// functions) from `ba-ffi` so rustc's cdylib export list keeps them visible.
+// Keep the dependency C ABIs visible in rustc's cdylib export list.
 pub use ba_ffi::*;
+#[cfg(feature = "farm")]
+pub use ba_iroh::*;
 
 pub(crate) mod actor_support;
 pub(crate) mod bku2_ext;

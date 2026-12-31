@@ -49,7 +49,6 @@ function __rgb_to_hsv(r, g, b) { const mx = Math.max(r, g, b), mn = Math.min(r, 
 function __hsv_to_rgb(h, s, v) { const i = Math.floor(h * 6), f = h * 6 - i, p = v * (1 - s), q = v * (1 - f * s), t = v * (1 - (1 - f) * s); switch (i % 6) { case 0: return [v, t, p]; case 1: return [q, v, p]; case 2: return [p, v, t]; case 3: return [p, q, v]; case 4: return [t, p, v]; default: return [v, p, q]; } }
 
 const __Float32Array = Float32Array;
-let __vectorStorage;
 function __plainVectorInput(a) {
   return Array.isArray(a) && a.v === undefined && typeof a.toArray !== "function";
 }
@@ -447,7 +446,6 @@ function __initialize_mathutils(rna) {
   if (__mathutilsBound) throw new Error("mathutils is already bound");
   Object.defineProperty(rna, "makeVector", { value: __makeVector });
   Object.defineProperty(rna, "makeVectorOne", { value: __makeVectorOne });
-  __vectorStorage = rna.vectorStorage;
   __mathutilsBound = true;
   return { Vector: __callable(__Vector, rna.Vector), ...__MU_STATIC };
 }

@@ -9,39 +9,6 @@ const VERSION: &str = concat!(
 // The CLI still needs to interpret these arguments locally.
 const NOT_HANDLED: i32 = -2;
 
-struct IrohSymbol {
-    _address: *const (),
-}
-
-// SAFETY: the table holds immutable function addresses; it never dereferences them.
-unsafe impl Sync for IrohSymbol {}
-
-macro_rules! retain_iroh_abi {
-    ($($symbol:ident),+ $(,)?) => {
-        // Keep archive relocations for the C ABI that Blood references directly.
-        #[used]
-        static IROH_ABI: &[IrohSymbol] = &[
-            $(IrohSymbol { _address: ba_iroh::$symbol as *const () }),+
-        ];
-    };
-}
-
-retain_iroh_abi!(
-    ba_iroh_bind,
-    ba_iroh_peer_id,
-    ba_iroh_addr,
-    ba_iroh_connect,
-    ba_iroh_accept,
-    ba_iroh_conn_info,
-    ba_iroh_open_stream,
-    ba_iroh_accept_stream,
-    ba_iroh_read,
-    ba_iroh_write,
-    ba_iroh_close,
-    ba_iroh_shutdown,
-    ba_iroh_last_error,
-);
-
 #[unsafe(no_mangle)]
 pub extern "C" fn ba_cli_bootstrap() -> i32 {
     // Blood already ignores SIGPIPE. Rust's stdout also treats a broken pipe as success.
@@ -126,6 +93,21 @@ engine_abi! {
     fn ba_eng_runtime(op: u32, payload: *const u8, len: usize) -> i32;
     fn ba_eng_render_worker() -> i32;
     fn ba_cli_dispatch(op: u32, globals: *const u8, globals_len: usize, args: *const u8, args_len: usize) -> i32;
+
+    // Load the same transport as the daemon, only when the CLI needs the engine.
+    fn ba_iroh_bind(cfg: *const u8, cfg_len: usize, out_ep: *mut u64) -> i32;
+    fn ba_iroh_peer_id(ep: u64, out_id: *mut u8, out_cap: usize) -> i32;
+    fn ba_iroh_addr(ep: u64, fmt: u32, out: *mut u8, cap: usize, out_len: *mut u64) -> i32;
+    fn ba_iroh_connect(ep: u64, addr: *const u8, addr_len: usize, alpns: *const u8, alpns_len: usize, timeout_ms: i64, out_conn: *mut u64) -> i32;
+    fn ba_iroh_accept(ep: u64, timeout_ms: i64, out_conn: *mut u64) -> i32;
+    fn ba_iroh_conn_info(conn: u64, out: *mut u8, cap: usize, out_len: *mut u64) -> i32;
+    fn ba_iroh_open_stream(conn: u64, mode: u32, priority: i32, timeout_ms: i64, out_stream: *mut u64) -> i32;
+    fn ba_iroh_accept_stream(conn: u64, mode: u32, timeout_ms: i64, out_stream: *mut u64, out_is_uni: *mut u32) -> i32;
+    fn ba_iroh_read(stream: u64, buf: *mut u8, cap: usize, timeout_ms: i64, out_n: *mut u64) -> i32;
+    fn ba_iroh_write(stream: u64, buf: *const u8, len: usize, timeout_ms: i64, out_n: *mut u64) -> i32;
+    fn ba_iroh_close(handle: u64, kind: u32, code: u32, reason: *const u8, reason_len: usize) -> i32;
+    fn ba_iroh_shutdown(ep: u64) -> i32;
+    fn ba_iroh_last_error(out_code: *mut u64, buf: *mut u8, cap: usize, out_len: *mut u64) -> i32;
 }
 
 fn engine() -> &'static Engine {

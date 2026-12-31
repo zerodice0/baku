@@ -6,8 +6,7 @@
 //! never loaded.
 use super::*;
 use ba_blend::{Blend, Value as Record};
-use ba_core::dom::{Checkpoint, NativeEngine};
-use std::io::Read;
+use ba_core::dom::{Checkpoint, LibraryRead, NativeEngine};
 
 const LIBRARIES_MAGIC: &[u8; 4] = b"BLRC";
 const LIBRARIES_VERSION: u32 = 1;
@@ -21,30 +20,13 @@ enum Boundary {
 
 #[derive(Default)]
 struct Found {
-    libraries: BTreeSet<PathBuf>,
+    libraries: BTreeMap<PathBuf, Option<LibraryRead>>,
     files: Vec<(String, PathBuf, Option<MediaId>)>,
     numbered: Vec<(MediaId, PathBuf, Option<(String, i64)>)>,
     unverified: BTreeSet<String>,
     has_cache: bool,
     live_cache: Option<String>,
     simulation_objects: Option<usize>,
-}
-
-fn library_hash(path: &Path) -> Option<String> {
-    if !std::fs::symlink_metadata(path).ok()?.is_file() {
-        return None;
-    }
-    let mut file = std::fs::File::open(path).ok()?;
-    let mut hasher = blake3::Hasher::new();
-    let mut buf = [0u8; 64 * 1024];
-    loop {
-        let n = file.read(&mut buf).ok()?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-    }
-    Some(hasher.finalize().to_hex().to_string())
 }
 
 fn resolve(raw: &str, base: &Path) -> Option<PathBuf> {
@@ -165,14 +147,23 @@ fn id_base(file: &Blend<'_>, rec: Record<'_>, blend: &Path) -> Result<PathBuf, S
     Ok(blend.to_owned())
 }
 
-fn scan_libraries(eng: &NativeEngine, blend: &Path) -> Result<BTreeSet<PathBuf>, String> {
+fn scan_libraries(eng: &NativeEngine, blend: &Path) -> Result<BTreeMap<PathBuf, Option<LibraryRead>>, String> {
     let file = eng.document();
-    let mut out = BTreeSet::new();
+    let mut out = BTreeMap::new();
     for lib in file.ids("LI") {
         if lib.ptr("packedfile") != 0 {
             continue;
         }
-        out.insert(library_base(file, lib.old(), blend)?);
+        let path = library_base(file, lib.old(), blend)?;
+        if lib.ptr("archive_parent_library") != 0 {
+            continue;
+        }
+        let receipt = eng.loaded_library_at(lib.old(), &path).cloned();
+        out.entry(path).and_modify(|prior| {
+            if *prior != receipt {
+                *prior = None;
+            }
+        }).or_insert(receipt);
     }
     Ok(out)
 }
@@ -454,8 +445,17 @@ impl Inputs {
         self.has_cache
     }
 
-    pub(crate) fn library_receipts(&self) -> &BTreeMap<PathBuf, Option<String>> {
-        &self.libraries
+    pub(crate) fn restore_library_receipts(&self, engine: &mut NativeEngine) {
+        engine.restore_library_receipts(|path| self.libraries.get(path)?.as_ref()?.content_hash(path));
+    }
+
+    pub(crate) fn library_receipts(&self) -> BTreeMap<PathBuf, Option<String>> {
+        self.libraries.iter()
+            .map(|(path, receipt)| {
+                let hash = receipt.as_ref().and_then(|read| read.content_hash(path));
+                (path.clone(), hash.map(|hash| hash.to_hex().to_string()))
+            })
+            .collect()
     }
 
     /// The linked libraries' receipts, for a parked session: magic, version, count, then each
@@ -473,11 +473,12 @@ impl Inputs {
         let mut out = LIBRARIES_MAGIC.to_vec();
         out.extend(LIBRARIES_VERSION.to_le_bytes());
         out.extend(len(self.libraries.len())?);
-        for (path, hash) in &self.libraries {
+        for (path, receipt) in &self.libraries {
+            let hash = receipt.as_ref().and_then(|read| read.content_hash(path)).map(|hash| hash.to_hex());
             let path = path
                 .to_str()
                 .ok_or_else(|| format!("library path {} is not UTF-8", path.display()))?;
-            for text in [path, hash.as_deref().unwrap_or_default()] {
+            for text in [path, hash.as_ref().map_or("", |hash| hash.as_str())] {
                 out.extend(len(text.len())?);
                 out.extend(text.as_bytes());
             }
@@ -511,9 +512,9 @@ impl Inputs {
         for _ in 0..number(&mut rest)? {
             let path = PathBuf::from(text(&mut rest)?);
             let hash = text(&mut rest)?;
-            inputs
-                .libraries
-                .insert(path, (!hash.is_empty()).then_some(hash));
+            let hash = (!hash.is_empty()).then(|| blake3::Hash::from_hex(&hash)).transpose()
+                .map_err(|e| format!("invalid library receipt: {e}"))?;
+            inputs.libraries.insert(path, hash.map(LibraryRead::Bytes));
         }
         if !rest.is_empty() {
             return Err("trailing bytes in library receipts".into());
@@ -553,26 +554,12 @@ impl Inputs {
 
     pub(crate) fn refresh_libraries(&mut self, eng: &NativeEngine) -> Result<(), CommandError> {
         let blend = PathBuf::from(eng.file_path());
-        let libraries = scan_libraries(eng, &blend).map_err(invalid)?;
-        self.adopt_libraries(libraries, Boundary::Refresh);
+        self.libraries = scan_libraries(eng, &blend).map_err(invalid)?;
         Ok(())
     }
 
-    fn adopt_libraries(&mut self, paths: BTreeSet<PathBuf>, boundary: Boundary) {
-        self.libraries.retain(|path, _| paths.contains(path));
-        for path in paths {
-            self.libraries.entry(path.clone()).or_insert_with(|| {
-                if boundary == Boundary::Import {
-                    if script_wrote(&path) { None } else { library_hash(&path) }
-                } else {
-                    None
-                }
-            });
-        }
-    }
-
     fn adopt(&mut self, blend: PathBuf, mut found: Found, boundary: Boundary) {
-        self.adopt_libraries(found.libraries, boundary);
+        self.libraries = found.libraries;
         let mut sequences = BTreeMap::new();
         let mut numbered_seen = BTreeSet::new();
         for (id, path, active) in found.numbered {
@@ -615,20 +602,6 @@ impl Inputs {
             }
             labels.entry(path).or_insert(label);
         }
-        for (path, hash) in &self.libraries {
-            let state = self.files.remove(path).unwrap_or_else(|| {
-                if hash.is_some()
-                    && let Ok(meta) = std::fs::symlink_metadata(path)
-                    && meta.is_file()
-                {
-                    State::Library(meta.len())
-                } else {
-                    State::Unverified
-                }
-            });
-            files.insert(path.clone(), state);
-            labels.insert(path.clone(), "linked library".to_owned());
-        }
         self.files = files;
         self.labels = labels;
         self.unverified = found.unverified;
@@ -643,14 +616,14 @@ impl Inputs {
                 .get(path)
                 .map(String::as_str)
                 .unwrap_or("linked library");
-            let Some(hash) = before else {
+            let Some(receipt) = before else {
                 return Err(input_error(
                     label,
                     path,
                     "missing or unverified linked library",
                 ));
             };
-            if library_hash(path).as_ref() != Some(hash) {
+            if !receipt.is_current(path) {
                 return Err(input_error(
                     label,
                     path,
@@ -849,12 +822,12 @@ mod tests {
         let lib_blend = lib_dir.join("rig.blend");
         let tex_path = lib_dir.join("tex").join("albedo.png");
         std::fs::create_dir_all(tex_path.parent().unwrap()).unwrap();
-        std::fs::write(&lib_blend, b"BLENDER").unwrap();
         std::fs::write(&tex_path, b"png").unwrap();
 
         let mut eng = NativeEngine::new().unwrap();
         let img = eng.create(ba_core::dom::Kind::Image, "Albedo").unwrap();
         eng.set_image_filepath(img, "//tex/albedo.png").unwrap();
+        eng.file_save_exact(&lib_blend).unwrap();
         let base = eng.document();
         let owner = base.blocks().iter().map(|b| b.old).max().unwrap_or(0) + 0x2000;
         let archive = owner + 0x2000;
@@ -875,12 +848,12 @@ mod tests {
                     (archive, lib_path, LIBRARY_FLAG_IS_ARCHIVE, owner),
                 ],
             );
-            let mut patched = NativeEngine::from_bytes(&raw).unwrap();
-            patched.file_set_filepath(Some(root_blend.to_str().unwrap())).unwrap();
+            std::fs::write(&root_blend, raw).unwrap();
+            let patched = NativeEngine::open(&root_blend).unwrap();
             assert_eq!(library_chain(patched.document(), archive).unwrap(), [lib_path]);
             assert_eq!(
-                scan_libraries(&patched, &root_blend).unwrap(),
-                BTreeSet::from([normalize(lib_blend.clone())]),
+                scan_libraries(&patched, &root_blend).unwrap().into_keys().collect::<Vec<_>>(),
+                [normalize(lib_blend.clone())],
             );
             let mut inputs = Inputs::default();
             inputs.rebase(&patched).unwrap();

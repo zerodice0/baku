@@ -1,6 +1,6 @@
 namespace ba_farm
 
-// Drop-in native transport backend over the C ABI in libba_iroh.
+// Drop-in native transport backend over the C ABI in libba_ffi.
 // Only this file knows the C ABI, receive codes, and packed BAI1 wire shapes.
 
 pub const BAI_OK: i32 = 0i32

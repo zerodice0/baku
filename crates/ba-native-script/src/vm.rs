@@ -27,6 +27,12 @@ static RUNTIME: LazyLock<Runtime> = LazyLock::new(|| {
 const START: &str = "const {ba,bpy,D,C,shape,bulk,mathutils,Vector,Matrix,Euler,Quaternion,Color,__items,__facets,__builtin,__flush} = __bakuInit(); const __value = await (async () => {\n";
 const END: &str = "\n})(); __flush(); return __value;";
 
+fn host_items() -> HostFunction {
+    HostFunction::direct(|cx, args| {
+        cx.host_items_with_delete(args.get(0), args.get(1), args.get(2), args.get(3))
+    })
+}
+
 #[cfg(test)]
 pub(crate) fn run(draft: &mut Draft, p: &Value) -> Result<Value> {
     let base = Arc::new(draft.doc.clone());
@@ -244,9 +250,7 @@ pub(crate) fn run_on(draft: &mut Draft, base: &Arc<Document>, p: &Value) -> Resu
             HostValue::from(Failure::new("ScriptError", e.to_string()))
         })
     });
-    let items = HostFunction::direct(|cx, a| {
-        cx.host_items_with_delete(a.get(0), a.get(1), a.get(2), a.get(3))
-    });
+    let items = host_items();
     let params = HostValue::from_json(p.get("params").unwrap_or(&json!({})));
     let fs_state = Arc::new(Mutex::new(fs_api::Fs::new(
         fs_root,
@@ -254,6 +258,7 @@ pub(crate) fn run_on(draft: &mut Draft, base: &Arc<Document>, p: &Value) -> Resu
         fs_api::MAX_TRANSFER,
     )));
     let fs = fs_api::object(fs_state.clone());
+    let (storage_name, storage) = prelude::mathutils_storage_binding();
     let runtime = RUNTIME
         .clone()
         .limits(limits)
@@ -261,6 +266,7 @@ pub(crate) fn run_on(draft: &mut Draft, base: &Arc<Document>, p: &Value) -> Resu
             [
                 ("__call", HostValue::from(call.clone())),
                 ("__hostItems", items.clone().into()),
+                (storage_name, storage.clone().into()),
                 ("params", params.clone()),
                 ("fs", fs.clone()),
             ]
@@ -346,6 +352,34 @@ mod tests {
         assert_eq!(reply["result"], json!(["undefined", [], 42, true]));
         Ok(())
     }
+
+    #[test]
+    fn mathutils_vectors_survive_vm_snapshot_restore() -> Result<()> {
+        let runtime = RUNTIME.clone().globals(|_| [
+            prelude::mathutils_storage_binding(),
+            ("__hostItems", host_items()),
+            ("__call", HostFunction::new(|args, _| {
+                if args.first().is_some_and(|arg| arg.as_str() == Some("studio.boot")) {
+                    return Ok(HostValue::Number(1.));
+                }
+                Err(Failure::new("ScriptError", "mathutils must not access the document").into())
+            })),
+        ]);
+        let (session, result) = runtime.session(
+            r#"
+            const {Vector} = __bakuInit();
+            const saved = Vector([1, 2, 3]);
+            return {read() { return [saved[1], ...Vector([4, 5, 6])]; }};
+            "#,
+            &psychoscript::ProgramOptions::new(),
+        );
+        result.json().map_err(|e| anyhow::anyhow!("{}", e.message_lossy()))?;
+        let snapshot = psychoscript::to_bytes(&session.save()?);
+        let mut restored = runtime.restore_session(&psychoscript::from_bytes(&snapshot)?)?;
+        assert_eq!(restored.call("read", &[]).json().unwrap(), json!([2, 4, 5, 6]));
+        Ok(())
+    }
+
     #[test]
     fn partial_studio_sync_matches_the_full_bridge() -> Result<()> {
         let mut initial = Draft::default();

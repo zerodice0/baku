@@ -137,8 +137,8 @@ if [[ "$skip_rust" -eq 0 ]]; then
   echo "[build-blood-host] building ba-host-bridge (release, jobs=$CARGO_BUILD_JOBS$feat_note)"
   cargo build "${cargo_flags[@]}" -p ba-host-bridge "${host_flags[@]}"
 
-  echo "[build-blood-host] building ba-iroh-transport and ba-cli-bootstrap (release, jobs=$CARGO_BUILD_JOBS)"
-  cargo build "${cargo_flags[@]}" -p ba-iroh-transport -p ba-cli-bootstrap
+  echo "[build-blood-host] building ba-cli-bootstrap (release, jobs=$CARGO_BUILD_JOBS)"
+  cargo build "${cargo_flags[@]}" -p ba-cli-bootstrap
 fi
 
 src_lib="$target_dir/release/$src_lib_name"
@@ -146,10 +146,8 @@ dst_lib="$out_dir/lib/$dst_lib_name"
 [[ -f "$src_lib" ]] || die "missing built library: $src_lib"
 cp -f "$src_lib" "$dst_lib"
 if [[ "$skip_blood" -eq 0 ]]; then
-  for archive in libba_iroh.a libba_cli_bootstrap.a; do
-    [[ -f "$target_dir/release/$archive" ]] ||
-      die "missing built static library: $target_dir/release/$archive"
-  done
+  archive="$target_dir/release/libba_cli_bootstrap.a"
+  [[ -f "$archive" ]] || die "missing built static library: $archive"
 fi
 
 if [[ "$os" == "macos" ]]; then

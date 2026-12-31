@@ -23,9 +23,7 @@ use std::{
 
 #[derive(Debug, Default, Clone)]
 pub struct Inputs {
-    /// A warm renderer can reuse already-loaded linked IDs. Size and mtime
-    /// alone cannot prove that it would see the same master on a cold open.
-    libraries: BTreeMap<PathBuf, Option<String>>,
+    libraries: BTreeMap<PathBuf, Option<ba_core::dom::LibraryRead>>,
     /// Ordinary inputs by path: images sharing one file cost one stamp.
     /// A path without a load-time stamp is unverified.
     files: BTreeMap<PathBuf, State>,
@@ -63,8 +61,6 @@ impl MediaId {
 enum State {
     /// The content and identity observed when the session loaded the file.
     Loaded(Frame),
-    /// Linked libraries already carry a separately persisted digest.
-    Library(u64),
     /// The file did not exist at load; a render reads the same nothing.
     Absent,
     /// First seen by a refresh: no way to know what the session read.
@@ -362,11 +358,6 @@ impl Inputs {
                     }
                     _ => "missing or unreadable",
                 },
-                State::Library(size) => match std::fs::symlink_metadata(path) {
-                    Ok(meta) if meta.is_file() && meta.len() == *size => continue,
-                    Ok(meta) if meta.is_file() => "changed size",
-                    _ => "missing or unreadable",
-                },
                 State::Absent => match std::fs::symlink_metadata(path) {
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
                     _ => "appeared after the session read its inputs",
@@ -395,6 +386,7 @@ impl Inputs {
     pub fn paths(&self) -> impl Iterator<Item = &Path> {
         self.files
             .keys()
+            .chain(self.libraries.keys())
             .chain(
                 self.sequences
                     .values()

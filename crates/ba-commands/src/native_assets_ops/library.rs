@@ -64,16 +64,14 @@ pub(crate) fn read_library_file(files: &dyn FileHost, path: &str) -> Result<Vec<
     files.read(&source).map_err(|error| ba_core::dom::ShimError::invalid(error.message))
 }
 
-pub(crate) fn project_library(files: &dyn FileHost, path: &str, selection: linker::Projection<'_>)
-    -> ba_blend::Result<Option<Blend<'static>>>
+pub(crate) fn open_library_file(files: &dyn FileHost, path: &str)
+    -> ba_blend::Result<Option<std::fs::File>>
 {
     let source = files.source(Path::new(path)).map_err(|e| std::io::Error::other(e.message))?;
     if !std::fs::metadata(&source)?.is_file() {
         return Err(ba_blend::Error::Invalid("library must be a regular file"));
     }
-    let file = std::fs::File::open(source)?;
-    if !file.metadata()?.is_file() { return Err(ba_blend::Error::Invalid("library must be a regular file")); }
-    linker::read_selected(file, selection)
+    Ok(Some(std::fs::File::open(source)?))
 }
 
 pub(crate) fn library_json(
@@ -83,7 +81,7 @@ pub(crate) fn library_json(
     payload: &Value,
 ) -> Result<Value, CommandError> {
     let raw = engine.library_json_with_projection(op, &payload.to_string(),
-        |path| read_library_file(files, path), |path, selected| project_library(files, path, selected))?;
+        |path| read_library_file(files, path), |path| open_library_file(files, path))?;
     serde_json::from_str(&raw).map_err(|e| {
         CommandError::new(
             ErrorCode::InternalError,

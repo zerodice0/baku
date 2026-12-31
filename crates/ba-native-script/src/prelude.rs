@@ -1,4 +1,12 @@
-use psychoscript::{CompiledModule, Diagnostic, Limits, Runtime};
+use psychoscript::{CompiledModule, Diagnostic, HostFunction, Limits, Runtime, Val};
+
+/// The shared mathutils prelude runs in both the standalone and daemon VM.
+pub fn mathutils_storage_binding() -> (&'static str, HostFunction) {
+    let storage = HostFunction::direct(|cx, args| {
+        Ok(cx.small_f32_array(args.get(0)).unwrap_or_else(Val::undefined))
+    });
+    ("__vectorStorage", storage)
+}
 
 // List the public namespaces without traversing dynamic RNA data or a scene.
 #[cfg_attr(not(test), allow(dead_code))]

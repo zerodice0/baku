@@ -9,7 +9,6 @@ publish = false
 crate-type = ["staticlib"]
 
 [dependencies]
-ba-iroh-transport = { path = "../ba-iroh-transport" }
 libloading = "0.8"
 
 [target.'cfg(unix)'.dependencies]

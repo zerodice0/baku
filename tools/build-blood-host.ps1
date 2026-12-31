@@ -96,20 +96,18 @@ if (-not $SkipRust) {
         Stop-HostBuild "cargo build -p ba-host-bridge failed (exit $LASTEXITCODE)"
     }
 
-    Write-Output "[build-blood-host] building ba-iroh-transport and ba-cli-bootstrap (release, jobs=$($env:CARGO_BUILD_JOBS))"
-    & cargo @cargoArgs -p ba-iroh-transport -p ba-cli-bootstrap
+    Write-Output "[build-blood-host] building ba-cli-bootstrap (release, jobs=$($env:CARGO_BUILD_JOBS))"
+    & cargo @cargoArgs -p ba-cli-bootstrap
     if ($LASTEXITCODE -ne 0) {
-        Stop-HostBuild "cargo build for the Blood host static libraries failed (exit $LASTEXITCODE)"
+        Stop-HostBuild "cargo build -p ba-cli-bootstrap failed (exit $LASTEXITCODE)"
     }
 }
 
 $releaseDir = [IO.Path]::Combine($targetDir, 'release')
 if (-not $SkipBlood) {
-    foreach ($archive in @('ba_iroh.lib', 'ba_cli_bootstrap.lib')) {
-        $archivePath = [IO.Path]::Combine($releaseDir, $archive)
-        if (-not (Test-Path -LiteralPath $archivePath -PathType Leaf)) {
-            Stop-HostBuild "missing built static library: $archivePath"
-        }
+    $archivePath = [IO.Path]::Combine($releaseDir, 'ba_cli_bootstrap.lib')
+    if (-not (Test-Path -LiteralPath $archivePath -PathType Leaf)) {
+        Stop-HostBuild "missing built static library: $archivePath"
     }
 }
 

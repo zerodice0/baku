@@ -3165,10 +3165,6 @@ fn vector<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'a>> 
     cx.forward(make, Val::undefined(), args)
 }
 
-fn vector_storage<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'a>> {
-    Ok(cx.small_f32_array(args.get(0)).unwrap_or_else(Val::undefined))
-}
-
 fn snapshot_data<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'a>> {
     let Some(value) = cx.fixed_data_property(args.get(0), args.get(1)) else {
         return Ok(Val::undefined());
@@ -3703,7 +3699,6 @@ pub(super) fn functions() -> HostValue {
         ("gget", global_get),
         ("gset", global_set),
         ("Vector", vector),
-        ("vectorStorage", vector_storage),
         ("snapshotData", snapshot_data),
         ("snapshotIteratorNext", snapshot_iterator_next),
         ("obname", object_name),
