@@ -13,6 +13,9 @@ use std::path::Path;
 /// (command, param, why the handler's code does not name it).
 /// Job options (background, job_name), which every spec lists, are the daemon's.
 const HANDLED_ELSEWHERE: &[(&str, &str, &str)] = &[
+    ("anim.fullbody_ik", "balance", "ba_anim::FullBodyIkRequest deserializes the forwarded params"),
+    ("anim.fullbody_ik", "drag", "ba_anim::FullBodyIkRequest deserializes the forwarded params"),
+    ("anim.fullbody_ik", "pins", "ba_anim::FullBodyIkRequest deserializes the forwarded params"),
     (
         "session.reset",
         "clear_snapshots",

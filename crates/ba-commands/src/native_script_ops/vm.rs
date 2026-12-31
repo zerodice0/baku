@@ -322,8 +322,12 @@ fn repair_hint(first: &str) -> Option<String> {
         msg if msg.starts_with("Scene.render.engine:") => {
             "Use 'CYCLES', 'BLENDER_EEVEE' or 'BLENDER_WORKBENCH' for the render engine."
         }
-        msg if msg.starts_with("bpy.ops.") && msg.contains(": Unknown operator argument '") => {
-            let (op, _) = msg.strip_prefix("bpy.ops.")?.split_once(": Unknown operator argument '")?;
+        msg if msg.starts_with("TypeError: bpy.ops.") || msg.starts_with("bpy.ops.") => {
+            let (op, _) = msg
+                .strip_prefix("TypeError: ")
+                .unwrap_or(msg)
+                .strip_prefix("bpy.ops.")?
+                .split_once(": Unknown operator argument '")?;
             return Some(format!(
                 "Check this operator's parameters: await ba.schema.describe({{id:'{op}', kind:'operator'}})."
             ));

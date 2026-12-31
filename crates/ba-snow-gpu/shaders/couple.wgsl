@@ -200,6 +200,7 @@ fn hash_u32(x_in: u32) -> u32 {
 @group(0) @binding(36) var<storage, read> liq_obs_sdf: array<vec4<f32>>;
 @group(0) @binding(37) var<storage, read_write> dead_slots: array<u32>;
 @group(0) @binding(38) var<storage, read_write> dead_meta: array<atomic<u32>>;
+@group(0) @binding(39) var<storage, read_write> melt_columns: array<f32>;
 
 // ============================================================================
 // 0. GPU-only initialization of persistent pore-space grid
@@ -1337,6 +1338,26 @@ fn commit_meltwater(
   let q_new = m_old * ps.y * c_liq + q_refund;
   let t_new = select(0.0, clamp(q_new / max(m_new * c_liq, 1e-12), -60.0, 120.0), m_new > 1e-12);
   pore_out[flat] = vec4<f32>(m_new, t_new, ps.z, ps.w);
+}
+
+// Export depth is actual mass lost to heat, not deformation or melt budget.
+// Integrate through each column, including cells with no surviving snow mesh.
+@compute @workgroup_size(64)
+fn accumulate_melt_columns(
+  @builtin(global_invocation_id) gid: vec3<u32>,
+  @builtin(num_workgroups) nwg: vec3<u32>,
+) {
+  let column = gid.x + gid.y * (nwg.x * 64u);
+  let stride = cparams.overlap_size.x * cparams.overlap_size.y;
+  if (column >= stride) { return; }
+  var melted_q = 0.0;
+  for (var z = 0u; z < cparams.overlap_size.z; z++) {
+    melted_q += f32(atomicLoad(&melt_actual[column + stride * z]));
+  }
+  if (melted_q > 0.0) {
+    let dx = cparams.liq_min_dx.w;
+    melt_columns[column] += melted_q * cparams.phys.x / (cparams.sub.z * dx * dx);
+  }
 }
 
 // ============================================================================

@@ -1574,7 +1574,7 @@ pub fn expand_inputs(raw_inputs: &[String]) -> Result<Vec<PathBuf>, CommandError
     }
 
     if resolved.is_empty() {
-        return Err(validation_err(
+        return Err(not_found_err(
             "no matching .blend, .glb, .gltf, .obj, .stl, or .fbx assets found for given inputs",
         ));
     }

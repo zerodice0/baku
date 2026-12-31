@@ -119,6 +119,7 @@ const __VB = {
   indexOf(v) { return this.toArray().indexOf(v); },
 };
 const __EORDERS = ["XYZ", "XZY", "YXZ", "YZX", "ZXY", "ZYX"];
+const __EULER_ORDERS = new WeakMap();
 function __vmath(p, len, sub) {
   const def = (name, fn) => Object.defineProperty(p, name, { configurable: true, value: fn });
   const write = function (self, v, count) { const a = []; for (let i = 0; i < count; i++) { a.push(v[i]); } if (self.__set !== undefined) { self.__set(a); return; } __host.set(self.__o, self.__k, a); };
@@ -143,8 +144,20 @@ function __vmath(p, len, sub) {
     Object.defineProperty(p, "length_squared", { configurable: true, get() { const a = this.toArray(); let s = 0; for (let i = 0; i < a.length; i++) { s += a[i] * a[i]; } return Math.fround(s); } });
   }
   if (sub === "u") {
-    const mode = function (self) { const m = __host.get(self.__o, "rotation_mode"); return __EORDERS.indexOf(m) >= 0 ? m : undefined; };
-    Object.defineProperty(p, "order", { configurable: true, get() { return mode(this) || "XYZ"; }, set(o) { if (__EORDERS.indexOf(o) < 0) { throw new Error("euler.order: invalid euler order '" + o + "'"); } __host.set(this.__o, "rotation_mode", o); } });
+    const followsMode = self => self.__o !== undefined &&
+      __EORDERS.includes(__host.get(self.__o, "rotation_mode"));
+    Object.defineProperty(p, "order", { configurable: true, get() {
+      const mode = this.__o === undefined ? undefined : __host.get(this.__o, "rotation_mode");
+      if (__EORDERS.includes(mode)) {
+        __EULER_ORDERS.set(this, mode);
+        return mode;
+      }
+      return __EULER_ORDERS.get(this) ?? "XYZ";
+    }, set(o) {
+      if (!__EORDERS.includes(o)) throw new Error("euler.order: invalid euler order '" + o + "'");
+      if (followsMode(this)) __host.set(this.__o, "rotation_mode", o);
+      __EULER_ORDERS.set(this, o);
+    } });
     def("copy", function () { return __Euler(this.toArray(), this.order); });
     def("to_matrix", function () { return __Euler(this.toArray(), this.order).to_matrix(); });
     def("to_quaternion", function () { return __Euler(this.toArray(), this.order).to_quaternion(); });
@@ -277,6 +290,9 @@ function __sub(h, prefix, type, sdna) {
   if (cycle !== undefined) {
     __adRna(sub_proto, cycle);
     __method(sub_proto, "toString", () => "<" + cycle + ">");
+    __method(sub_proto, "get", function (key, fallback = null) {
+      return __host.acycles(h, prefix, String(key), undefined, "raw") ?? fallback;
+    });
   }
   if (cycle !== undefined) __adSystemProperties(sub_proto, h, null, prefix);
   __method(sub_proto, "path_from_id", function (k) {
@@ -1784,6 +1800,11 @@ for (const [name, value] of Object.entries({
   Object.defineProperty(__app, name, {value, enumerable: true});
 }
 Object.defineProperty(__app, "background", {get: () => __host.apidata("background"), enumerable: true});
+Object.defineProperty(__app, "debug_value", {
+  get: () => __host.apidata("debug_value"),
+  set: value => __host.apidata("debug_value", value),
+  enumerable: true,
+});
 Object.defineProperty(__app, "tempdir", {get: () => __host.tempdir(), enumerable: true});
 Object.freeze(__app);
 const __typeSchema = new Map();

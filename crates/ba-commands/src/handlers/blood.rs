@@ -1687,7 +1687,16 @@ fn run_inner(
                 }
             },
         };
-        let req_device = post.get("device").and_then(Value::as_str).unwrap_or("CPU");
+        let views = post.get("views").and_then(Value::as_object);
+        let req_device = match post.get("device") {
+            Some(value) if views.is_some() => value.as_str().ok_or_else(|| {
+                CommandError::new(
+                    ErrorCode::ValidationError,
+                    format!("invalid post_render.device {value}; expected a device name"),
+                )
+            })?,
+            value => value.and_then(Value::as_str).unwrap_or("CPU"),
+        };
         let resolved_device = if preview_preset.is_some() {
             let upper = req_device.trim().to_ascii_uppercase();
             match upper.as_str() {
@@ -1714,8 +1723,14 @@ fn run_inner(
                 }
             }
         } else {
-            ba_ffi::normalize_render_device(req_device)
-                .map_err(|m| CommandError::new(ErrorCode::ValidationError, m))?
+            ba_ffi::normalize_render_device(req_device).map_err(|m| {
+                let message = if views.is_some() {
+                    format!("{m}: {req_device:?}")
+                } else {
+                    m
+                };
+                CommandError::new(ErrorCode::ValidationError, message)
+            })?
         };
         let default_frame = ctx.engine.frame().max(0) as u32;
         let engine = &mut *ctx.engine;
@@ -1749,11 +1764,28 @@ fn run_inner(
                 cwd.clone(),
                 Some(&mut hook),
                 || -> Result<(), CommandError> {
-                    if let Some(views) = post.get("views").and_then(Value::as_object) {
-                        let preset = views
-                            .get("preset")
-                            .and_then(Value::as_str)
-                            .unwrap_or("four_angles");
+                    if let Some(views) = views {
+                        let preset = match views.get("preset") {
+                            None => "four_angles",
+                            Some(value) => value.as_str().ok_or_else(|| {
+                                CommandError::new(
+                                    ErrorCode::ValidationError,
+                                    format!("invalid views preset {value}; expected a preset name"),
+                                )
+                            })?,
+                        };
+                        let view_count_arg = |key, default| match views.get(key) {
+                            None => Ok(default),
+                            Some(value) => value
+                                .as_u64()
+                                .and_then(|n| u32::try_from(n).ok())
+                                .ok_or_else(|| {
+                                    CommandError::new(
+                                        ErrorCode::ValidationError,
+                                        format!("invalid views {key} {value}; expected a u32"),
+                                    )
+                                }),
+                        };
                         let out_path = PathBuf::from(
                             views
                                 .get("path")
@@ -1766,8 +1798,7 @@ fn run_inner(
                             views.get("height").and_then(Value::as_u64).unwrap_or(480) as u32;
                         let samples =
                             views.get("samples").and_then(Value::as_u64).unwrap_or(32) as u32;
-                        let columns =
-                            views.get("columns").and_then(Value::as_u64).unwrap_or(0) as u32;
+                        let columns = view_count_arg("columns", 0)?;
                         let frame = views
                             .get("frame")
                             .and_then(Value::as_u64)
@@ -1776,7 +1807,7 @@ fn run_inner(
                             .get("rulers")
                             .and_then(Value::as_bool)
                             .unwrap_or(false);
-                        let steps = views.get("steps").and_then(Value::as_u64).unwrap_or(12) as u32;
+                        let steps = view_count_arg("steps", 12)?;
                         let targets: Vec<String> = views
                             .get("targets")
                             .and_then(Value::as_array)
@@ -1810,8 +1841,9 @@ fn run_inner(
                             .as_ref()
                             .map_or((width * 2, height * 2), |s| (s.width, s.height));
                         let tiles = match preset {
-                            "four_angles" => 4,
+                            "ortho3" => 3,
                             "six_angles" => 6,
+                            "orbit" => steps.max(8),
                             "turntable" => steps,
                             _ => 4,
                         };

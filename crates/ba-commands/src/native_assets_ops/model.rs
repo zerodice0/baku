@@ -839,10 +839,18 @@ pub fn matrix(t: &[f32; 12]) -> Mat4 {
     ])
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct BoneKeys {
+    /// Sample indices corresponding to the authored keys rather than the bake grid.
+    pub samples: Vec<usize>,
+    pub step: bool,
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(super) struct GltfData {
     pub cubic_bone_locations: std::collections::BTreeMap<(usize, usize, usize), Vec<(f32, [[f32; 3]; 3])>>,
     pub bone_channels: std::collections::HashMap<(usize, usize, usize), [bool; 3]>,
+    pub bone_keys: std::collections::HashMap<(usize, usize, usize), [Option<BoneKeys>; 3]>,
     pub node_extras: std::collections::HashMap<Target, serde_json::Map<String, serde_json::Value>>,
     pub mesh_extras: std::collections::HashMap<usize, serde_json::Map<String, serde_json::Value>>,
     pub material_extras: std::collections::HashMap<usize, serde_json::Map<String, serde_json::Value>>,
@@ -860,7 +868,7 @@ pub struct Model {
     pub cameras: Vec<Camera>,
     pub lights: Vec<Light>,
     pub skins: Vec<Skin>,
-    /// Written models only: the armatures that deform the meshes.
+    /// Written models only: armatures and their bind and pose data.
     pub rigs: Vec<Rig>,
     /// The first and last whole frame the rigs and shape keys are sampled at.
     pub rig_frames: Option<(i32, i32)>,

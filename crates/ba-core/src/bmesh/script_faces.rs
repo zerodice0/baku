@@ -216,7 +216,7 @@ impl Mesh {
             self.triangulate(&serde_json::json!({"quad_method":"BEAUTY","ngon_method":"BEAUTY"}),
                 &(n..self.faces.len()).collect())?;
         }
-        if !self.faces.is_empty(){self.orient_islands(&(0..self.faces.len()).collect(),false)?;}
+        if !self.faces.is_empty(){self.orient(&(0..self.faces.len()).collect())?;}
         Ok(())
     }
 
@@ -333,7 +333,7 @@ impl Mesh {
             std::mem::swap(&mut queue, &mut next);
         }
         let unassigned: BTreeSet<_> = tagged.into_iter().enumerate().filter_map(|(i, t)| t.then_some(first+i)).collect();
-        if !unassigned.is_empty() { self.orient_islands(&unassigned, false)?; }
+        if !unassigned.is_empty() { self.orient(&unassigned)?; }
         Ok(())
     }
 

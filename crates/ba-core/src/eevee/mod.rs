@@ -19,6 +19,7 @@ pub(crate) mod probe;
 mod program;
 mod refraction;
 mod shadows;
+mod pointcloud;
 mod splat;
 mod taa;
 pub(crate) mod timings;
@@ -431,12 +432,15 @@ pub(crate) fn manual_texture_space(sidecar: &crate::blend_bridge::BlendSidecar) 
     })
 }
 
-fn shader_coordinates(snapshot: &Snapshot, sidecar: &crate::blend_bridge::BlendSidecar, groups: &[u32], dynamic: &[Option<usize>])
+fn shader_coordinates(snapshot: &Snapshot, sidecar: &crate::blend_bridge::BlendSidecar, groups: &[u32], dynamic: &[Option<usize>],
+    points: Option<&pointcloud::Clouds<'_>>,
+)
     -> std::collections::HashMap<u32,program::Coordinates>
 {
     let requested: rustc_hash::FxHashSet<_> = groups.iter().zip(dynamic).filter_map(|(&group,slot)| slot.map(|_| group)).collect();
     if requested.is_empty() { return std::collections::HashMap::new(); }
     let manual: rustc_hash::FxHashMap<_,_> = manual_texture_space(sidecar).collect();
+    let point_bounds: rustc_hash::FxHashMap<_,_> = points.into_iter().flat_map(pointcloud::Clouds::bounds).collect();
     let objects: rustc_hash::FxHashMap<_,_> = sidecar.blend().ids("OB").map(|object| {
         // `BLI_hash_string`, mixed as the draw manager seeds `Object Info > Random`.
         let name = object.id_name().bytes().skip(2).fold(0u32,|hash,c| hash.wrapping_mul(37).wrapping_add(u32::from(c)));
@@ -452,6 +456,7 @@ fn shader_coordinates(snapshot: &Snapshot, sidecar: &crate::blend_bridge::BlendS
             Vec4::new(t[2],t[6],t[10],0.), Vec4::new(t[3],t[7],t[11],1.));
         let inverse = if matrix.determinant().abs() > 1e-30 { matrix.inverse() } else { Mat4::ZERO };
         let (origin,half_extent) = manual.get(&entity.id).copied()
+            .or_else(|| point_bounds.get(&group).copied())
             .or_else(|| generated_bounds(snapshot,entity.geometry))?;
         let info = objects.get(&entity.id).copied().unwrap_or_default();
         Some((group,program::Coordinates::new(inverse,origin,half_extent).with_object(info).with_group(group)))
@@ -480,7 +485,7 @@ pub(crate) fn displace_realtime_mesh(mesh: &mut Mesh, normals: &mut [[Vec3;3]], 
         Ok(index)
     }).collect::<Result<Vec<_>>>()?;
     if programs.is_empty() { return Ok(false); }
-    let coords = shader_coordinates(snapshot,sidecar,groups,&assignments);
+    let coords = shader_coordinates(snapshot,sidecar,groups,&assignments,None);
     let mut scratch = program::Scratch::default();
     let mut vertices = rustc_hash::FxHashMap::default();
     for (face,normals) in mesh.faces.iter_mut().zip(normals) {
@@ -706,7 +711,18 @@ pub(crate) fn render_sampled(
     let [width, height] = options.size;
     let count = width.checked_mul(height).ok_or_else(|| anyhow::anyhow!("frame dimensions overflow"))?;
     let workbench = options.workbench.is_some();
-    let mut splats = splat::Pass::new(snapshot,sidecar,workbench)?;
+    let mut ordinary = Vec::new();
+    let mut splats = splat::Pass::new(snapshot,sidecar,workbench,&mut ordinary)?;
+    let clouds = pointcloud::Clouds::new(snapshot,sidecar,material_ids.len(),ordinary);
+    let point_clouds = (!clouds.is_empty()).then_some(&clouds);
+    let bindings = point_clouds.map(|clouds| {
+        let mut ids = material_ids.to_vec();
+        let mut groups = options.groups.to_vec();
+        for (id,group) in clouds.slots() { ids.push(id); groups.push(group); }
+        (ids,groups)
+    });
+    let material_ids = bindings.as_ref().map_or(material_ids,|(ids,_)| ids);
+    let options = Options { groups:bindings.as_ref().map_or(options.groups,|(_,groups)| groups), ..options };
     let slots = (!workbench).then(|| shaders(snapshot,material_ids)).transpose()?;
     let materials = slots.as_ref().map_or(workbench_materials,|slots| slots.materials.as_slice());
     let dynamic = slots.as_ref().map_or(&[][..],|slots| slots.dynamic.as_slice());
@@ -739,7 +755,7 @@ pub(crate) fn render_sampled(
                 || bumps.get(slot).is_some_and(Option::is_some) || shading.get(slot).is_some_and(Option::is_some)).then_some(0))
         }).collect::<Vec<_>>()
     });
-    let coords = shader_coordinates(snapshot,sidecar,options.groups,requested_coords.as_deref().unwrap_or(dynamic));
+    let coords = shader_coordinates(snapshot,sidecar,options.groups,requested_coords.as_deref().unwrap_or(dynamic),point_clouds);
     let uses_texture = options.textures.enabled();
     let uses_color = !options.vertex_colors.is_empty();
     let probe_setup = timings.phase(Phase::Probe);
@@ -759,7 +775,9 @@ pub(crate) fn render_sampled(
         .chain(aov_programs.clone().map(Arc::as_ref));
     let attributes = active_programs().any(program::Program::uses_attributes)
         .then(|| attributes::Attributes::new(snapshot,options.face_sources));
-    let track_sources = attributes.is_some() && !options.face_sources.is_empty();
+    let track_mesh_sources = attributes.is_some() && !options.face_sources.is_empty();
+    let track_sources = track_mesh_sources || (point_clouds.is_some()
+        && (!programs.is_empty() || !aovs.is_empty() || shades_normals || options.motion.is_some()));
     let needs_derivatives = shades_normals || active_programs().any(|program| program.pixels);
     let needs_pixels = needs_derivatives || track_sources;
     let mut varyings = if uses_uv || uses_color { vec![Vec4::ZERO;count] } else { Vec::new() };
@@ -771,11 +789,12 @@ pub(crate) fn render_sampled(
         SurfaceRaster::for_workbench(mesh,camera,width,height,uses_uv,options.vertex_colors,options.normals,options.clipping,
             look.matcap.is_none().then_some(&face_forward))
     } else {
-        SurfaceRaster::new(mesh,camera,width,height,uses_uv,options.vertex_colors,options.normals,options.clipping,true,track_sources)
+        SurfaceRaster::new(mesh,camera,width,height,uses_uv,options.vertex_colors,options.normals,options.clipping,true,track_mesh_sources)
     };
     let base = build_raster(camera)?;
     drop(project);
     let motion = options.motion.map(|(neighbors,cameras)| motion::Motion::new(snapshot,neighbors,cameras,options.size)).transpose()?;
+    let point_motion = point_clouds.zip(options.motion).map(|(points,(neighbors,_))| pointcloud::Motion::new(points,neighbors));
     let sample_texture = |material,uv| options.textures.sample(material,uv);
     let map = uses_texture.then_some(&sample_texture as &(dyn Fn(u32,Vec4) -> Option<Vec4> + Sync));
     let (mut studio, mut probe) = options.workbench.and_then(|look| look.studio).unwrap_or((STUDIO, Vec3::ZERO));
@@ -897,8 +916,29 @@ pub(crate) fn render_sampled(
     let inverse_view = base.world_to_view().inverse();
     let stroke_hash_scale = options.hash_stroke_alpha.then(|| alpha_hash_scale(base.pixel_scale().min_element() / 0.1));
     let shadow_setup = timings.phase(Phase::ShadowsSetup);
+    let opaque_point_shadows: rustc_hash::FxHashSet<_> = if point_clouds.is_some() && mesh_peel {
+        let ids = sidecar.material_ids();
+        sidecar.blend().ids("MA").filter(|ma| ma.int("blend_flag") & (1 << 6) == 0)
+            .filter_map(|ma| ids.get(&*ma.id_name()).copied()).collect()
+    } else { Default::default() };
+    let point_shadow = |position: Vec3,normal: Vec3,slot: usize,index: usize| {
+        if opaque_point_shadows.contains(&material_ids[slot]) { return true; }
+        let mut material = materials[slot];
+        if let Some(program) = dynamic[slot].map(|i| &programs[i]).filter(|program| program.translucent()) {
+            let view = base.world_to_view();
+            let surface = Surface::raster_input(view.transform_point3(position),view.transform_vector3(normal),slot as u32,0.);
+            let pixel = program::Pixel { source:SurfaceSource { face:index as u32,weights:Vec3::ZERO },..Default::default() };
+            let frame = program::Frame { world:inverse_view, orthographic:matches!(camera.projection,Projection::Orthographic { .. }),
+                material_index:0.,vertex:false,attributes:attributes.as_ref(),point_attributes:None,point_clouds,lighting:None };
+            pointcloud::SHADOW_SCRATCH.with_borrow_mut(|scratch| {
+                program.run(scratch,&[surface],&[Vec4::ZERO],&[pixel],std::slice::from_mut(&mut material),
+                    frame,coords[&options.groups[slot]]);
+            });
+        }
+        pointcloud::shadow_coverage(material.diffuse[3],position,index)
+    };
     let shadows = shadows::Shadows::new(mesh,options.capture,inverse_view,materials,shadow_sources,options.groups,&light_links,
-        (!workbench).then_some(snapshot))?;
+        (!workbench).then_some(snapshot),point_clouds.map(|points| (points,&point_shadow as &pointcloud::ShadowCoverage<'_>)))?;
     drop(shadow_setup);
     let volume_lighting = volume::Lighting { lights:&volume_lights,shadows:shadows.as_ref(),ambient:probe,
         world_extinction:medium.extinction(),self_shadow:options.volume_self_shadow };
@@ -951,7 +991,7 @@ pub(crate) fn render_sampled(
         && workbench_dof.is_none() && options.workbench.is_none_or(|look| !look.needs_groups());
     // A filter of finite reach cannot pull any foreground from outside this
     // rectangle. At a clipped edge the omitted samples are all background.
-    let bounds = (splats.is_empty() && panorama.is_none() && count >= 128*1024 && !has_volume && !sky_visible && !peel && behind.is_none()
+    let bounds = (splats.is_empty() && point_clouds.is_none() && panorama.is_none() && count >= 128*1024 && !has_volume && !sky_visible && !peel && behind.is_none()
         && motion_blur.is_none() && options.aperture.is_none() && workbench_dof.is_none()
         && (!taa.is_empty() || !film_filter.is_empty())).then(|| {
         let (min,max) = base.bounds();
@@ -980,6 +1020,7 @@ pub(crate) fn render_sampled(
     let device_shadows = gpu_frame.as_ref().is_some_and(gpu::Frame::shadows_on_device);
     let crop = crop.filter(|_| gpu_frame.is_some());
     if let Some(frame) = &mut gpu_frame
+        && point_clouds.is_none()
         && count >= 128*1024 && target_samples > 1 && options.aperture.is_none()
         && !needs_pixels && !uses_uv && !uses_color && !probe_lighting
         && options.passes.is_empty() && (!per_pixel_material || gpu_uniform)
@@ -1009,37 +1050,51 @@ pub(crate) fn render_sampled(
         shadow_rays:options.shadow_rays,sample:0,
     });
     let frame = program::Frame { world:inverse_view, orthographic:matches!(camera.projection, Projection::Orthographic { .. }),
-        material_index:0., vertex:false, attributes:attributes.as_ref(), point_attributes:None, lighting };
+        material_index:0., vertex:false, attributes:attributes.as_ref(), point_attributes:None, point_clouds, lighting };
     let captured_light = |scratch: &mut program::Scratch, geometry: &CaptureGeometry, reflector: &probe::Reflection, ray: &probe::CaptureRay| {
         let environment = if env_lighting { sky.indirect_radiance(ray.direction) } else { probe };
         let visible = |index: u32| reflector.contains(options.groups[mesh.faces[index as usize].material as usize]);
-        let Some(hit) = geometry.first_hit(ray,visible) else { return environment; };
-        let index = hit.triangle as usize;
-        let p = Vec3::from_array(hit.point.map(|p| p as f32));
-        let face = &mesh.faces[index];
-        let slot = face.material as usize;
-        let [a,b,c] = [0,1,2].map(|i| mesh.positions[face.corners[i].vertex]);
-        let (e,f,g) = (b-a,c-a,p-a);
-        let (ee,ff,ef,ge,gf) = (e.dot(e),f.dot(f),e.dot(f),g.dot(e),g.dot(f));
-        let denom = ee*ff-ef*ef;
-        let (u,v) = if denom.abs() > 1e-20 { ((ff*ge-ef*gf)/denom,(ee*gf-ef*ge)/denom) } else { (0.,0.) };
-        let w = 1.-u-v;
-        let geometric = Vec3::from_array(hit.normal.map(|p| p as f32));
-        let n = options.normals.get(index).filter(|n| face.smooth && !n.contains(&Vec3::ZERO))
-            .map_or(geometric,|n| (n[0]*w+n[1]*u+n[2]*v).normalize_or_zero());
+        let mesh_hit = geometry.first_hit(ray,visible);
+        let limit = mesh_hit.as_ref().map_or(ray.far,|hit| {
+            (Vec3::from_array(hit.point.map(|p| p as f32))-ray.origin).dot(ray.direction)
+        });
+        let point_hit = point_clouds.and_then(|points| {
+            let pass = if reflector.is_planar() { pointcloud::RayPass::Planar } else { pointcloud::RayPass::Cubemap };
+            points.ray(ray.origin,ray.direction,ray.near,limit,Some(ray.origin),camera.up,pass,
+                |_,group| reflector.contains(group),
+                |p,_,_,_| ray.clip.is_none_or(|plane| plane.dot(p.extend(1.)) >= 0.))
+        });
+        let (slot,p,n,uv,source) = if let Some(hit) = point_hit {
+            (hit.slot,ray.origin+ray.direction*hit.t,hit.normal,Vec2::ZERO,SurfaceSource { face:hit.point as u32,weights:Vec3::ZERO })
+        } else if let Some(hit) = mesh_hit {
+            let index = hit.triangle as usize;
+            let p = Vec3::from_array(hit.point.map(|p| p as f32));
+            let face = &mesh.faces[index];
+            let [a,b,c] = [0,1,2].map(|i| mesh.positions[face.corners[i].vertex]);
+            let (e,f,g) = (b-a,c-a,p-a);
+            let (ee,ff,ef,ge,gf) = (e.dot(e),f.dot(f),e.dot(f),g.dot(e),g.dot(f));
+            let denom = ee*ff-ef*ef;
+            let (u,v) = if denom.abs() > 1e-20 { ((ff*ge-ef*gf)/denom,(ee*gf-ef*ge)/denom) } else { (0.,0.) };
+            let w = 1.-u-v;
+            let geometric = Vec3::from_array(hit.normal.map(|p| p as f32));
+            let n = options.normals.get(index).filter(|n| face.smooth && !n.contains(&Vec3::ZERO))
+                .map_or(geometric,|n| (n[0]*w+n[1]*u+n[2]*v).normalize_or_zero());
+            let uv = face.corners[0].uv*w+face.corners[1].uv*u+face.corners[2].uv*v;
+            (face.material as usize,p,n,uv,SurfaceSource { face:index as u32,weights:Vec3::new(w,u,v) })
+        } else { return environment; };
         let n = if n.dot(ray.direction) > 0. { -n } else { n };
         let position = base.world_to_view().transform_point3(p);
         let normal = base.world_to_view().transform_vector3(n);
         let incident = base.world_to_view().transform_vector3(-ray.direction);
         let mut material = materials[slot];
         if let Some(program) = dynamic[slot].map(|index| &programs[index]) {
-            let uv = face.corners[0].uv*w+face.corners[1].uv*u+face.corners[2].uv*v;
-            let pixel = program::Pixel { source:SurfaceSource { face:index as u32,weights:Vec3::new(w,u,v) }, ..Default::default() };
+            let pixel = program::Pixel { source,..Default::default() };
             let camera_offset = base.world_to_view().transform_point3(ray.origin);
             let capture_frame = program::Frame { world:inverse_view*Mat4::from_translation(camera_offset),
                 orthographic:false,..frame };
-            program.run(scratch,&[Surface::shader_input((position-camera_offset).to_array(),normal.to_array())],&[uv.extend(0.).extend(0.)],
-                std::slice::from_ref(&pixel),std::slice::from_mut(&mut material),capture_frame,coords[&options.groups[slot]]);
+            let surface = Surface::raster_input(position-camera_offset,normal,slot as u32,0.);
+            program.run(scratch,&[surface],&[uv.extend(0.).extend(0.)],std::slice::from_ref(&pixel),
+                std::slice::from_mut(&mut material),capture_frame,coords[&options.groups[slot]]);
         }
         let mut radiance = rgb(material.emission)+probe*(rgb(material.diffuse)+rgb(material.specular));
         direct_light(&material,normal,incident,position,lights,&node_lights,&[],|index,diffuse,specular| {
@@ -1081,7 +1136,7 @@ pub(crate) fn render_sampled(
             samples.chunks_mut(TILE).enumerate().for_each(|tile| shade(&mut scratch,tile));
         }
     };
-    let velocity = |motion: &motion::Motion,i: usize,surface: &Surface,offset: Vec2| {
+    let velocity = |motion: &motion::Motion,i: usize,surface: &Surface,offset: Vec2, pixels: &[program::Pixel]| {
         let hit = surface.reverse_depth().is_finite();
         let (x,y) = (i%width,i/width);
         let (p,group,world) = if hit {
@@ -1091,6 +1146,11 @@ pub(crate) fn render_sampled(
             (Vec2::new(x as f32+0.5,y as f32+0.5)+offset,0,
                 inverse_view.transform_vector3(base.view_ray(x,y,offset).1))
         };
+        if hit && let (Some(points),Some(point_motion),Some(pixel)) = (point_clouds,point_motion.as_ref(),pixels.get(i))
+            && let Some((cloud,index)) = points.source(surface.material as usize,pixel.source)
+        {
+            return motion.sample_points(point_motion.positions(cloud,index,world),p,options.size);
+        }
         motion.sample(group,world,p,!hit,options.size)
     };
     let mut passes = crate::dom::render::RealtimePasses::new();
@@ -1200,7 +1260,7 @@ pub(crate) fn render_sampled(
                     if kind == "vector" {
                         // EEVEE leaves the vector pass empty while motion blur is on.
                         let Some(motion) = motion.as_ref().filter(|_| options.shutter.is_none()) else { return [0.;4]; };
-                        return velocity(motion,i,surface,Vec2::ZERO);
+                        return velocity(motion,i,surface,Vec2::ZERO,pixels);
                     }
                     if kind == "mist" {
                         let [start,range,exponent] = options.mist;
@@ -1525,8 +1585,16 @@ pub(crate) fn render_sampled(
             let (origin,ray) = view_ray(index);
             options.object_media.integrate(medium,origin,ray,inverse_view,range,&volume_lighting,options.volume_samples,volume_jitter)
         };
-        let sample = |output: &mut Vec<Surface>, varying: &mut [Vec4], limits: &[f32], sources: &mut [SurfaceSource]| {
-            raster.sample_filtered(offset,output,varying,limits,map,&[],sources);
+        let sample = |output: &mut Vec<Surface>, varying: &mut [Vec4], limits: &[f32], sources: &mut [SurfaceSource], excluded: &[bool]| {
+            if track_mesh_sources {
+                raster.sample_filtered(offset,output,varying,limits,map,excluded,sources);
+            } else {
+                sources.fill(SurfaceSource::default());
+                raster.sample_filtered(offset,output,varying,limits,map,excluded,&mut []);
+            }
+            if let Some(points) = point_clouds {
+                points.paint(raster,sampled_camera,[width,height],offset,options.clipping,output,varying,limits,excluded,sources);
+            }
             if delta != Vec3::ZERO {
                 for hit in output {
                     if hit.normal != [0.;3] { hit.view = (Vec3::from_array(hit.view)+delta).to_array(); }
@@ -1536,7 +1604,7 @@ pub(crate) fn render_sampled(
         {
             let _phase = timings.phase(Phase::Raster);
             if let Some(crop) = crop { raster.sample_region(offset,crop.min,crop.max,&mut samples); }
-            else { sample(&mut samples,&mut varyings,&[],&mut sources); }
+            else { sample(&mut samples,&mut varyings,&[],&mut sources,&[]); }
         }
         let pixels = if needs_pixels { screen_pixels(raster,offset,&samples,&varyings,[width,height],needs_derivatives,&sources) } else { Vec::new() };
         if let (Some(crypto),Some(filter)) = (&mut crypto,filter) { crypto.add(&samples,filter,width); }
@@ -1549,12 +1617,7 @@ pub(crate) fn render_sampled(
         let back = if let (Some((surfaces,uv,colors,hiz,shadow)),Some(screen)) = (&mut behind,screen)
             && samples.iter().any(|hit| hit.normal != [0.;3] && refraction_layer[hit.material as usize])
         {
-            raster.sample_filtered(offset,surfaces,uv,&[],map,&refraction_layer,&mut sources);
-            if delta != Vec3::ZERO {
-                for hit in surfaces.iter_mut() {
-                    if hit.normal != [0.;3] { hit.view = (Vec3::from_array(hit.view)+delta).to_array(); }
-                }
-            }
+            sample(surfaces,uv,&[],&mut sources,&refraction_layer);
             hiz.sync(surfaces,[width,height],screen::Depth::new(screen));
             let pixels = if needs_pixels { screen_pixels(raster,offset,surfaces,uv,[width,height],needs_derivatives,&sources) } else { Vec::new() };
             if let Some(shadows) = &shadows {
@@ -1701,7 +1764,7 @@ pub(crate) fn render_sampled(
                 let mut remaining = fold(&samples,&layer,&mut temp,&mut before,&mut weights);
                 while remaining {
                     ensure!(!cancel(),"The render was cancelled");
-                    sample(&mut deeper,&mut varyings,&before,&mut sources);
+                    sample(&mut deeper,&mut varyings,&before,&mut sources,&[]);
                     if deeper.iter().all(|hit| !hit.reverse_depth().is_finite()) {
                         // Transparent mesh layers may end before the nearest
                         // covered Gaussian; fold that final depth event too.
@@ -1777,7 +1840,7 @@ pub(crate) fn render_sampled(
             }
             if let Some((motion,scale,blur)) = &mut motion_blur {
                 blur.apply(&mut temp,&samples,[width,height],*scale,camera.far,first_sample+i,
-                    |index,surface| velocity(motion,index,surface,offset));
+                    |index,surface| velocity(motion,index,surface,offset,&pixels));
             }
             let _phase = timings.phase(Phase::Filter);
             if let Some(sink) = panorama.as_deref_mut() {

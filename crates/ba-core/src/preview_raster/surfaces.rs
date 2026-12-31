@@ -19,6 +19,10 @@ impl Surface {
         Self { view:position,normal,..Self::EMPTY }
     }
 
+    pub(crate) fn raster_input(position: Vec3, normal: Vec3, material: u32, depth: f32) -> Self {
+        Self { view:position.to_array(),normal:normal.to_array(),material,depth }
+    }
+
     pub fn reverse_depth(&self) -> f32 { self.depth }
 
     pub fn axial_depth(&self) -> f32 {

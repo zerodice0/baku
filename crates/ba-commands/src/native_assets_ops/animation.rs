@@ -225,19 +225,22 @@ impl Writer<'_> {
         }
         let mut rig_nodes = Vec::with_capacity(deform.rigs.len());
         for (rig_index,rig) in deform.rigs.iter().enumerate() {
+            let loose = deform.is_loose(rig_index);
+            let world = axes * rig.world.as_dmat4();
+            // Unbound armatures retain their object basis. Their inverse binds
+            // describe each joint relative to that skeleton, not a mesh's world bind.
+            let armature_world = if loose { world * axes.transpose() } else { world };
             let bind = rig
                 .joints
                 .iter()
                 .flat_map(|b| {
-                    (axes * b.rest.as_dmat4())
-                        .inverse()
-                        .as_mat4()
-                        .to_cols_array()
+                    let inverse = (axes * b.rest.as_dmat4()).inverse();
+                    let inverse = if loose { inverse * armature_world } else { inverse };
+                    inverse.as_mat4().to_cols_array()
                 })
                 .collect::<Vec<_>>();
             let ibm = self.accessor(&bind, "MAT4", false);
-            let (mut armature, written_world) =
-                pose_node(&rig.name, axes * rig.world.as_dmat4(), warnings);
+            let (mut armature, written_world) = pose_node(&rig.name, armature_world, warnings);
             if let Some(extras)=deform.armature_extras.get(&rig_index) {
                 armature["extras"]=extras.clone();
             }
@@ -470,11 +473,15 @@ fn append_take(
                 tracks.camera_fov(camera, &values);
             }
         }
-        for (rig, &index) in deform.rigs.iter().zip(rig_nodes) {
+        for (rig_index, (rig, &index)) in deform.rigs.iter().zip(rig_nodes).enumerate() {
+            let loose = deform.is_loose(rig_index);
             tracks.transform(
                 index,
                 &rig.name,
-                rig.frames.iter().map(|w| axes * w.as_dmat4()),
+                rig.frames.iter().map(|w| {
+                    let world = axes * w.as_dmat4();
+                    if loose { world * axes.transpose() } else { world }
+                }),
                 warnings,
             );
             for (j, joint) in rig.joints.iter().enumerate() {
@@ -485,7 +492,8 @@ fn append_take(
                         .iter()
                         .zip(parents)
                         .map(|(world, parent): (&Mat4, &Mat4)| {
-                            parent.as_dmat4().inverse() * world.as_dmat4()
+                            let local = parent.as_dmat4().inverse() * world.as_dmat4();
+                            if loose && joint.parent.is_none() { axes * local } else { local }
                         });
                 tracks.transform(index + 1 + j, &joint.name, local, warnings);
             }

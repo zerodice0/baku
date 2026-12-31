@@ -952,10 +952,18 @@ fn mesh_distance(p: vec3<f32>, root: u32) -> vec4<f32> {
 }
 
 
+// A two-sided sheet needs a solid band even when it lies between grid
+// centres. The half-diagonal covers every cell touched by its triangles.
+fn mesh_boundary(sd: vec4<f32>, flags: u32) -> vec4<f32> {
+  if ((flags & 4u) == 0u) { return sd; }
+  return vec4<f32>(select(sd.xyz, -sd.xyz, sd.w < 0.0),
+                   abs(sd.w) - 0.8660254 * params.domain_min_dx.w);
+}
+
 fn mesh_sdf(prim: GpuColliderPrim, p: vec3<f32>) -> vec4<f32> {
   let q = prim.rotation;
   let local = prim.pivot.xyz + rotate(vec4<f32>(-q.xyz, q.w), p - prim.pivot.xyz - prim.translation.xyz);
-  let sd = mesh_distance(local, prim.kind_flags.z);
+  let sd = mesh_boundary(mesh_distance(local, prim.kind_flags.z), prim.kind_flags.y);
   return vec4<f32>(rotate(q, sd.xyz), sd.w);
 }
 
@@ -1045,7 +1053,8 @@ fn deform_mesh_query(prim: GpuColliderPrim, p: vec3<f32>) -> DeformHit {
   let outside = deform_box_delta(p, root, alpha);
   let band = 4.0 * params.domain_min_dx.w;
   if (dot(outside, outside) > band * band) {
-    return DeformHit(vec4<f32>(normalize(outside), length(outside)), vec3<f32>(0.0));
+    let sd = mesh_boundary(vec4<f32>(normalize(outside), length(outside)), prim.kind_flags.y);
+    return DeformHit(sd, vec3<f32>(0.0));
   }
   var uk = root;
   loop {
@@ -1147,7 +1156,7 @@ fn deform_mesh_query(prim: GpuColliderPrim, p: vec3<f32>) -> DeformHit {
   let vb = (b1 - b0) * inv_dt;
   let vc = (c1 - c0) * inv_dt;
   let vel = closest.bary.x * va + closest.bary.y * vb + closest.bary.z * vc;
-  return DeformHit(vec4<f32>(normal, side * dist), vel);
+  return DeformHit(mesh_boundary(vec4<f32>(normal, side * dist), prim.kind_flags.y), vel);
 }
 
 // The existing half-cell grid march handles travel through the moving

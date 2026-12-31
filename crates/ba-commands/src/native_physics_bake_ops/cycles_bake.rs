@@ -3882,6 +3882,9 @@ mod tests {
         let base = std::fs::canonicalize(root.path()).unwrap();
         let mut engine = testing::factory();
         let mut host = TestHost::new(&base, Some(worker));
+        let specs = ba_spec::SpecRegistry::load_all();
+        let spec = specs.get("bake.cycles").unwrap();
+        let output_schema = ba_mcp::tools::output_schema(spec);
         for (path, pass) in [("combined.png", "COMBINED"), ("ao.exr", "AO")] {
             let params = json!({
                 "object": "Cube", "path": path, "type": pass, "resolution": 32, "samples": 1,
@@ -3890,6 +3893,9 @@ mod tests {
             let result = run(&mut engine, &mut host, &params).unwrap();
             let problems = ba_spec::validate_params(&result, &result_schema());
             assert!(problems.is_empty(), "{problems:?}\n{result:#}");
+            let structured = &ba_mcp::result::tool_result(spec, &result)["structuredContent"];
+            let problems = ba_spec::validate_params(structured, &output_schema);
+            assert!(problems.is_empty(), "{problems:?}\n{structured:#}");
             assert!(result["texels"].as_u64().unwrap() > 0);
             let image = image::open(base.join(path)).unwrap();
             assert_eq!((image.width(), image.height()), (32, 32));

@@ -487,6 +487,20 @@ fn holding_frame(engine: &NativeEngine, first: i64) -> Option<i64> {
     (first > scene::frame_range(engine).0).then_some(first - 1)
 }
 
+fn kept_cache(request: &PhysicsRequest, owners: &[String], solver: &str) -> Value {
+    json!({
+        "count": 0,
+        "baked": [],
+        "skipped": [{"object": owners[0], "kind": "RIGIDBODY", "reason": "already_baked"}],
+        "errors": [],
+        "frame_start": request.frame_start,
+        "frame_end": request.frame_end,
+        "frame_step": request.frame_step,
+        "total_frames": 0,
+        "solver": solver,
+    })
+}
+
 /// Solve the rigid-body world on the GPU and key `keyed_objects` from the result.
 pub(crate) fn run(
     ctx: &mut NativeContext<'_>,
@@ -502,11 +516,7 @@ pub(crate) fn run(
         )
     })?;
     if !request.overwrite && world.baked {
-        return Err(unsupported(
-            "The rigid-body cache is already baked",
-            "Set overwrite: true to replace it.",
-            json!({"already_baked": true}),
-        ));
+        return Ok(kept_cache(request, &world_objects(ctx.engine), "GPU"));
     }
     let constraint_hint = "Remove rigid-body constraints before a GPU rigid bake.";
     let constraints = members(ctx.engine, world.constraints)?.len();

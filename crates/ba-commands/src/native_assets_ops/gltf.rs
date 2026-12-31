@@ -3,7 +3,7 @@
 use super::{
     ktx2,
     model::{
-        ArmatureMotion, BoneMotion, Camera, Joint, Light, LightKind, Material, Mesh, Model,
+        ArmatureMotion, BoneKeys, BoneMotion, Camera, Joint, Light, LightKind, Material, Mesh, Model,
         MorphMotion, MorphTarget, Motion, Projection, Skin, Target, Texture, UvTransform,
         VariantMapping, rows,
         take_frames, y_up_to_z_up,
@@ -388,6 +388,12 @@ fn decode(
     // The validator refuses required extensions it does not know by name.
     if let Some(root) = json.as_object_mut() {
         root.remove("extensionsRequired");
+    }
+    // `scene.nodes` is optional in glTF; gltf-json requires the array.
+    for scene in json["scenes"].as_array_mut().into_iter().flatten() {
+        if let Some(scene) = scene.as_object_mut() {
+            scene.entry("nodes").or_insert_with(|| json!([]));
+        }
     }
     // The validator indexes what a primitive names before it has checked it.
     check_primitives(&json)?;
@@ -915,28 +921,13 @@ fn decode(
                 Some(match known {
                     Some(known) => known,
                     None => {
-                        let (mut read, bound, associations) =
-                            read_skin(&skin, &buffers, &nodes, &local, &parents)?;
-                        if let Some(parent) = associations.armature.and_then(|node| parents[node]) {
-                            read.parent = Some(model.import_parent(parent, &mut import_parents, |node| {
-                                let name = nodes[node].name().filter(|name| !name.is_empty())
-                                    .map(str::to_owned).unwrap_or_else(|| format!("Node_{node}"));
-                                (name, up * local[node] * up.transpose(), parents[node])
-                            }));
-                        }
-                        let model_skin_idx = model.skins.len();
-                        if let Some(extras) = associations.armature
-                            .and_then(|node| json["nodes"][node]["extras"].as_object())
-                        {
-                            model.gltf.armature_extras.insert(model_skin_idx, extras.clone());
-                        }
-                        for (joint, &node) in associations.bones.iter().enumerate() {
-                            if let Some(extras) = json["nodes"][node]["extras"].as_object() {
-                                model.gltf.bone_extras.entry(model_skin_idx).or_default().insert(joint, extras.clone());
-                            }
-                        }
+                        let (read, bound, associations) =
+                            read_skin(&skin, &buffers, &nodes, &local, &parents, false)?;
+                        let model_skin_idx = install_skin(
+                            &mut model, &mut import_parents, read, &associations,
+                            &nodes, &local, &parents, &json, up,
+                        );
                         skin_nodes.push(associations);
-                        model.skins.push(read);
                         skins_read.push((skin.index(), model_skin_idx, bound));
                         skins_read.len() - 1
                     }
@@ -1420,6 +1411,27 @@ fn decode(
             model.meshes.push(mesh);
         }
     }
+    // A clip library declares joints in a skin but has no mesh node to use it.
+    // Do not install unrelated skins when importing a scene with meshes.
+    if model.meshes.is_empty() {
+        for skin in document.skins() {
+            if !skin.joints().any(|joint| visited.contains(&joint.index())) {
+                continue;
+            }
+            let (read, _, associations) =
+                read_skin(&skin, &buffers, &nodes, &local, &parents, true)?;
+            install_skin(
+                &mut model, &mut import_parents, read, &associations,
+                &nodes, &local, &parents, &json, up,
+            );
+            skin_nodes.push(associations);
+        }
+    }
+    if model.meshes.is_empty() && model.cameras.is_empty() && model.lights.is_empty()
+        && model.skins.is_empty()
+    {
+        return Err("the glTF scene has no mesh, camera, light or armature".into());
+    }
     let mut bake_nodes = BakeNodes {
         order: &order,
         parents: &parents,
@@ -1457,9 +1469,6 @@ fn decode(
         if count > 0 {
             model.warnings.push(format!("{count} {what}"));
         }
-    }
-    if model.meshes.is_empty() && model.cameras.is_empty() && model.lights.is_empty() {
-        return Err("the glTF scene has no mesh, camera or light".into());
     }
     model.sanitize()?;
     // COLOR_0 multiplies the base colour only if every mesh using that material
@@ -1743,9 +1752,42 @@ pub(super) fn split(
 
 struct SkinNodes {
     armature: Option<usize>,
+    standalone: bool,
     /// glTF joint slots first (the indices used by JOINTS_n), intermediary nodes last.
     bones: Vec<usize>,
 }
+#[allow(clippy::too_many_arguments)]
+fn install_skin(
+    model: &mut Model,
+    import_parents: &mut BTreeMap<usize, usize>,
+    mut skin: Skin,
+    links: &SkinNodes,
+    nodes: &[gltf::Node<'_>],
+    local: &[Mat4],
+    parents: &[Option<usize>],
+    json: &Value,
+    up: Mat4,
+) -> usize {
+    if let Some(parent) = links.armature.and_then(|node| parents[node]) {
+        skin.parent = Some(model.import_parent(parent, import_parents, |node| {
+            let name = nodes[node].name().filter(|name| !name.is_empty())
+                .map(str::to_owned).unwrap_or_else(|| format!("Node_{node}"));
+            (name, up * local[node] * up.transpose(), parents[node])
+        }));
+    }
+    let index = model.skins.len();
+    if let Some(extras) = links.armature.and_then(|node| json["nodes"][node]["extras"].as_object()) {
+        model.gltf.armature_extras.insert(index, extras.clone());
+    }
+    for (joint, &node) in links.bones.iter().enumerate() {
+        if let Some(extras) = json["nodes"][node]["extras"].as_object() {
+            model.gltf.bone_extras.entry(index).or_default().insert(joint, extras.clone());
+        }
+    }
+    model.skins.push(skin);
+    index
+}
+
 
 /// The change of basis a joint's parent-relative pose takes: only a root
 /// joint turns Y up into Z up.
@@ -1761,6 +1803,7 @@ fn read_skin(
     nodes: &[gltf::Node<'_>],
     local: &[Mat4],
     parents: &[Option<usize>],
+    standalone: bool,
 ) -> Result<(Skin, Vec<Mat4>, SkinNodes), String> {
     let up = y_up_to_z_up();
     let down = up.transpose();
@@ -1867,23 +1910,44 @@ fn read_skin(
             });
         pending.extend(children[slot].iter().copied());
     }
+    let length_scale = if standalone {
+        let (scale, _, _) = transform.to_scale_rotation_translation();
+        let largest = scale.max_element();
+        if !largest.is_finite() || largest <= 0. {
+            return Err(fail());
+        }
+        largest
+    } else {
+        1.
+    };
     let joints = bones.iter().enumerate().map(|(slot, &node)| {
         let parent = bone_parents[slot];
         let name = nodes[node].name().filter(|name| !name.is_empty())
-            .map(str::to_owned).unwrap_or_else(|| format!("Bone_{node}"));
+            .map(str::to_owned).unwrap_or_else(|| {
+                let prefix = if standalone { "Node" } else { "Bone" };
+                format!("{prefix}_{node}")
+            });
         let pose_local = joint_basis(parent, up) * local[node];
         let rest = up * bind[slot];
-        let mut joint=Joint::from_rest(name,parent,rest,lengths[slot],pose_local);
+        let mut joint=Joint::from_rest(name,parent,rest,lengths[slot] / length_scale,pose_local);
         // Use the source joint's bind axes in armature space for script poses.
         joint.axes = Some(joint.rest_rotation.normalize().to_array());
         joint
     }).collect();
-    let bound = (0..joint_count).map(|slot| {
-        bind[slot] * inverse.as_ref().map_or(Mat4::IDENTITY, |ibm| ibm[slot])
-    }).collect();
-    let name = skin.name().filter(|name| !name.is_empty()).map(str::to_owned)
-        .unwrap_or_else(|| format!("Armature_{}", skin.index()));
-    Ok((Skin { name, joints, transform, parent: None, motions: Vec::new() },bound,SkinNodes { armature, bones }))
+    let bound = if standalone {
+        Vec::new()
+    } else {
+        (0..joint_count).map(|slot| {
+            bind[slot] * inverse.as_ref().map_or(Mat4::IDENTITY, |ibm| ibm[slot])
+        }).collect()
+    };
+    let node_name = standalone.then(|| armature.and_then(|n| nodes[n].name())).flatten();
+    let name = node_name.filter(|name| !name.is_empty())
+        .or_else(|| skin.name().filter(|name| !name.is_empty()))
+        .map(str::to_owned).unwrap_or_else(|| {
+            if standalone { "Armature".into() } else { format!("Armature_{}", skin.index()) }
+        });
+    Ok((Skin { name, joints, transform, parent: None, motions: Vec::new() },bound,SkinNodes { armature, bones, standalone }))
 }
 /// One animated property of a node.
 struct Curve {
@@ -2179,11 +2243,24 @@ fn bake(
     model: &mut Model,
 ) -> Result<(), String> {
     use gltf::animation::{Property, util::ReadOutputs};
-    let label = animation
+    let standalone = skin_nodes.iter().any(|skin| skin.standalone);
+    let mut label = animation
         .name()
         .filter(|name| !name.is_empty())
         .map(str::to_owned)
-        .unwrap_or_else(|| format!("Animation_{}", animation.index()));
+        .unwrap_or_else(|| {
+            let prefix = if standalone { "Anim" } else { "Animation" };
+            format!("{prefix}_{}", animation.index())
+        });
+    if standalone && model.animations.contains(&label) {
+        let base = label.clone();
+        for i in 1.. {
+            label = format!("{base}.{i:03}");
+            if !model.animations.contains(&label) {
+                break;
+            }
+        }
+    }
     let index = model.animations.len();
     model.animations.push(label.clone());
     let mut curves = Vec::new();
@@ -2262,6 +2339,17 @@ fn bake(
         .copied().map(|time| f64::from(time) * f64::from(fps));
     let (first, last) = times().fold((f64::INFINITY, f64::NEG_INFINITY), |(min, max), t| (min.min(t), max.max(t)));
     let mut frames = take_frames(first, last, times()).map_err(|e| format!("{label}: {e}"))?;
+    let authored_frame = |time: f32| {
+        let frame = time * fps;
+        if frame == 0. { 0. } else { frame }
+    };
+    if standalone {
+        // The shared bake also snaps near-integer frames. Keep the unsnapped
+        // keys as well for channels that can be written without resampling.
+        frames.extend(curves.iter().flat_map(|curve| curve.times.iter().copied().map(authored_frame)));
+        frames.sort_unstable_by(f32::total_cmp);
+        frames.dedup_by(|a, b| a.total_cmp(b).is_eq());
+    }
     use gltf::animation::Interpolation::{CubicSpline, Step};
     // Duplicate the left limit at the preceding representable frame so a
     // baked linear FCurve doesn't ramp across a source STEP discontinuity.
@@ -2269,8 +2357,8 @@ fn bake(
     let step_times = curves.iter().filter(|t| t.interpolation == Step).map(|t| &t.times)
         .chain(morph_curves.iter().filter(|t| t.interpolation == Step).map(|t| &t.times));
     for &time in step_times.flat_map(|times| times.iter().skip(1)) {
-        let mut frame = time * fps;
-        if (frame - frame.round()).abs() < 2e-5 {
+        let mut frame = if standalone { authored_frame(time) } else { time * fps };
+        if !standalone && (frame - frame.round()).abs() < 2e-5 {
             frame = frame.round();
         }
         steps.insert(frame.to_bits(), time);
@@ -2325,8 +2413,25 @@ fn bake(
         }).filter(|(node, _, _)| keyed[*node]).collect();
         for &(node, skin, joint) in &moving_joints {
             let properties = [Property::Translation, Property::Rotation, Property::Scale];
-            let channels = properties.map(|property| curves.iter().any(|curve| curve.node == node && curve.property == property));
-            model.gltf.bone_channels.insert((index, skin, joint), channels);
+            let channels = properties.map(|property| curves.iter().find(|curve| curve.node == node && curve.property == property));
+            model.gltf.bone_channels.insert((index, skin, joint), channels.map(|curve| curve.is_some()));
+            if skin_nodes[skin].standalone {
+                let keys = channels.map(|curve| {
+                    let curve = curve.filter(|curve| curve.interpolation != CubicSpline)?;
+                    let samples = curve.times.iter().map(|&time| {
+                        frames.binary_search_by(|candidate| candidate.total_cmp(&authored_frame(time)))
+                            .map_err(|_| format!("{label}: an authored key is missing from the bake"))
+                    }).collect::<Result<Vec<_>, _>>();
+                    Some(samples.map(|mut samples| {
+                        samples.dedup();
+                        BoneKeys { samples, step: curve.interpolation == Step }
+                    }))
+                });
+                let [location, rotation, scale] = keys;
+                model.gltf.bone_keys.insert((index, skin, joint), [
+                    location.transpose()?, rotation.transpose()?, scale.transpose()?,
+                ]);
+            }
             if let Some(curve) = curves.iter().find(|curve| {
                 curve.node == node && curve.property == Property::Translation && curve.interpolation == CubicSpline
             }) {

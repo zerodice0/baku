@@ -915,10 +915,6 @@ fn encode_map_exr(baked: &BakedSnowMaps, map: &str) -> anyhow::Result<Vec<u8>> {
     .map_err(|error| anyhow::anyhow!("encoding snow {map} EXR: {error}"))
 }
 
-fn quantize_unit(value: f32) -> f64 {
-    f64::from(value.clamp(0.0, 1.0))
-}
-
 fn encode_map_png(
     baked: &BakedSnowMaps,
     map: &str,
@@ -937,42 +933,48 @@ fn encode_map_png(
                 }),
         );
         {
-            let mut push = |value: f32| match depth {
+            let mut push = |value: f64| match depth {
                 png::BitDepth::Sixteen => {
-                    let sample = (quantize_unit(value) * 65535.0).round() as u16;
+                    let sample = (value.clamp(0.0, 1.0) * 65535.0).round() as u16;
                     bytes.extend_from_slice(&sample.to_be_bytes());
                 }
-                _ => {
-                    bytes.push((quantize_unit(value) * 255.0).round() as u8);
-                }
+                _ => bytes.push((value.clamp(0.0, 1.0) * 255.0).round() as u8),
             };
-            for (idx, &height) in baked.height_m.iter().enumerate() {
-                match map {
-                    "height" => push(height),
-                    "normal" => {
-                        let normal = baked.normal[idx];
-                        push(normal[0]);
-                        push(normal[1]);
-                        push(normal[2]);
+            match map {
+                "height" => {
+                    let min = f64::from(baked.height_min);
+                    let span = f64::from(baked.height_max) - min;
+                    for (idx, &height) in baked.height_m.iter().enumerate() {
+                        push(if !baked.is_filled(idx) {
+                            0.0
+                        } else if span == 0.0 {
+                            1.0
+                        } else {
+                            (f64::from(height) - min) / span
+                        });
+                    }
+                }
+                "normal" => {
+                    for &[r, g, b] in &baked.normal {
+                        push(f64::from(r));
+                        push(f64::from(g));
+                        push(f64::from(b));
                         push(1.0);
                     }
-                    "delta" => {
-                        for value in baked.delta[idx] {
-                            push(value);
-                        }
-                    }
-                    "stain" => {
-                        for value in baked.stain[idx] {
-                            push(value);
-                        }
-                    }
-                    "soak" => {
-                        for value in baked.soak[idx] {
-                            push(value);
-                        }
-                    }
-                    other => return Err(anyhow::anyhow!("unknown snow bake map '{other}'")),
                 }
+                "delta" | "stain" | "soak" => {
+                    let pixels = match map {
+                        "delta" => &baked.delta,
+                        "stain" => &baked.stain,
+                        _ => &baked.soak,
+                    };
+                    for pixel in pixels {
+                        for &value in pixel {
+                            push(f64::from(value));
+                        }
+                    }
+                }
+                other => return Err(anyhow::anyhow!("unknown snow bake map '{other}'")),
             }
         }
         bytes
@@ -1281,4 +1283,79 @@ pub unsafe extern "C" fn ba_scene_snow_bake_maps(
             })
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn png_height_round_trips_negative_elevations() {
+        let mesh = SnowMesh {
+            positions: vec![
+                [1.0, 0.0, -5.0],
+                [5.0, 0.0, -1.0],
+                [5.0, 1.0, -1.0],
+                [1.0, 1.0, -5.0],
+            ],
+            normals: vec![[0.0, 0.0, 1.0]; 4],
+            surface: vec![[0.0; 4]; 4],
+            indices: vec![0, 1, 2, 0, 2, 3],
+            ..Default::default()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let export = |mesh, format, depth| {
+            let result = bake_snow_maps_from_meshes(
+                None,
+                mesh,
+                None,
+                Some(([0.0, 0.0, -6.0], [8.0, 1.0, 0.0])),
+                &json!({
+                    "output_dir": dir.path(),
+                    "maps": ["height"],
+                    "format": format,
+                    "width": 8,
+                    "height": 1,
+                    "margin_px": 1,
+                }),
+            ).unwrap();
+            let png = std::fs::read(result["paths"][0].as_str().unwrap()).unwrap();
+            let mut reader = png::Decoder::new(std::io::Cursor::new(png))
+                .read_info()
+                .unwrap();
+            let mut bytes = vec![0; reader.output_buffer_size().unwrap()];
+            let info = reader.next_frame(&mut bytes).unwrap();
+            assert_eq!(info.color_type, png::ColorType::Grayscale);
+            assert_eq!(info.bit_depth, depth);
+            let bytes = &bytes[..info.buffer_size()];
+            let pixels = if depth == png::BitDepth::Sixteen {
+                bytes.chunks_exact(2)
+                    .map(|p| u16::from_be_bytes([p[0], p[1]]))
+                    .collect::<Vec<_>>()
+            } else {
+                bytes.iter().copied().map(u16::from).collect()
+            };
+            (result["height_min"].as_f64().unwrap(), result["height_max"].as_f64().unwrap(), pixels)
+        };
+        let mut flat = mesh.clone();
+        for vertex in &mut flat.positions {
+            vertex[2] = -2.0;
+        }
+        for (format, depth, max) in [
+            ("png16", png::BitDepth::Sixteen, 65535),
+            ("png8", png::BitDepth::Eight, 255),
+        ] {
+            let (lo, hi, pixels) = export(&mesh, format, depth);
+            assert_eq!((lo, hi), (-4.5, -1.5));
+            assert_eq!(&pixels[..2], &[0, 0]);
+            assert_eq!(&pixels[4..], &[max, max, 0, 0]);
+            for (sample, height) in pixels[1..5].iter().zip([-4.5, -3.5, -2.5, -1.5]) {
+                let decoded = lo + f64::from(*sample) / f64::from(max) * (hi - lo);
+                assert!((decoded - height).abs() <= 0.5 * (hi - lo) / f64::from(max) + 1e-6);
+            }
+            let (lo, hi, pixels) = export(&flat, format, depth);
+            assert_eq!((lo, hi), (-2.0, -2.0));
+            assert_eq!(pixels, [max, max, max, max, max, max, 0, 0]);
+        }
+    }
 }

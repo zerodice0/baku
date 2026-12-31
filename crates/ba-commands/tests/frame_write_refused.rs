@@ -1,9 +1,9 @@
 //! A frame write the OS refuses fails the call, naming the file and the OS error, and leaves no
 //! empty or truncated file behind. The refusal is a file size limit (RLIMIT_FSIZE, with SIGXFSZ
 //! ignored), which the kernel enforces on every write like a full disk: 0 bytes leaves empty files,
-//! 300 truncated ones, deterministically. Before, a PNG sequence written through OpenImageIO
-//! reported success, and Blender logged "Saved", for every one of them. Cycles on the CPU, on the
-//! shared engine. Unix only: the limit and its "File too large" error are the POSIX ones; Windows
+//! 300 truncated ones, deterministically. Workbench renders in-process, so the limit is tested
+//! against frame output rather than against the Cycles worker's scene staging files.
+//! Unix only: the limit and its "File too large" error are the POSIX ones; Windows
 //! has no RLIMIT_FSIZE and refuses a write with its own error instead.
 
 use ba_commands::{HandlerRegistry, SessionState};
@@ -14,7 +14,8 @@ use serde_json::{Value, json};
 use std::path::Path;
 
 const SCENE: &str = r#"const sc = C.scene;
-sc.render.engine = "CYCLES"; sc.cycles.samples = 1; sc.cycles.device = "CPU";
+sc.render.engine = "BLENDER_WORKBENCH";
+sc.render.image_settings.compression = 0;
 const me = D.meshes.new("Plane");
 me.from_pydata([[-3, -3, 0], [3, -3, 0], [3, 3, 0], [-3, 3, 0]], [], [[0, 1, 2, 3]]);
 const ob = D.objects.new("Plane", me); sc.collection.objects.link(ob);
@@ -77,6 +78,17 @@ fn refused(result: Result<Value, CommandError>, path: &Path, what: &str) {
 
 #[test]
 fn a_refused_frame_write_fails_the_call_and_leaves_no_file() {
+    // RLIMIT_FSIZE is process-wide, even for tests using independent engines.
+    const CHILD: &str = "BAKU_TEST_FRAME_WRITE_REFUSED_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", concat!("frame_write_refused::", "a_refused_frame_write_fails_the_call_and_leaves_no_file"), "--nocapture"])
+            .env(CHILD, "1")
+            .status()
+            .unwrap();
+        assert!(status.success(), "{status}");
+        return;
+    }
     shared_engine(|eng| {
         let handlers = HandlerRegistry::new();
         let specs = SpecRegistry::load_all();
@@ -111,13 +123,13 @@ fn a_refused_frame_write_fails_the_call_and_leaves_no_file() {
                     ),
                 )
             });
-            // A PNG sequence written through OpenImageIO.
+            // Native PNG sequence output.
             refused(
                 sequence,
                 &dir.join("frame_0001.png"),
                 &format!("render.sequence, {limit} bytes"),
             );
-            // A JPEG written by Blender.
+            // Native JPEG still output.
             refused(
                 jpeg,
                 &dir.join("still.jpg"),

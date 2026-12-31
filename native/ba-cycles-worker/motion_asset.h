@@ -8,6 +8,7 @@
 #include "scene/scene.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <map>
 #include <string>
@@ -21,6 +22,7 @@ struct MotionAssetRecord {
   bool transform = false;
   bool deform = false;
   bool subdivision_cage = false;
+  std::array<float, 3> lenses{};
   std::vector<Matrix> transforms;
   uint32_t vertices = 0;
   // Triangle corners per step, or zero for one normal per vertex.
@@ -69,9 +71,11 @@ inline void read_motion_asset(Reader r, Shutter shutter, MotionAsset &asset, uin
     auto name = r.text();
     require(!name.empty(), "invalid motion asset name");
     const auto flags = r.u8();
-    const auto channels = flags & ~16;
+    const auto channels = flags & ~uint8_t(16 | 32);
     const bool subdivision_cage = flags & 16;
-    require(subdivision_cage ? (channels == 6 || channels == 7) :
+    const bool lens = flags & 32;
+    require(lens ? (!subdivision_cage && channels <= 1) :
+                subdivision_cage ? (channels == 6 || channels == 7) :
                 (channels == 1 || channels == 2 || channels == 3 || channels == 6 ||
                  channels == 7 || channels == 14 || channels == 15),
             "invalid motion asset flags");
@@ -121,6 +125,11 @@ inline void read_motion_asset(Reader r, Shutter shutter, MotionAsset &asset, uin
         }
       }
     }
+    if (lens)
+      for (auto &value : record.lenses) {
+        value = r.f32();
+        require(std::isfinite(value) && value > 0.0f, "invalid motion camera lens");
+      }
     require(asset.records.emplace(std::move(name), std::move(record)).second,
             "duplicate motion asset name");
   }

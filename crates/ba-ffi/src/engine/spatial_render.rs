@@ -523,10 +523,36 @@ struct GridSpec {
     span: f32,
 }
 
-struct PreparedViews {
+pub(crate) struct PreparedViews {
     frames: Vec<(Arc<Snapshot>, String)>,
     grids: Vec<Option<GridSpec>>,
-    views: u32,
+}
+
+pub(crate) fn view_count(preset: &str, steps: u32) -> Result<u32> {
+    match preset {
+        "four_angles" => Ok(4),
+        "six_angles" => Ok(6),
+        "turntable" if steps > 0 => Ok(steps),
+        "orbit" => Ok(steps.max(8)),
+        "ortho3" => Ok(3),
+        _ => Err(invalid(&format!(
+            "view preset \"{preset}\" with {steps} steps does not exist | fix: pass \"four_angles\", \"six_angles\", \"ortho3\", \"orbit\", or \"turntable\" with 1 or more steps"
+        ))),
+    }
+}
+
+pub(crate) fn view_columns(columns: u32, views: usize) -> u32 {
+    if columns == 0 {
+        // Views originate from a u32 count; the near-square grid cannot have more columns.
+        ba_imaging::auto_cols(views) as u32
+    } else {
+        columns
+    }
+}
+
+pub(crate) fn normalize_png_device(device: &str) -> Result<String> {
+    crate::worker::normalize_device(device)
+        .map_err(|(status, message)| (status, format!("{message}: {device:?}")))
 }
 
 fn collect_view_points(
@@ -589,12 +615,11 @@ fn configure_view_snapshot(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn prepare_views_impl(
+pub(crate) fn prepare_views(
     ctx: &mut EngineCtx<'_>,
     preset: &str,
     width: u32,
     height: u32,
-    _samples: u32,
     frame: u32,
     targets: &[u32],
     steps: u32,
@@ -604,18 +629,7 @@ fn prepare_views_impl(
         return Err(invalid(&format!("the view size is {width} x {height} pixels | fix: set width and height to 1 or more")));
     }
     let is_orbit = matches!(preset, "turntable" | "orbit");
-    let views = match preset {
-        "four_angles" => 4u32,
-        "six_angles" => 6u32,
-        "turntable" if steps > 0 => steps,
-        "orbit" => steps.max(8),
-        "ortho3" => 3u32,
-        _ => {
-            return Err(invalid(&format!(
-                "view preset \"{preset}\" with {steps} steps does not exist | fix: pass \"four_angles\", \"six_angles\", \"ortho3\", \"orbit\", or \"turntable\" with 1 or more steps"
-            )));
-        }
-    };
+    let views = view_count(preset, steps)?;
     let checkpoint = ctx.engine.checkpoint();
     let prev_mat = ctx.overlay.save_materialized_state();
     let outcome = (|| -> Result<PreparedViews> {
@@ -659,7 +673,7 @@ fn prepare_views_impl(
         dom(ctx.engine.set_json(cam_obj, "rotation_mode", json!("XYZ")))?;
 
         let mut frames = Vec::with_capacity(views as usize);
-        let mut grids = Vec::with_capacity(views as usize);
+        let mut grids = Vec::with_capacity(if rulers { views as usize } else { 0 });
         for i in 0..views {
             let (back, title, ortho) = if is_orbit {
                 let az = std::f32::consts::TAU * i as f32 / views as f32;
@@ -727,17 +741,11 @@ fn prepare_views_impl(
             let snapshot = ctx.snapshot_for_render(Some(frame))?;
             let snapshot = configure_view_snapshot(snapshot, &selected)?;
             frames.push((snapshot, title));
-            grids.push(if ortho && rulers {
-                Some(GridSpec { center, back, span })
-            } else {
-                None
-            });
+            if rulers {
+                grids.push(ortho.then_some(GridSpec { center, back, span }));
+            }
         }
-        Ok(PreparedViews {
-            frames,
-            grids,
-            views,
-        })
+        Ok(PreparedViews { frames, grids })
     })();
     let restored = dom(ctx.engine.restore(&checkpoint));
     ctx.overlay.restore_materialized_state(prev_mat);
@@ -751,23 +759,6 @@ fn prepare_views_impl(
             Err(err)
         }
     }
-}
-
-#[allow(clippy::too_many_arguments, clippy::type_complexity)]
-pub(crate) fn prepare_views_frames(
-    ctx: &mut EngineCtx<'_>,
-    preset: &str,
-    width: u32,
-    height: u32,
-    samples: u32,
-    frame: u32,
-    targets: &[u32],
-    steps: u32,
-) -> Result<(Vec<(Arc<Snapshot>, String)>, u32)> {
-    let prepared = prepare_views_impl(
-        ctx, preset, width, height, samples, frame, targets, steps, false,
-    )?;
-    Ok((prepared.frames, prepared.views))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -891,7 +882,7 @@ pub(crate) fn render_frames_to_png_opts(
         None => None,
     };
     let cycles_device = if preview.is_none() {
-        Some(crate::worker::normalize_device(device)?)
+        Some(normalize_png_device(device)?)
     } else {
         None
     };
@@ -1109,36 +1100,28 @@ fn render_ruler_views(
     columns: u32,
     device: &str,
     out_png: &Path,
-) -> std::result::Result<(), String> {
+) -> Result {
     let preview = match crate::active_preview_preset() {
-        Some(preset) => Some((
-            preset,
-            crate::parse_preview_device(device).map_err(|(_, m)| m)?,
-        )),
+        Some(preset) => Some((preset, crate::parse_preview_device(device)?)),
         None => None,
     };
     let cycles_device = if preview.is_none() {
-        Some(crate::worker::normalize_device(device).map_err(|(_, m)| m)?)
+        Some(normalize_png_device(device)?)
     } else {
         None
     };
-    if prepared.frames.is_empty() || columns == 0 {
-        return Err("invalid device or view list".into());
-    }
     if let Some(parent) = out_png.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        std::fs::create_dir_all(parent).map_err(io_err)?;
     }
-    let dir = crate::worker::scratch().map_err(|(_, m)| m)?;
+    let dir = crate::worker::scratch()?;
     let mut tiles = Vec::with_capacity(prepared.frames.len());
     for (i, ((snapshot, label), grid)) in
         prepared.frames.into_iter().zip(prepared.grids).enumerate()
     {
         let img = if let Some((preset, dev)) = preview {
-            let out = crate::render_preview_snapshot(
-                &snapshot, preset, width, height, dev, false, false,
-            )
-            .map_err(|(_, m)| m)?;
-            crate::preview_output_to_rgba(out).map_err(|(_, m)| m)?
+            let out =
+                crate::render_preview_snapshot(&snapshot, preset, width, height, dev, false, false)?;
+            crate::preview_output_to_rgba(out)?
         } else {
             crate::worker::render_snapshot(
                 snapshot.as_ref().clone(),
@@ -1146,8 +1129,7 @@ fn render_ruler_views(
                 height,
                 samples,
                 cycles_device.as_deref().expect("cycles device"),
-            )
-            .map_err(|(_, m)| m)?
+            )?
         };
         let mut rgb = image::DynamicImage::ImageRgba8(img).into_rgb8();
         if let Some(spec) = grid {
@@ -1155,12 +1137,41 @@ fn render_ruler_views(
         }
         let tile = dir.path().join(format!("{i}.png"));
         rgb.save_with_format(&tile, image::ImageFormat::Png)
-            .map_err(|e| e.to_string())?;
+            .map_err(engine_err)?;
         tiles.push(ba_imaging::ContactSheetTile::with_label(tile, label));
     }
-    ba_imaging::compose_contact_sheet(&tiles, columns as usize, 4, 0, out_png)
-        .map_err(|e| e.to_string())?;
+    ba_imaging::compose_contact_sheet(&tiles, columns as usize, 4, 0, out_png).map_err(engine_err)?;
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_prepared_views(
+    prepared: PreparedViews,
+    glare: Option<BaGlareConfig>,
+    width: u32,
+    height: u32,
+    samples: u32,
+    columns: u32,
+    device: &str,
+    transparent: bool,
+    out_png: &Path,
+) -> Result {
+    let columns = view_columns(columns, prepared.frames.len());
+    if !prepared.grids.is_empty() {
+        return render_ruler_views(prepared, width, height, samples, columns, device, out_png);
+    }
+    render_frames_to_png_opts(
+        prepared.frames,
+        glare,
+        width,
+        height,
+        samples,
+        columns,
+        device,
+        false,
+        transparent,
+        &out_png.to_string_lossy(),
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1186,44 +1197,22 @@ pub(crate) fn render_views_direct(
                 let obj = dom(ctx.engine.find(Kind::Object, name))?;
                 target_ids.push(ctx.intern_object(obj));
             }
-            prepare_views_impl(
-                ctx,
-                preset,
-                width,
-                height,
-                samples,
-                frame,
-                &target_ids,
-                steps,
-                rulers,
+            prepare_views(
+                ctx, preset, width, height, frame, &target_ids, steps, rulers,
             )
         })
     });
     let prepared = prepared.map_err(|(_, msg)| msg)?;
-    let columns = if columns == 0
-        && (prepared.frames.len() > 1 || (rulers && !prepared.frames.is_empty()))
-    {
-        u32::try_from(ba_imaging::auto_cols(prepared.frames.len()))
-            .map_err(|_| "view count overflow".to_owned())?
-    } else {
-        columns
-    };
-    if rulers {
-        return render_ruler_views(prepared, width, height, samples, columns, device, out_png);
-    }
-    let transparent = engine_film_transparent(engine);
-    let out = out_png.to_string_lossy().into_owned();
-    render_frames_to_png_opts(
-        prepared.frames,
+    render_prepared_views(
+        prepared,
         None,
         width,
         height,
         samples,
         columns,
         device,
-        false,
-        transparent,
-        &out,
+        engine_film_transparent(engine),
+        out_png,
     )
     .map_err(|(_, msg)| msg)
 }
@@ -2203,4 +2192,148 @@ pub(crate) fn armature_set_bone_pose(
     super::rigs::key_bone(ctx, obj, bone_name, frame, q, loc_xyz)?;
     ctx.mark_edited();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+    use std::ffi::{CStr, CString};
+
+    #[test]
+    fn view_presets_render_sheets_with_auto_columns_on_cpu() {
+        const SIZE: u32 = 48;
+        const GRAY: Rgb<u8> = Rgb([128; 3]);
+
+        let mut engine = NativeEngine::new().expect("default engine");
+        let mut overlay = super::super::EngineOverlay::default();
+        let legacy = crate::LiveScene::new().expect("legacy scene");
+        let add_box = |scene| unsafe {
+            let mut id = 0;
+            assert_eq!(
+                crate::ba_scene_rounded_box(
+                    scene,
+                    c"Box".as_ptr(),
+                    1.0,
+                    1.0,
+                    1.0,
+                    0.05,
+                    2,
+                    &mut id,
+                ),
+                BaStatus::Ok,
+            );
+        };
+        super::super::with_engine_scene_overlay(&mut engine, &mut overlay, add_box);
+        add_box(legacy.handle());
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let output = tmp.path().join("sheet.png");
+        let output_c = CString::new(output.to_str().unwrap()).unwrap();
+        let calls = Cell::new(0);
+        let mut hook = |_: Arc<Snapshot>, width, height, _, device: &str, _| {
+            assert_eq!(device, "CPU");
+            calls.set(calls.get() + 1);
+            let pixels = (width * height) as usize;
+            Ok(crate::RenderedFrame {
+                width,
+                height,
+                rgba8: [128, 128, 128, 255].repeat(pixels),
+                linear: vec![[0.5, 0.5, 0.5, 1.0]; pixels],
+                elapsed_ms: 0.0,
+            })
+        };
+        crate::with_host_context_full(Some(tmp.path().to_owned()), Some(&mut hook), || {
+            for (preset, steps, count, columns, expected_cols) in [
+                ("ortho3", 12, 3u32, 0, 2),
+                ("four_angles", 12, 4, 0, 2),
+                ("six_angles", 12, 6, 0, 3),
+                ("orbit", 4, 8, 0, 3),
+                ("orbit", 12, 12, 0, 4),
+                ("turntable", 1, 1, 0, 1),
+                ("turntable", 7, 7, 0, 3),
+                ("four_angles", 12, 4, 1, 1),
+            ] {
+                let preset_c = CString::new(preset).unwrap();
+                let film = crate::BaFilm {
+                    width: SIZE,
+                    height: SIZE,
+                    samples: 1,
+                    columns,
+                    shutter: 0.0,
+                };
+                for rulers in [false, true] {
+                    for backend in ["direct", "engine FFI", "legacy FFI"] {
+                        calls.set(0);
+                        let case = format!("{backend}, {preset}, steps={steps}, rulers={rulers}");
+                        let border = if backend == "legacy FFI" { 5 } else { 4 };
+                        let render_ffi = |scene| unsafe {
+                            crate::ba_scene_views(
+                                scene,
+                                &film,
+                                c"cpu".as_ptr(),
+                                0,
+                                preset_c.as_ptr(),
+                                std::ptr::null(),
+                                0,
+                                u32::from(rulers),
+                                steps,
+                                output_c.as_ptr(),
+                            )
+                        };
+                        if backend == "direct" {
+                            render_views_direct(
+                                &mut engine, &mut overlay, preset, SIZE, SIZE, 1, columns, "CPU",
+                                0, rulers, steps, &[], &output,
+                            )
+                            .unwrap_or_else(|err| panic!("{case}: {err}"));
+                        } else {
+                            let status = if backend == "legacy FFI" {
+                                render_ffi(legacy.handle())
+                            } else {
+                                super::super::with_engine_scene_overlay(
+                                    &mut engine, &mut overlay, render_ffi,
+                                )
+                                .0
+                            };
+                            let error = unsafe { CStr::from_ptr(crate::ba_last_error()) };
+                            assert_eq!(status, BaStatus::Ok, "{case}: {error:?}");
+                        }
+                        assert_eq!(calls.get(), count, "{case}");
+                        let sheet = image::open(&output).expect("view sheet").into_rgb8();
+                        let rows = count.div_ceil(expected_cols);
+                        let label_height = 11;
+                        assert_eq!(
+                            sheet.dimensions(),
+                            (
+                                expected_cols * (SIZE + border) + border,
+                                rows * (SIZE + label_height + border) + border,
+                            ),
+                            "{case}",
+                        );
+                        let has_grid = (border + label_height..border + label_height + SIZE).any(
+                            |y| (border..border + SIZE).any(|x| *sheet.get_pixel(x, y) != GRAY),
+                        );
+                        assert_eq!(
+                            has_grid,
+                            rulers && matches!(preset, "ortho3" | "four_angles" | "six_angles"),
+                            "{case}",
+                        );
+                    }
+                }
+            }
+            for (preset, device, steps, rejected) in [
+                ("bad_preset", "CPU", 12, "bad_preset"),
+                ("ortho3", "bad_device", 12, "bad_device"),
+                ("turntable", "CPU", 0, "steps 0"),
+            ] {
+                let err = render_views_direct(
+                    &mut engine, &mut overlay, preset, SIZE, SIZE, 1, 0, device, 0, false, steps,
+                    &[], &output,
+                )
+                .unwrap_err();
+                assert!(err.contains(rejected), "{err}");
+            }
+        });
+    }
 }

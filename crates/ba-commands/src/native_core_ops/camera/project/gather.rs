@@ -169,7 +169,11 @@ fn frame_objects(
                 name: info.name.clone(),
                 kind: info.kind.clone(),
                 matrix: info.matrix_world,
-                bbox: info.bounds_local,
+                // Blender exposes a degenerate object bound_box for armatures;
+                // the bone extents are for dimensions, not the object box.
+                bbox: info
+                    .bounds_local
+                    .or_else(|| (info.kind == "ARMATURE").then_some(([0.0; 3], [0.0; 3]))),
                 mesh,
             }
         })

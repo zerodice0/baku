@@ -359,6 +359,7 @@ impl HandlerRegistry {
                 registered_commands: &self.names,
             };
             let mut val = handlers::gpu::run_command(gpu, || {
+                let _ = ctx.state.inputs.refresh(ctx.engine);
                 crate::handlers::blood::handle(&mut ctx, &clean_params)
             })?;
             if let Some(err) = ctx.state.inputs.inspection_error()
@@ -428,6 +429,10 @@ impl HandlerRegistry {
             .contains(&cmd)
             .then(phases::Scope::begin);
         let result = handlers::gpu::run_command(gpu, || {
+            if matches!(cmd, "asset.load" | "asset.import") {
+                // Do not attribute paths already present in the authoring document to this load.
+                let _ = ctx.state.inputs.refresh(ctx.engine);
+            }
             let value = handler(&mut ctx, &clean_params)?;
             // script.run validates before committing its document and file
             // journal; nested command calls share that outer boundary.
@@ -460,23 +465,20 @@ impl HandlerRegistry {
                         started.saturating_duration_since(admitted.queued_at.unwrap_or(started));
                     clock.report(&mut val, queued, total, now);
                 }
-                // A render runs in another process and reads the scene's external files
-                // itself: what the session read is stamped where it loads them.
+                // Renderers may read external files again; only a load boundary stamps
+                // what the session read. An ordinary edit or save only updates the inventory.
                 let inspection = match cmd {
-                    "session.open" | "session.reset" | "snapshot.restore" => {
-                        ctx.state.inputs.rebase(ctx.engine)
-                    }
+                    "session.open" => ctx.state.inputs.refresh(ctx.engine),
+                    "session.reset" | "snapshot.restore" => ctx.state.inputs.rebase(ctx.engine),
                     "asset.load" | "asset.import" => ctx.state.inputs.imported(ctx.engine),
-                    "script.run" if render_executor::enabled() => {
+                    "script.run" => {
                         if let Some(before) = &before {
                             ctx.state.inputs.refresh_after(ctx.engine, before)
                         } else {
                             ctx.state.inputs.refresh(ctx.engine)
                         }
                     }
-                    "session.save" | "bake.physics" | "bake.maps" | "bake.cycles" | "bake.snow"
-                        if render_executor::enabled() =>
-                    {
+                    "session.save" | "bake.physics" | "bake.maps" | "bake.cycles" | "bake.snow" => {
                         ctx.state.inputs.refresh(ctx.engine)
                     }
                     _ => Ok(()),
@@ -550,6 +552,7 @@ pub const PATH_PARAMS: &[(&str, &str)] = &[
     ("asset.catalog", "path"),
     ("asset.export", "path"),
     ("asset.import", "path"),
+    ("asset.import", "import_textures_dir"),
     ("asset.library", "path"),
     ("asset.load", "path"),
     ("bake.cycles", "path"),
@@ -570,6 +573,17 @@ pub const PATH_PARAMS: &[(&str, &str)] = &[
     ("image.resize", "path"),
     ("image.resize", "out"),
     ("image.save", "path"),
+    ("macro.list", "project"),
+    ("macro.record", "project"),
+    ("macro.rm", "project"),
+    ("macro.run", "inputs"),
+    ("macro.run", "macro"),
+    ("macro.run", "out"),
+    ("macro.run", "project"),
+    ("macro.save", "from"),
+    ("macro.save", "project"),
+    ("macro.show", "name"),
+    ("macro.show", "project"),
     ("render.contact_sheet", "images"),
     ("render.contact_sheet", "path"),
     ("render.frame", "path"),
@@ -585,6 +599,7 @@ pub const PATH_PARAMS: &[(&str, &str)] = &[
     ("script.run", "post.save"),
     ("script.run", "root"),
     ("program.run", "cwd"),
+    ("program.run", "inputs"),
     ("program.run", "path"),
     ("program.run", "plugin"),
     ("program.run", "render"),

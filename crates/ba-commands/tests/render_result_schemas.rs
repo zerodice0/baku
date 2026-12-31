@@ -196,7 +196,12 @@ fn lineage_guards_the_author_before_dispatch() {
     .unwrap();
     assert_eq!(post["post"]["error"]["failed"], "save");
     assert_eq!(post["post"]["error"]["code"], "INVALID_STATE");
-    assert!(call("script.run",json!({"code":"bpy.ops.wm.save_as_mainfile({filepath:params.dest})","params":{"dest":new}})).is_err());
+    let save_error = call(
+        "script.run",
+        json!({"code":"bpy.ops.wm.save_as_mainfile({filepath:params.dest})","params":{"dest":new}}),
+    )
+    .unwrap_err();
+    assert!(save_error.message.contains("read_only session"), "{save_error:?}");
     assert!(
         call(
             "script.run",

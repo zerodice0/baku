@@ -49,6 +49,7 @@ pub struct BakedSnowMaps {
     pub width: u32,
     pub height: u32,
     pub covered: Vec<bool>,
+    filled_with_margin: Option<Vec<bool>>,
     pub covered_count: u64,
     pub height_m: Vec<f32>,
     pub height_min: f32,
@@ -65,6 +66,13 @@ pub struct BakedSnowMaps {
     pub melt_max: f32,
 }
 
+impl BakedSnowMaps {
+    /// Whether a texel contains snow data, including copied margin texels.
+    pub fn is_filled(&self, idx: usize) -> bool {
+        self.filled_with_margin.as_ref().unwrap_or(&self.covered)[idx]
+    }
+}
+
 const BARY_EPS: f32 = 1e-5;
 const EPS: f32 = 1e-20;
 
@@ -73,7 +81,7 @@ struct Sample {
     hit: bool,
     height: f32,
     normal: [f32; 3],
-    surface: [f32; 4],
+    wetness: f32,
     stain: [f32; 4],
     glaze: f32,
 }
@@ -203,6 +211,11 @@ fn validate_mesh(mesh: &SnowMesh, label: &str) -> SnowResult<()> {
             "{label} snow mesh has a non-finite glaze value"
         )));
     }
+    if mesh.melt_columns.as_ref().is_some_and(|columns| !columns.is_valid()) {
+        return Err(SnowError::InvalidGeometry(format!(
+            "{label} snow mesh has invalid melt columns"
+        )));
+    }
     Ok(())
 }
 
@@ -213,16 +226,14 @@ fn interpolate(mesh: &SnowMesh, idx: [usize; 3], bary: [f32; 3], height: f32) ->
         mesh.positions[idx[2]],
     ];
     let mut normal = [0.0; 3];
-    let mut surface = [0.0; 4];
+    let mut wetness = 0.0;
     let has_stain = mesh.stain.len() == mesh.positions.len();
     let has_glaze = mesh.glaze.len() == mesh.positions.len();
     let mut stain = [0.0; 4];
     let mut glaze = 0.0;
     for (&weight, &i) in bary.iter().zip(&idx) {
         normal = add3(normal, scale3(mesh.normals[i], weight));
-        for (channel, value) in mesh.surface[i].iter().enumerate() {
-            surface[channel] += value * weight;
-        }
+        wetness += mesh.surface[i][2] * weight;
         if has_stain {
             for (channel, value) in mesh.stain[i].iter().enumerate() {
                 stain[channel] += value * weight;
@@ -237,7 +248,7 @@ fn interpolate(mesh: &SnowMesh, idx: [usize; 3], bary: [f32; 3], height: f32) ->
         hit: true,
         height,
         normal,
-        surface,
+        wetness,
         stain,
         glaze,
     }
@@ -502,51 +513,24 @@ fn write_coverage(
     idx: usize,
     cur: Option<&Sample>,
     init: Option<&Sample>,
-    has_initial: bool,
-    base_z: f32,
+    reference_base_z: Option<f32>,
     normal: [f32; 3],
+    melt: f32,
 ) {
-    let Some(c) = cur else {
-        let Some(i) = init else {
-            return;
-        };
-        let height = base_z;
-        let delta = base_z - i.height;
-        let melt = (i.height - base_z).max(0.0);
-        out.covered[idx] = true;
-        out.height_m[idx] = height;
-        out.normal[idx] = encode_normal([0.0, 0.0, 1.0]);
-        out.stain[idx] = [0.0; 4];
-        out.delta[idx] = [delta, (-delta).max(0.0), delta.max(0.0), 1.0];
-        out.soak[idx] = [0.0, 0.0, melt, 0.0];
-        return;
+    let height = match (cur, reference_base_z) {
+        (Some(c), _) => c.height,
+        (None, Some(z)) => z,
+        (None, None) => return,
     };
-    let wet = c.surface[2];
-    let melt_prog = c.surface[1].max(0.0);
-    let stain_amt = c.stain[3];
-    let (delta, melt) = match init {
-        Some(i) => {
-            let delta = c.height - i.height;
-            let gate = melt_prog.max(if stain_amt > 0.0 || wet > 0.05 {
-                1.0
-            } else {
-                0.0
-            });
-            (delta, (i.height - c.height).max(0.0) * gate)
-        }
-        None if has_initial => (c.height - base_z, 0.0),
-        None => (0.0, melt_prog),
-    };
+    let delta = reference_base_z.map_or(0.0, |z| height - init.map_or(z, |i| i.height));
     out.covered[idx] = true;
-    out.height_m[idx] = c.height;
+    out.height_m[idx] = height;
     out.normal[idx] = encode_normal(normal);
-    out.stain[idx] = c.stain;
-    out.delta[idx] = if has_initial {
-        [delta, (-delta).max(0.0), delta.max(0.0), 1.0]
-    } else {
-        [0.0, 0.0, 0.0, 1.0]
-    };
-    out.soak[idx] = [stain_amt, wet, melt, c.glaze];
+    out.stain[idx] = cur.map_or([0.0; 4], |c| c.stain);
+    out.delta[idx] = [delta, (-delta).max(0.0), delta.max(0.0), 1.0];
+    out.soak[idx] = cur.map_or([0.0, 0.0, melt, 0.0], |c| {
+        [c.stain[3], c.wetness, melt, c.glaze]
+    });
 }
 
 fn finalize_metrics(out: &mut BakedSnowMaps) {
@@ -624,6 +608,7 @@ fn dilate_margin(out: &mut BakedSnowMaps, margin_px: u32) {
         }
         frontier = next;
     }
+    out.filled_with_margin = Some(filled);
 }
 
 fn mesh_min_z(current: &SnowMesh, initial: Option<&SnowMesh>) -> f32 {
@@ -697,6 +682,7 @@ pub fn bake_maps(
         width: params.width,
         height: params.height,
         covered: vec![false; texels],
+        filled_with_margin: None,
         covered_count: 0,
         height_m: vec![0.0; texels],
         height_min: 0.0,
@@ -710,7 +696,13 @@ pub fn bake_maps(
     };
     let width = params.width as usize;
     let height = params.height as usize;
-    let has_initial = initial.is_some();
+    let initial_melt = initial.and_then(|mesh| mesh.melt_columns.as_ref());
+    let melt_at = |x, y| {
+        current.melt_columns.as_ref().map_or(0.0, |columns| {
+            let initial_depth = initial_melt.map_or(0.0, |columns| columns.depth_at(x, y));
+            (columns.depth_at(x, y) - initial_depth).max(0.0)
+        })
+    };
     match params.projection {
         SnowProjection::WorldRegion { min, max } => {
             let mut cur_buf = vec![Sample::default(); texels];
@@ -719,6 +711,7 @@ pub fn bake_maps(
             if let Some(initial) = initial {
                 rasterize_world_region(initial, width, height, min, max, &mut init_buf);
             }
+            let reference_base_z = initial.map(|_| min[2]);
             for (idx, (cur_sample, init_sample)) in cur_buf.iter().zip(&init_buf).enumerate() {
                 let cur = cur_sample.hit.then_some(cur_sample);
                 let init = init_sample.hit.then_some(init_sample);
@@ -730,13 +723,22 @@ pub fn bake_maps(
                         SnowNormalSpace::World | SnowNormalSpace::Tangent => sample.normal,
                     })
                     .unwrap_or([0.0, 0.0, 1.0]);
-                write_coverage(&mut out, idx, cur, init, has_initial, min[2], normal);
+                let melt = if current.melt_columns.is_some() {
+                    let x = min[0]
+                        + ((idx % width) as f32 + 0.5) / width as f32 * (max[0] - min[0]);
+                    let y = max[1]
+                        - ((idx / width) as f32 + 0.5) / height as f32 * (max[1] - min[1]);
+                    melt_at(x, y)
+                } else {
+                    0.0
+                };
+                write_coverage(&mut out, idx, cur, init, reference_base_z, normal, melt);
             }
         }
         SnowProjection::TargetUv { triangles } => {
             let cur_accel = SnowAccel::new(current);
             let init_accel = initial.map(SnowAccel::new);
-            let base_z = mesh_min_z(current, initial);
+            let reference_base_z = initial.map(|_| mesh_min_z(current, initial));
             let wf = width as f32;
             let hf = height as f32;
             for tri in triangles {
@@ -826,9 +828,9 @@ pub fn bake_maps(
                             idx,
                             cur.as_ref(),
                             init.as_ref(),
-                            has_initial,
-                            base_z,
+                            reference_base_z,
                             normal,
+                            melt_at(p[0], p[1]),
                         );
                     }
                 }
@@ -845,6 +847,7 @@ pub fn bake_maps(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{SnowFrame, SnowMeltColumns, cache};
 
     fn push_quad(
         mesh: &mut SnowMesh,
@@ -891,6 +894,15 @@ mod tests {
             glaze,
         );
         mesh
+    }
+
+    fn uniform_melt(depth: f32) -> Option<SnowMeltColumns> {
+        Some(SnowMeltColumns {
+            origin: [-1.0; 2],
+            cell: 2.0,
+            size: [1, 1],
+            depth_m: vec![depth],
+        })
     }
 
     fn region_params(
@@ -1023,12 +1035,13 @@ mod tests {
 
     #[test]
     fn stained_wet_glazed_and_melted_cavity() {
-        let current = flat_mesh(
+        let mut current = flat_mesh(
             0.7,
             [0.2, 0.5, 0.8, 0.9],
             Some([0.8, 0.2, 0.1, 0.6]),
             Some(0.4),
         );
+        current.melt_columns = uniform_melt(0.3);
         let initial = flat_mesh(1.0, [0.0; 4], None, None);
         let params = region_params(4, 4, SnowNormalSpace::World, 0);
         let baked = bake_maps(&current, Some(&initial), &params).unwrap();
@@ -1050,20 +1063,55 @@ mod tests {
         assert!(approx(soak[1], 0.8, 1e-5));
         assert!(approx(soak[2], 0.3, 1e-4));
         assert!(approx(soak[3], 0.4, 1e-5));
+    }
 
-        // Dry boot print stays in delta without showing fluid melt depth.
-        let dry = flat_mesh(0.7, [0.2, 0.0, 0.0, 0.9], None, None);
-        let baked = bake_maps(&dry, Some(&initial), &params).unwrap();
-        assert!(approx(baked.delta[idx][0], -0.3, 1e-4));
-        assert!(approx(baked.delta[idx][3], 1.0, 1e-6));
-        assert!(approx(baked.soak[idx][2], 0.0, 1e-6));
-        assert!(approx(baked.melt_max, 0.0, 1e-6));
+    #[test]
+    fn dry_print_and_warm_melt_stay_distinct_in_same_bake() {
+        let quad = |left, right, z| {
+            [[left, -1.0, z], [right, -1.0, z], [right, 1.0, z], [left, 1.0, z]]
+        };
+        let mut current = SnowMesh::default();
+        push_quad(
+            &mut current, quad(-1.0, -0.5, 0.6), [0.0, 0.0, 1.0],
+            [0.5, 0.8, 0.0, 0.0], Some([0.0; 4]), None,
+        );
+        push_quad(
+            &mut current, quad(0.0, 0.5, 0.7), [0.0, 0.0, 1.0],
+            [0.0, 0.0, 0.8, 0.0], Some([0.2, 0.2, 0.2, 0.6]), None,
+        );
+        current.velocities.resize(current.positions.len(), [0.0; 3]);
+        current.melt_columns = Some(SnowMeltColumns {
+            origin: [-1.0, -0.25],
+            cell: 0.5,
+            size: [4, 1],
+            depth_m: vec![0.0, 0.0, 0.2, 0.8],
+        });
+        let mut initial = flat_mesh(1.0, [0.0; 4], None, None);
+        initial.velocities.resize(initial.positions.len(), [0.0; 3]);
+        let save = |mesh| SnowFrame { mesh, ..Default::default() };
+        let cached_initial = cache::decode(&cache::encode(&save(initial)).unwrap()).unwrap();
+        let cached_current = cache::decode(&cache::encode_v2(&save(current.clone())).unwrap()).unwrap();
+        let params = region_params(4, 1, SnowNormalSpace::World, 0);
+        for mesh in [&current, &cached_current.mesh] {
+            let baked = bake_maps(mesh, Some(&cached_initial.mesh), &params).unwrap();
+            assert!(approx(baked.delta[0][0], -0.4, 1e-4));
+            assert_eq!(baked.soak[0][2], 0.0); // Broken bonds, no thermal loss.
+            assert!(approx(baked.delta[1][0], -1.0, 1e-4));
+            assert_eq!(baked.soak[1][2], 0.0); // Mechanically removed, not melted.
+            assert!(approx(baked.delta[2][0], -0.3, 1e-4));
+            assert_eq!(baked.soak[2][2], 0.2); // Thermal loss is not the height delta.
+            assert_eq!(baked.soak[3][2], 0.8); // Thermal loss survives total removal.
+            assert_eq!(baked.melt_max, 0.8);
+        }
     }
 
     #[test]
     fn fully_melted_cavity_is_initial_only() {
         let initial = flat_mesh(1.0, [0.0; 4], None, None);
-        let current = SnowMesh::default();
+        let current = SnowMesh {
+            melt_columns: uniform_melt(1.0),
+            ..Default::default()
+        };
         let params = region_params(4, 4, SnowNormalSpace::World, 0);
         let baked = bake_maps(&current, Some(&initial), &params).unwrap();
         assert_eq!(baked.covered_count, 16);
@@ -1079,8 +1127,9 @@ mod tests {
     }
 
     #[test]
-    fn without_initial_delta_is_zero_and_melt_uses_surface() {
-        let current = flat_mesh(0.6, [0.0, 0.35, 0.2, 1.0], None, None);
+    fn without_initial_delta_is_zero_and_melt_is_cumulative() {
+        let mut current = flat_mesh(0.6, [0.0, 0.0, 0.2, 1.0], None, None);
+        current.melt_columns = uniform_melt(0.35);
         let params = region_params(4, 4, SnowNormalSpace::World, 0);
         let baked = bake_maps(&current, None, &params).unwrap();
         let idx = 0;
@@ -1201,6 +1250,7 @@ mod tests {
             Some([0.4, 0.5, 0.6, 0.7]),
             Some(0.25),
         );
+        current.melt_columns = uniform_melt(0.3);
         let mut initial = SnowMesh::default();
         push_quad(
             &mut initial,

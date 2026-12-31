@@ -89,6 +89,7 @@ fn make_hillside_frame(frame: u32, with_air: bool) -> SnowFrame {
             velocities,
             stain,
             glaze,
+            melt_columns: None,
         },
         air,
         ..Default::default()
@@ -107,6 +108,7 @@ fn make_small_snow_frame(frame: u32) -> SnowFrame {
             velocities: vec![[0.0, 0.0, 0.1]; 3],
             stain: vec![[0.5, 0.1, 0.1, 0.8]; 3],
             glaze: vec![0.25; 3],
+            melt_columns: None,
         },
         air: Vec::new(),
         ..Default::default()

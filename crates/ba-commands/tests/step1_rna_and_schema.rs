@@ -1043,6 +1043,36 @@ fn object_children_vectors_and_mix_socket_identifiers() {
     });
 }
 
+#[test]
+fn mix_socket_lookup_follows_the_current_socket_declaration() {
+    shared_engine(|eng| {
+        let mut s = Session::new(eng, "teartest-mix-socket-modes");
+        let out = s.run(
+            r#"
+            const mix = D.materials.new("mix modes").node_tree.nodes.new("ShaderNodeMix");
+            const inputs = mix.inputs;
+            const lookup = () => [inputs.get("Factor").identifier, inputs["A"].identifier,
+                mix.outputs.get("Result").identifier];
+            const initial = lookup();
+            mix.data_type = "VECTOR";
+            mix.factor_mode = "NON_UNIFORM";
+            const vector = lookup();
+            mix.data_type = "FLOAT";
+            return [initial, vector, lookup(), inputs.get("A_Vector")];
+            "#,
+        );
+        assert_eq!(
+            out,
+            json!([
+                ["Factor_Float", "A_Float", "Result_Float"],
+                ["Factor_Vector", "A_Vector", "Result_Vector"],
+                ["Factor_Float", "A_Float", "Result_Float"],
+                null
+            ])
+        );
+    });
+}
+
 /// Stock bpy's sequence forms: `foreach_get`/`foreach_set` take a plain JS array as well as a
 /// typed array (the array is filled in place and the call returns undefined), `Object.bound_box`
 /// is 8 `[x, y, z]` corners, and a ShaderNodeMix's polymorphic sockets are read by name.

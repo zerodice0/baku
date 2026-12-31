@@ -2,7 +2,7 @@ use super::{CaptureGeometry, Light, Material, NodeLight, Settings, ShaderSlots, 
 use glam::Mat4;
 use anyhow::{Result, ensure};
 use ba_fluid_gpu::gpu_context::GpuContext;
-use std::{cell::RefCell, sync::{Arc, LazyLock, Mutex, Weak}};
+use std::sync::{Arc, LazyLock, Mutex, Weak};
 use wgpu::{Buffer, BufferUsages as Usage, ComputePipeline, util::DeviceExt};
 
 #[path="gpu_shadows.rs"]
@@ -39,12 +39,21 @@ pub(in crate::eevee) fn warm() -> Result<()> {
     Ok(())
 }
 
-thread_local! {
-    static FILTER: RefCell<Option<(ComputePipeline, ComputePipeline)>> = const { RefCell::new(None) };
-    static ANGLES: RefCell<Option<(Weak<ShaderSlots>,Buffer)>> = const { RefCell::new(None) };
-    static LTC_TABLE: RefCell<Option<Buffer>> = const { RefCell::new(None) };
-    static FILM_STORAGE: RefCell<Option<FilmStorage>> = const { RefCell::new(None) };
+/// One reusable GPU resource on the process-wide device. Not thread-local: dropping a wgpu buffer
+/// in a thread-local destructor can touch wgpu state that is already destroyed.
+struct Slot<T>(Mutex<Option<T>>);
+
+impl<T> Slot<T> {
+    const fn new() -> Self { Self(Mutex::new(None)) }
+    fn with_borrow_mut<R>(&self, run: impl FnOnce(&mut Option<T>) -> R) -> R {
+        run(&mut self.0.lock().unwrap_or_else(|e| e.into_inner()))
+    }
 }
+
+static FILTER: Slot<(ComputePipeline, ComputePipeline)> = Slot::new();
+static ANGLES: Slot<(Weak<ShaderSlots>,Buffer)> = Slot::new();
+static LTC_TABLE: Slot<Buffer> = Slot::new();
+static FILM_STORAGE: Slot<FilmStorage> = Slot::new();
 
 pub(in crate::eevee) fn release_transient() {
     FILM_STORAGE.with_borrow_mut(|cache| { cache.take(); });
@@ -146,8 +155,7 @@ fn bind(gpu: &GpuContext, pipeline: &ComputePipeline, buffers: &[&Buffer]) -> wg
 const ANGLES_STRIDE: usize = 1+64_usize.div_ceil(5);
 
 fn angle_materials(gpu: &GpuContext, slots: &Arc<ShaderSlots>) -> Option<Buffer> {
-    ANGLES.with(|cache| {
-        let mut cache = cache.borrow_mut();
+    ANGLES.with_borrow_mut(|cache| {
         if let Some((old,buffer)) = cache.as_ref()
             && old.as_ptr()==Arc::as_ptr(slots) && old.strong_count()>0
         { return Some(buffer.clone()); }
@@ -244,8 +252,8 @@ impl FilmBackend {
             || count.div_ceil(64) as u64 > u64::from(limits.max_compute_workgroups_per_dimension)
             || (max_taps * size_of::<Tap>()) as u64 > max
         { return Ok(None); }
-        let (accumulate,resolve) = FILTER.with(|cache| -> Result<_> {
-            if let Some(kernels) = cache.borrow().as_ref() { return Ok(kernels.clone()); }
+        let (accumulate,resolve) = FILTER.with_borrow_mut(|cache| -> Result<_> {
+            if let Some(kernels) = cache.as_ref() { return Ok(kernels.clone()); }
             let scope = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
             let module = gpu.device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label:Some("Realtime film filter"),source:wgpu::ShaderSource::Wgsl(FILM.into()),
@@ -256,7 +264,7 @@ impl FilmBackend {
             });
             let kernels = (compile("accum"),compile("finish"));
             if let Some(error) = pollster::block_on(scope.pop()) { anyhow::bail!("Realtime film filter: {error}"); }
-            *cache.borrow_mut() = Some(kernels.clone());
+            *cache = Some(kernels.clone());
             Ok(kernels)
         })?;
         let scope = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);

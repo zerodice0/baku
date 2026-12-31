@@ -211,6 +211,7 @@ fn make_chunked_snow_frame(
             velocities,
             stain,
             glaze,
+            melt_columns: None,
         },
         air,
         ..Default::default()
@@ -240,6 +241,7 @@ fn make_small_snow_frame(frame: u32, tris: usize, z: f32) -> SnowFrame {
             velocities: vec![[0.0, 0.0, 0.1]; verts],
             stain: vec![[0.5, 0.1, 0.1, 0.8]; verts],
             glaze: vec![0.25; verts],
+            melt_columns: None,
         },
         air: Vec::new(),
         ..Default::default()

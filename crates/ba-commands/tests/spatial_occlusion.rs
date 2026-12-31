@@ -337,8 +337,6 @@ return true;"#,
   const me = D.meshes.new(name + "Me");
   const ob = D.objects.new(name, me);
   C.scene.collection.objects.link(ob);
-  // bulk.mesh_upload takes the raw Float32Array, so the deliberately non-finite vertex stays in
-  // the mesh (from_pydata/foreach_set refuse non-finite values).
   const flat = [];
   for (const p of pts) flat.push(p[0], p[1], p[2]);
   const fv = [], fs = [];
@@ -346,9 +344,47 @@ return true;"#,
   bulk.mesh_upload({object: name, positions: new Float32Array(flat), face_vertices: new Int32Array(fv), face_sizes: new Int32Array(fs)});
 }
 wall("BigWall", [[-2,-4,-2], [1e10,-4,-2], [1e10,-4,2], [-2,-4,2]], [[0,1,2,3]]);
-wall("NanObj", [[-2,-4,-2], [2,-4,2], [NaN,-4,0]], [[0,1,2]]);
+wall("NanObj", [[-2,-4,-2], [2,-4,2], [0,-4,0]], [[0,1,2]]);
 return true;"#,
     );
+    // The native authoring API rejects non-finite positions; saved data may
+    // still contain them, which is the rasterizer behavior tested below.
+    assert_eq!(
+        t.script(
+            r#"try {
+                bulk.mesh_upload({object:"NanObj",
+                    positions:new Float32Array([-2,-4,-2,2,-4,2,NaN,-4,0]),
+                    face_vertices:new Int32Array([0,1,2]), face_sizes:new Int32Array([3])});
+                return null;
+            } catch (e) { return e.code; }"#,
+        ),
+        json!("VALIDATION_ERROR")
+    );
+    let damaged = {
+        let mesh = t.eng.find(ba_core::dom::Kind::Mesh, "NanObjMe").unwrap();
+        let doc = t.eng.document();
+        let record = t.eng.value(mesh).unwrap();
+        let attr = record
+            .array("attribute_storage.dna_attributes")
+            .find(|attr| attr.string("name") == "position")
+            .unwrap();
+        let data = attr.follow("data").unwrap().ptr("data");
+        let mut raw = attr.local_payload(data).unwrap().to_vec();
+        let nan = match doc.header().endian {
+            ba_blend::Endian::Little => f32::NAN.to_le_bytes(),
+            ba_blend::Endian::Big => f32::NAN.to_be_bytes(),
+        };
+        let x = 2 * size_of::<[f32; 3]>();
+        raw[x..x + nan.len()].copy_from_slice(&nan);
+        doc.with_delta(ba_blend::BlockDelta {
+            changed_data: vec![(mesh.old(), data, raw)],
+            ..Default::default()
+        })
+        .unwrap()
+        .to_bytes(ba_blend::Compression::Raw)
+        .unwrap()
+    };
+    t.eng.replace_bytes(damaged).unwrap();
     let p_big = t.ok(
         "camera.project",
         json!({"objects": ["BehindBig", "NanObj"], "occlusion": true}),

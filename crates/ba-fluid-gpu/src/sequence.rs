@@ -1364,6 +1364,29 @@ impl Sequence {
     /// Before skipping a bake or binding a whole sequence, check every file.
     /// A coupled solve may keep volumes in a different directory from meshes.
     pub fn verify(&self, dir: &Path, vdb_dir: Option<&Path>) -> FluidResult<()> {
+        self.verify_files(dir, vdb_dir, None)
+    }
+
+    /// Authenticate a take and recover its authored spray count and final
+    /// nonempty sample's maximum particle age. Counts in the manifest describe
+    /// render topology, not particles (one droplet can occupy 1, 6 or 42 vertices).
+    pub fn verify_spray(&self, dir: &Path, vdb_dir: Option<&Path>) -> FluidResult<(usize, f32)> {
+        let mut spray = (0, 0.0);
+        self.verify_files(dir, vdb_dir, Some(&mut spray))?;
+        Ok(spray)
+    }
+
+    fn verify_files(
+        &self,
+        dir: &Path,
+        vdb_dir: Option<&Path>,
+        mut spray: Option<&mut (usize, f32)>,
+    ) -> FluidResult<()> {
+        let spray_layer = if self.embedded_spray() {
+            Layer::Liquid
+        } else {
+            Layer::Spray
+        };
         for (&layer, samples) in &self.layers {
             let root = if layer == Layer::Vdb {
                 vdb_dir.unwrap_or(dir)
@@ -1372,15 +1395,32 @@ impl Sequence {
             };
             for sample in samples {
                 let data = Self::checked_bytes(root, layer, sample)?;
-                if let Some(bytes) = self.checked_scalar_bytes(root, layer, sample)? {
-                    let n = if self.drop_track(layer)
-                        && self.output.no_mesh
-                        && layer == Layer::Liquid
+                let embedded_fields =
+                    self.drop_track(layer) && self.output.no_mesh && layer == Layer::Liquid;
+                let cache = (embedded_fields || (spray.is_some() && layer == spray_layer))
+                    .then(|| export::read_bfluid_bytes(&data))
+                    .transpose()?;
+                if let Some(cache) = &cache {
+                    if cache.frame != sample.frame {
+                        return Err(invalid(format!("wrong liquid frame {}", cache.frame)));
+                    }
+                    if layer == spray_layer
+                        && let Some(spray) = spray.as_deref_mut()
+                        && !cache.whitewater.is_empty()
                     {
-                        export::read_bfluid_bytes(&data)?.whitewater.len()
-                    } else {
-                        sample.vertices
-                    };
+                        spray.0 += cache.whitewater.len();
+                        spray.1 = cache
+                            .whitewater
+                            .iter()
+                            .map(|drop| drop.meta[1] - drop.pos_life[3])
+                            .fold(0.0, f32::max);
+                    }
+                }
+                if let Some(bytes) = self.checked_scalar_bytes(root, layer, sample)? {
+                    let n = cache
+                        .as_ref()
+                        .filter(|_| embedded_fields)
+                        .map_or(sample.vertices, |decoded| decoded.whitewater.len());
                     decode_scalars(&bytes, sample.frame, n)?;
                 }
                 if let (Some((size, hash)), Some(kind)) = (&sample.sidecar, self.output.sidecar) {
@@ -2138,6 +2178,66 @@ mod tests {
                 .to_string()
                 .contains("0014")
         );
+    }
+
+    #[test]
+    fn strided_spray_round_trips_particles_and_resume_counts_authored_samples() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut session = FluidSession::new();
+        let mut domain = DomainConfig::default();
+        domain.liquid.whitewater.enabled = true;
+        domain.liquid.foam.enabled = true;
+        session.init_domain(domain).unwrap();
+        let mut seq = Sequence::new(
+            &session,
+            1,
+            12,
+            Output {
+                layers: Some(vec![Layer::Spray]),
+                stride: 2,
+                ..Default::default()
+            },
+        ).unwrap();
+        let counts = [0, 1, 2, 3, 1, 0];
+        let mut live = Vec::new();
+        for (index, count) in counts.into_iter().enumerate() {
+            let frame = 1 + 2 * index as u32;
+            let points: Vec<_> = (0..count).map(|slot| crate::GpuWhitewater {
+                pos_life: [frame as f32 * 0.125, slot as f32 * 0.25, 0.5, 0.75],
+                vel_kind: [0.125, 0.25, -0.5, slot as f32],
+                meta: [0.015, 1.0, 0.0, slot as f32],
+            }).collect();
+            let film = vec![0.012; count];
+            let wall = vec![0.04; count];
+            let mut surface = Surface::droplets_with_limits(&points, Some(&film), Some(&wall)).unwrap();
+            let vertices = surface.mesh.vertex_count();
+            surface.scalars.extend([
+                ("film_radius", vec![0.012; vertices]),
+                ("fog_radius", vec![0.008; vertices]),
+                ("wall_limit", vec![0.04; vertices]),
+            ]);
+            live.push((Surface::spray_points(&points).unwrap().mesh.positions, surface.mesh.positions.clone()));
+            let bytes = export::write_bfluid_bytes(&BfluidFrame {
+                frame,
+                whitewater: points,
+                ..Default::default()
+            }).unwrap();
+            seq.record(root, Layer::Spray, frame, Some(&surface), &bytes).unwrap();
+        }
+        seq.seal(root).unwrap();
+
+        let reopened = Sequence::open(root).unwrap();
+        assert_eq!(reopened.verify_spray(root, None).unwrap(), (counts.iter().sum(), 0.25));
+        // Check all exposures, then seek an out-of-order time map. Seeking must
+        // hold an authored sample, including an explicitly empty one.
+        for source_frame in (1..=12).chain([8, 12, 4, 8, 2, 9, 1]) {
+            let (points, surface) = &live[((source_frame - 1) / 2) as usize];
+            let cloud = reopened.load_spray_points(root, source_frame).unwrap();
+            assert_eq!(&cloud.mesh.positions, points, "frame {source_frame}");
+            let drops = reopened.load(root, Layer::Spray, source_frame).unwrap();
+            assert_eq!(&drops.mesh.positions, surface, "frame {source_frame}");
+        }
     }
 
     #[test]

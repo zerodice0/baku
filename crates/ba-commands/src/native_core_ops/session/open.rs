@@ -342,6 +342,8 @@ fn open_with(
     // The external files the replaced scene read are no inputs of this one.
     let old_inputs = std::mem::take(&mut ctx.state.inputs);
     source::loaded(ctx, &result);
+    // Stamp the file we opened, not the state an open-time program leaves behind.
+    let _ = ctx.state.inputs.rebase(ctx.engine);
     let Some(prior) = prior else {
         // A plain open: the file is loaded, nothing ran, and the session is clean whatever the
         // one it replaced was. Retire any warm out-of-process renderer so stale Cycles scene,

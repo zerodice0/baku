@@ -1,4 +1,4 @@
-use super::{CaptureGeometry,Light,LightLinks,LinkSet,Material,Surface,incident,radical_inverse,rgb};
+use super::{CaptureGeometry,Light,LightLinks,LinkSet,Material,Surface,incident,pointcloud,radical_inverse,rgb};
 use crate::{bmesh::Mesh, dom::{geom::TriBvh, render::entity_slot_ids}, scene};
 use anyhow::{Result, ensure};
 use ba_scene_graph::Snapshot;
@@ -72,23 +72,26 @@ pub(super) struct Shadows<'a> {
     world: Mat4,
     words: usize,
     casters: Casters,
+    points: Option<(&'a pointcloud::Clouds<'a>, &'a pointcloud::ShadowCoverage<'a>)>,
 }
 
 impl<'a> Shadows<'a> {
     pub fn new(mesh: &'a Mesh, cache: &'a std::sync::OnceLock<CaptureGeometry>, world: Mat4,
         materials: &'a [Material], lights: &[Light], groups: &'a [u32], links: &'a [LightLinks],
-        snapshot: Option<&Snapshot>,
+        snapshot: Option<&Snapshot>, points: Option<(&'a pointcloud::Clouds<'a>, &'a pointcloud::ShadowCoverage<'a>)>,
     ) -> Result<Option<Self>> {
-        if mesh.faces.is_empty() || (links.is_empty() && !lights.iter().any(|light| light.auxiliary[0] != 0.)) { return Ok(None); }
+        if (mesh.faces.is_empty() && points.is_none()) || (links.is_empty() && !lights.iter().any(|light| light.auxiliary[0] != 0.)) {
+            return Ok(None);
+        }
         let geometry = cache.get_or_init(|| CaptureGeometry::new(mesh));
         let casters = snapshot.map(Casters::read).transpose()?.unwrap_or_default();
-        Ok(Some(Self { geometry,mesh,materials,groups,links,world,words:lights.len().div_ceil(32),casters }))
+        Ok(Some(Self { geometry,mesh,materials,groups,links,world,words:lights.len().div_ceil(32),casters,points }))
     }
 
     pub fn words(&self) -> usize { self.words }
 
     pub(super) fn gpu_source(&self) -> Option<(&CaptureGeometry,Mat4)> {
-        (self.links.is_empty() && self.casters.extra.is_none() && self.casters.disabled_groups.is_empty()
+        (self.points.is_none() && self.links.is_empty() && self.casters.extra.is_none() && self.casters.disabled_groups.is_empty()
             && self.materials.iter().all(|m| m.diffuse[3]>=1.))
             .then_some((self.geometry,self.world))
     }
@@ -120,6 +123,14 @@ impl<'a> Shadows<'a> {
                 && self.casters.disabled_groups.binary_search(&group).is_err()
         }) || self.casters.extra.as_ref().is_some_and(|(geometry, groups)|
             geometry.any_hit_where(origin,ray,limit,|tri| linked(groups[tri as usize])))
+            || self.points.is_some_and(|(points,coverage)| {
+                let origin = glam::DVec3::from_array(origin).as_vec3();
+                let ray = glam::DVec3::from_array(ray).as_vec3();
+                let limit = limit as f32;
+                let light = limit.is_finite().then(|| origin+ray*limit);
+                points.ray(origin,ray,0.,limit,light,ray.any_orthonormal_pair().0,pointcloud::RayPass::Shadow,
+                    |_,group| linked(group),coverage).is_some()
+            })
     }
 
     #[allow(clippy::too_many_arguments)]

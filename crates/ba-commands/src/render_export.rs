@@ -1823,6 +1823,76 @@ mod tests {
     }
 
     #[test]
+    fn archive_library_passes_farm_export_and_seals_owner_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let library = root.join("lib/mat.blend");
+        let texture = root.join("lib/tex/albedo.png");
+        let scratch = root.join("scratch");
+        std::fs::create_dir_all(texture.parent().unwrap()).unwrap();
+        std::fs::create_dir(&scratch).unwrap();
+
+        let mut master = cycles_engine();
+        let image = master.create(ba_core::dom::Kind::Image, "Albedo").unwrap();
+        master.set_image_filepath(image, "//tex/albedo.png").unwrap();
+        master.file_save_exact(&library).unwrap();
+        std::fs::write(&texture, b"png").unwrap();
+
+        let build = |archive_path: &str| {
+            let eng = cycles_engine();
+            let mut raw = eng.document().as_bytes().to_vec();
+            let owner = insert_block(&mut raw, *b"LI\0\0", "Library", |dna, sdna, payload| {
+                set_id_name(dna, payload, "LImat.blend");
+                set_id_path(dna, sdna, payload, "//lib/mat.blend");
+            });
+            let ptr_sz = Blend::parse(&raw).unwrap().header().pointer_size;
+            let archive = insert_block(&mut raw, *b"LI\0\0", "Library", |dna, sdna, payload| {
+                set_id_name(dna, payload, "LImat.blend.001");
+                set_id_path(dna, sdna, payload, archive_path);
+                let flag = dna.field(sdna, "flag").unwrap();
+                let archive = ba_blend::linked::LIBRARY_FLAG_IS_ARCHIVE;
+                payload[flag.offset..flag.offset + flag.size]
+                    .copy_from_slice(&archive.to_le_bytes()[..flag.size]);
+                let parent = dna.field(sdna, "archive_parent_library").unwrap();
+                payload[parent.offset..parent.offset + ptr_sz]
+                    .copy_from_slice(&owner.to_le_bytes()[..ptr_sz]);
+            });
+            insert_block(&mut raw, *b"ID\0\0", "ID", |dna, sdna, payload| {
+                set_id_name(dna, payload, "IMAlbedo");
+                let lib = dna.field(sdna, "lib").unwrap();
+                payload[lib.offset..lib.offset + ptr_sz]
+                    .copy_from_slice(&archive.to_le_bytes()[..ptr_sz]);
+            });
+            let mut eng = NativeEngine::from_bytes(&raw).unwrap();
+            eng.file_set_filepath(Some(root.join("shot.blend").to_str().unwrap())).unwrap();
+            eng
+        };
+
+        let eng = build("//lib/mat.blend");
+        eligible_in_root(&eng, &root).unwrap();
+        let collected = eligible_with_mode(&eng, Mode::Home, &[]).unwrap();
+        assert_eq!(collected.assets, BTreeSet::from([library.clone(), texture]));
+        let sealed = seal_detailed(&eng, &scratch).unwrap();
+        let index = ba_protocol::farm::linked::Index::parse(&sealed).unwrap().unwrap();
+        assert_eq!(index.files.len(), 2);
+        let scene = Blend::parse(&sealed[..index.scene_len]).unwrap();
+        let paths: Vec<_> = scene.ids("LI").map(record_path).collect();
+        assert_eq!(paths.len(), 2);
+        assert_eq!(paths[0], paths[1]);
+        assert!(index.files.iter().any(|(slot, _)| paths[0] == format!("//{slot}")));
+        let linked_image = scene.linked_ids().find(|id| id.code == "IM").unwrap();
+        let archive = scene.get(linked_image.library).unwrap();
+        assert_ne!(archive.ptr("archive_parent_library"), 0);
+        assert_eq!(record_path(archive), paths[0]);
+
+        // The archive is not an alias for its owner: its own path still
+        // participates in the same export boundary checks as any library.
+        let outside = root.join("../outside.blend");
+        let eng = build(outside.to_str().unwrap());
+        assert_eq!(eligible_in_root(&eng, &root), Err(ASSET_OUTSIDE_ROOT));
+    }
+
+    #[test]
     fn compress_blend_zstd_writes_seekable_frames_and_roundtrips_blend() {
         use std::io::Write;
         let dir = tempfile::tempdir().unwrap();

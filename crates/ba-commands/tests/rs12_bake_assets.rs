@@ -443,6 +443,17 @@ for (const o of C.view_layer.objects) o.select_set(o.name === "CubeB");
 for (const name of ["ClothA", "ClothB"]) D.objects.get(name).modifiers.new("Cloth", "CLOTH");
 "#,
     );
+    let blend = root.join("physics.blend");
+    call(
+        &mut eng,
+        &mut state,
+        &mut cfg,
+        &specs,
+        &names,
+        HandlerRegistry::shared().handler("session.save").unwrap(),
+        json!({"path": blend}),
+    )
+    .expect("save the document before writing cloth point caches");
 
     let baked = call(
         &mut eng,

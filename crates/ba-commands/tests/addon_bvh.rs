@@ -1164,7 +1164,8 @@ fn adverse_run(engine: &mut NativeEngine) {
 
     let header = "HIERARCHY\nROOT Root\n{\n  OFFSET 0.0 0.0 0.0\n  CHANNELS 3 Xrotation Yrotation Zrotation\n";
     let tail = "MOTION\nFrames: 2\nFrame Time: 0.0333333\n0 0 0\n1 2 3\n";
-    let cases: [(&str, String, &str); 6] = [
+    let cases: [(&str, String, &str); 7] = [
+        ("unnamed_root", format!("HIERARCHY\nROOT {{\n}}\n{tail}"), "name"),
         (
             "one_token_joint",
             format!(

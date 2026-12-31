@@ -4,6 +4,7 @@ use super::data_blocks::{operator_bool, operator_int, operator_string};
 
 use crate::native_script_ops::rna::file_exr;
 mod image;
+pub(in crate::native_script_ops) use image::reload_tiled;
 mod scopes;
 mod project;
 mod uv_coords;

@@ -40,9 +40,21 @@ fn handle_describe(
     params: &Value,
 ) -> Result<Value, CommandError> {
     let engine = &*ctx.engine;
-    schema_oracle::describe_with_poll(params, |id| {
+    let result = schema_oracle::describe_with_poll(params, |id| {
         ba_bl_ops::find_spec(id).and_then(|spec| live_poll_error(engine, spec))
-    })
+    })?;
+    #[cfg(feature = "script")]
+    if result["kind"] == "operator"
+        && let Some(off) = result["id"].as_str().and_then(|id| {
+            crate::native_script_ops::python_operator_poll_error(ctx.config, id)
+        })
+    {
+        let mut result = result;
+        result["headless_safe"] = json!(false);
+        result["poll_error"] = json!(off);
+        return Ok(result);
+    }
+    Ok(result)
 }
 
 /// bConstraint.flag bit of the constraint context.constraint names.

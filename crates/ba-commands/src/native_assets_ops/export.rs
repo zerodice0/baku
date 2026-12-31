@@ -4481,6 +4481,9 @@ fn export(ctx: &mut NativeContext<'_>, params: &Value, qa: bool) -> Result<Value
         let gltf_params = parse_gltf_params(params)?;
         let object_index = scene::ObjectIndex::new(ctx.engine);
         let mut deformation = deform::collect(ctx.engine, &object_index, wanted.as_ref(), selection.apply_modifiers, &mut warnings)?;
+        if !qa {
+            deformation.collect_loose_rigs(ctx.engine, &object_index, wanted.as_ref())?;
+        }
         if gltf_params.extras { deformation.capture_gltf_extras(ctx.engine)?; }
         let camera_fovs = gltf_params.cameras && gltf_params.pointer_animation;
         // Bare frame bounds still request a baked slice; glTF's default mode
@@ -4528,6 +4531,7 @@ fn export(ctx: &mut NativeContext<'_>, params: &Value, qa: bool) -> Result<Value
             Ok::<_, CommandError>((staged, len))
         };
         objects = written;
+        objects.extend(deformation.loose_rigs().iter().map(|rig| rig.name.clone()));
         if qa && objects.iter().any(|name| {
             object_index.get(name).is_some_and(|object| {
                 ba_core::blend_bridge::object_has_export_animation(ctx.engine.document(), object.old())
@@ -4563,7 +4567,7 @@ fn export(ctx: &mut NativeContext<'_>, params: &Value, qa: bool) -> Result<Value
             .map_err(|e| failed(format!("Could not write the exported glTF: {e}")));
         // Textures are resized before the geometry is compressed: a
         // compressed file's views cannot be moved.
-        let mut rewritten = !mesh_nodes.is_empty();
+        let mut rewritten = !mesh_nodes.is_empty() || !deformation.loose_rigs().is_empty();
         if animate || rewritten {
             let animated = if mode == Some(animation::AnimationMode::NlaTracks) {
                 animation::write_nla(ctx.engine, &object_index, &mut json, &mut bin, base_len, &mut deformation,
@@ -4686,7 +4690,7 @@ fn export(ctx: &mut NativeContext<'_>, params: &Value, qa: bool) -> Result<Value
         let mut deform = if format == Format::Fbx {
             let objects = scene::ObjectIndex::new(ctx.engine);
             let mut deform = deform::collect(ctx.engine, &objects, wanted.as_ref(), selection.apply_modifiers, &mut warnings)?;
-            deform.collect_fbx_rigs(ctx.engine, &objects, wanted.as_ref())?;
+            deform.collect_loose_rigs(ctx.engine, &objects, wanted.as_ref())?;
             deform
         } else {
             deform::Deformations::default()

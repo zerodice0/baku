@@ -293,7 +293,15 @@ impl FileHost for SessionFiles<'_> {
                 }
             }
         }
-        let result = kept.and_then(|()| self.direct.publish(outputs));
+        let result = kept.and_then(|()| {
+            self.direct.publish_tracked(outputs, self.roots.is_none(), || {
+                // An in-place attempt can partially write even when it returns an error.
+                // Stamp it for the journal even if an earlier write kept the preimage.
+                for key in &tracked {
+                    self.journal.after_write(key);
+                }
+            })
+        });
         // Only a publication that committed makes what the files hold the session's.
         match &result {
             Ok(()) => {

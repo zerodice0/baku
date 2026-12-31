@@ -166,6 +166,10 @@ fn native_operators_that_run_python_are_refused() {
         for op in ["script.python_file_run", "script.reload", "text.run_script"] {
             let described = s.ok("schema.describe", json!({"id": op, "kind": "operator"}));
             assert_eq!(described["headless_safe"], json!(false), "{op}: {described}");
+            assert!(
+                described["poll_error"].as_str().is_some_and(|why| why.contains("Python is disabled")),
+                "{op}: {described}"
+            );
             let poll = s.ok(
                 "script.run",
                 json!({"code": format!("return Boolean(bpy.ops.{op}.poll());")}),
@@ -181,6 +185,22 @@ fn native_operators_that_run_python_are_refused() {
         );
         assert_eq!(out["result"], json!(["FINISHED"]), "{out}");
         let _ = std::fs::remove_dir_all(&dir);
+    });
+}
+
+#[test]
+fn operator_schema_accounts_for_python_configuration() {
+    shared_engine(|eng| {
+        let mut s = Session::new(eng);
+        let params = json!({"id":"script.python_file_run", "kind":"operator"});
+        let disabled = s.ok("schema.describe", params.clone());
+        assert_eq!(disabled["headless_safe"], false, "{disabled}");
+        assert!(disabled["poll_error"].as_str().is_some_and(|why| why.contains("Python is disabled")));
+
+        s.cfg.python_interpreter = "python3".into();
+        let configured = s.ok("schema.describe", params);
+        assert_eq!(configured["headless_safe"], true, "{configured}");
+        assert!(configured["poll_error"].is_null(), "{configured}");
     });
 }
 
@@ -323,6 +343,7 @@ fn file_generation_advances_and_stale_handles_fail_cleanly() {
         // With a selection and an active object: the dedicated API re-acquires the context, and
         // the generation still advances exactly as it does without one.
         s.ok("session.open", json!({"path": prior.clone()}));
+        advanced(&s, "session.open before changing the selection");
         s.ok(
             "script.run",
             json!({"code": "for (const o of D.objects) o.select_set(true); C.view_layer.objects.active = D.objects.get('PriorKeep'); return [D.objects.length, C.view_layer.objects.active.name];"}),
@@ -333,6 +354,7 @@ fn file_generation_advances_and_stale_handles_fail_cleanly() {
 
         // Stale Object + Mesh wrappers across session.open, with the selection present.
         s.ok("session.open", json!({"path": prior.clone()}));
+        advanced(&s, "session.open before the stale open probe");
         let code = format!(
             "for (const o of D.objects) o.select_set(true);
 \
@@ -354,6 +376,7 @@ fn file_generation_advances_and_stale_handles_fail_cleanly() {
             json!(other.to_string_lossy())
         );
         let out = s.ok("script.run", json!({"code": code}));
+        advanced(&s, "session.open within script.run");
         for key in ["object", "mesh"] {
             let row = out["result"][key]
                 .as_array()
@@ -388,6 +411,7 @@ fn file_generation_advances_and_stale_handles_fail_cleanly() {
 \
                     return out;";
         let out = s.ok("script.run", json!({"code": code}));
+        advanced(&s, "session.reset within script.run");
         for key in ["object", "scene"] {
             let row = out["result"][key]
                 .as_array()

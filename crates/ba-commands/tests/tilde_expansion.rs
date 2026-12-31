@@ -40,10 +40,22 @@ const NON_PATH: &[(&str, &str, &str)] = &[
         "an exchange format name picked from the file extension, not a path",
     ),
     (
+        "asset.export",
+        "relative_paths",
+        "a boolean selecting how paths are written into an exported asset",
+    ),
+    ("asset.export", "root_prim_path", "a USD prim identifier inside the stage"),
+    ("asset.import", "prim_path_mask", "a USD prim identifier inside the stage"),
+    ("asset.import", "relative_path", "a boolean selecting how an Alembic reference is stored"),
+    (
         "render.frame",
         "file_format",
         "an image format name (PNG/JPEG/OPEN_EXR), not a file",
     ),
+    ("render.sequence", "file_format", "an image format name, not a file"),
+    ("render.frame", "ext_sources", "extension assignments of the form ID=path or ID=URL"),
+    ("render.sequence", "ext_sources", "extension assignments of the form ID=path or ID=URL"),
+    ("mocap.import_bvh", "bvh_text", "inline BVH source text, not a file"),
     (
         "scene.inspect",
         "name_prefix",
@@ -99,6 +111,7 @@ fn looks_like_path(name: &str, schema: &Value) -> bool {
 fn takes_strings(schema: &Value) -> bool {
     match schema.get("type") {
         Some(Value::String(kind)) if kind == "string" => true,
+        Some(Value::String(kind)) if kind == "array" => schema.get("items").is_some_and(takes_strings),
         Some(Value::Array(kinds)) => kinds.iter().any(|kind| kind == "string"),
         _ => schema
             .get("anyOf")
@@ -182,6 +195,33 @@ fn every_spec_path_parameter_is_in_the_single_expansion_list() {
             param_schema(&specs, cmd, param).is_some(),
             "NON_PATH names {cmd} {param} ({why}), which no registered spec has"
         );
+    }
+}
+
+#[test]
+fn expands_asset_destinations_and_batch_input_paths() {
+    let root = std::env::temp_dir().join("ba-path-contract");
+    let blend = root.join("scene.blend");
+    let blend = blend.to_str().unwrap();
+    for (cmd, mut params, expected) in [
+        (
+            "asset.import",
+            json!({"import_textures_dir": "//textures"}),
+            json!({"import_textures_dir": root.join("textures")}),
+        ),
+        (
+            "macro.run",
+            json!({"inputs": ["//fixtures/*.glb"], "out": "//review"}),
+            json!({"inputs": [root.join("fixtures").join("*.glb")], "out": root.join("review")}),
+        ),
+        (
+            "program.run",
+            json!({"inputs": ["//fixtures/prop.blend"]}),
+            json!({"inputs": [root.join("fixtures").join("prop.blend")]}),
+        ),
+    ] {
+        ba_commands::expand_path_params(cmd, &mut params, blend).unwrap();
+        assert_eq!(params, expected, "{cmd}");
     }
 }
 

@@ -41,6 +41,7 @@ enum Op {
     Mapping(usize, [Input; 4]), Image(Input, TextureSet, bool, Projection),
     Environment(Input, Texture, bool, bool, bool), Squeeze([Input; 3]),
     Attribute(Box<str>, Vec4, &'static str),
+    PointInfo(&'static str),
     Node(Kind, Box<[Input]>),
     // bump index, invert; strength, distance, filter width, height, normal
     Bump(usize, bool, [Input; 5]),
@@ -334,6 +335,7 @@ impl<'a> Compiler<'a> {
                 }
                 _ => bail!("unsupported realtime texture coordinate {out}"),
             }),
+            "point_info" => Op::PointInfo(out),
             "geometry" if out == "position" => Op::Coord(Coord::Position),
             "geometry" if matches!(out, "normal" | "true_normal") => Op::Coord(Coord::Normal),
             "geometry" if matches!(out, "incoming" | "backfacing" | "tangent") => Op::Node(Kind::Context(match out {
@@ -640,6 +642,7 @@ pub(super) struct Frame<'a> {
     pub world: Mat4, pub orthographic: bool, pub material_index: f32, pub vertex: bool,
     pub attributes: Option<&'a super::attributes::Attributes<'a>>,
     pub point_attributes: Option<&'a (dyn Fn(&str) -> Option<Vec4> + Sync)>,
+    pub point_clouds: Option<&'a super::pointcloud::Clouds<'a>>,
     pub lighting: Option<super::Lighting<'a>>,
 }
 
@@ -787,7 +790,7 @@ impl Program {
         let coords = Coordinates { inverse:Mat4::IDENTITY, forward:Mat4::IDENTITY, origin:Vec3::ZERO,
             scale:Vec3::ONE, object:ObjectInfo::default(), group:0, world_ray:true };
         let frame = Frame { world:Mat4::IDENTITY, orthographic:false, material_index:0., vertex:true,
-            attributes:None, point_attributes:None, lighting:None };
+            attributes:None, point_attributes:None, point_clouds:None, lighting:None };
         let uv = [Vec4::ZERO];
         self.evaluate(scratch,&[surface],&uv,&[],frame,coords);
         super::rgb(scratch.closures[self.root][0].emission)
@@ -1017,7 +1020,7 @@ impl Program {
             } else { [Vec3::ZERO;2] }
         } else { [Vec3::ZERO;2] };
         let frame = Frame { world:Mat4::IDENTITY, orthographic:false, material_index:0., vertex:true,
-            attributes:None,point_attributes:None,lighting:None };
+            attributes:None,point_attributes:None,point_clouds:None,lighting:None };
         self.run_tile(scratch,surfaces,uv,&[],frame,coords,tangent);
         std::array::from_fn(|i| scratch.values[self.root][i].truncate())
     }
@@ -1052,7 +1055,9 @@ impl Program {
                 points.generated[i] = if coords.world_ray {
                     points.position[i]
                 } else {
-                    let generated = (points.object[i] - coords.origin)*coords.scale + Vec3::splat(0.5);
+                    let object = frame.point_clouds.and_then(|clouds| clouds.source(surface.material as usize,points.pixel[i].source))
+                        .map_or(points.object[i],|(cloud,index)| cloud.local_center(index));
+                    let generated = (object - coords.origin)*coords.scale + Vec3::splat(0.5);
                     (generated*262144.).round()/262144.
                 };
             }
@@ -1110,16 +1115,28 @@ impl Program {
                             continue;
                         }
                         Op::Attribute(name,missing,out) => {
+                            let source = points.pixel[lane].source;
+                            let point = frame.point_clouds.and_then(|clouds| clouds.source(surfaces[lane].material as usize,source));
                             let value = frame.point_attributes.and_then(|attributes| attributes(name))
+                                .or_else(|| point.and_then(|(cloud,index)| cloud.attribute(name,index)))
                                 .or_else(|| frame.attributes.and_then(|attributes| {
                                     if name.starts_with(".cycles.obj.") || name.starts_with(".cycles.inst.") {
                                         attributes.uniform(name,coords.group)
-                                    } else { attributes.varying(name,points.pixel[lane].source) }
+                                    } else if point.is_none() { attributes.varying(name,source) } else { None }
                                 })).unwrap_or(*missing);
                             match *out {
                                 "alpha" => number(value.w),
                                 "fac" => number(value.truncate().element_sum()/3.),
                                 _ => value.truncate().extend(1.),
+                            }
+                        }
+                        Op::PointInfo(out) => {
+                            let point = frame.point_clouds.and_then(|clouds|
+                                clouds.source(surfaces[lane].material as usize,points.pixel[lane].source));
+                            match *out {
+                                "position" => point.map_or(Vec3::ZERO,|(cloud,index)| cloud.point(index).0).extend(1.),
+                                "radius" => number(point.map_or(0.,|(cloud,index)| cloud.point(index).1)),
+                                _ => number(super::pointcloud::random(point.map_or(0,|(_,index)| index))),
                             }
                         }
                         Op::Coord(kind) => match *kind { Coord::Position => points.position[lane], Coord::Normal => points.normal[lane], Coord::Object => points.object[lane],

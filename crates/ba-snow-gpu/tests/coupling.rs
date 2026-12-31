@@ -389,7 +389,7 @@ fn warm_37c_blood_melts_deeper_cavity_and_more_ice_mass_than_cold_0_5c_control()
 
     // Gentle low-speed pour so impact momentum alone does NOT blast a deep crater;
     // thermal phase-change melting (37 C vs 0.5 C) must drive the cavity & mass loss!
-    let run_thermal = |temp_c: f32| -> (usize, usize, f32, f32, usize) {
+    let run_thermal = |temp_c: f32| {
         let mut snow = make_snow_pad(
             Arc::clone(&ctx),
             [-0.45, -0.45, -0.05],
@@ -469,11 +469,14 @@ fn warm_37c_blood_melts_deeper_cavity_and_more_ice_mass_than_cold_0_5c_control()
             .filter(|(pos, st)| pos[0].hypot(pos[1]) > max_liq_r + 0.08 && st[3] > 0.02)
             .count();
 
-        (initial_pts, removed_pts, melted_mass, center_top, pink_outer)
+        let melt_depth = frame.mesh.melt_columns.as_ref().map_or(0.0, |columns| {
+            columns.depth_m.iter().copied().fold(0.0, f32::max)
+        });
+        (initial_pts, removed_pts, melted_mass, center_top, pink_outer, melt_depth)
     };
 
-    let (init_w, rem_warm, mass_warm, top_warm, pink_warm) = run_thermal(37.0);
-    let (_init_c, rem_cold, mass_cold, top_cold, _pink_cold) = run_thermal(0.5);
+    let (init_w, rem_warm, mass_warm, top_warm, pink_warm, depth_warm) = run_thermal(37.0);
+    let (_init_c, rem_cold, mass_cold, top_cold, _pink_cold, depth_cold) = run_thermal(0.5);
 
     println!(
         "thermal proof (init={init_w} pts): WARM 37C removed={rem_warm} melted_mass={mass_warm:.4}kg center_top={top_warm:.4}m outer_pink={pink_warm} | COLD 0.5C removed={rem_cold} melted_mass={mass_cold:.4}kg center_top={top_cold:.4}m"
@@ -485,6 +488,10 @@ fn warm_37c_blood_melts_deeper_cavity_and_more_ice_mass_than_cold_0_5c_control()
     assert!(
         top_warm + 0.015 < top_cold,
         "37C blood must melt a measurably deeper cavity than 0.5C control (warm top={top_warm:.4}m vs cold top={top_cold:.4}m)"
+    );
+    assert!(
+        depth_warm > depth_cold,
+        "thermal export must record a deeper melt column for the warm pour ({depth_warm:.4}m vs {depth_cold:.4}m)"
     );
     assert_eq!(
         pink_warm, 0,

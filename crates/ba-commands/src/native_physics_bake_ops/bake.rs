@@ -730,8 +730,10 @@ fn bake_selected(
             if !objects.is_empty() {
                 match rigid::run_cpu(ctx, request, &objects, false) {
                     Ok(mut result) => {
-                        if let Some(Value::Array(items)) = result.get_mut("baked").map(Value::take) {
-                            baked.extend(items);
+                        for (rows, key) in [(&mut baked, "baked"), (&mut skipped, "skipped")] {
+                            if let Some(Value::Array(items)) = result.get_mut(key).map(Value::take) {
+                                rows.extend(items);
+                            }
                         }
                     }
                     Err(error) if error.code == ErrorCode::JobCancelled => return Err(error),

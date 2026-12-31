@@ -1,8 +1,8 @@
 //! `.bsnow` binary frames: little-endian, versioned, checksummed.
 
 use crate::{
-    AirborneSnow, ClingPoint, SnowError, SnowFrame, SnowMesh, SnowResult, SolidContactFrame,
-    SolidVertexContact,
+    AirborneSnow, ClingPoint, SnowError, SnowFrame, SnowMeltColumns, SnowMesh, SnowResult,
+    SolidContactFrame, SolidVertexContact,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
@@ -32,6 +32,9 @@ const FLAG_HAS_STAIN: u32 = 2;
 const FLAG_HAS_GLAZE: u32 = 4;
 pub const FLAG_HAS_CONTACTS: u32 = 8;
 pub const FLAG_HAS_CLING: u32 = 16;
+const FLAG_HAS_MELT_COLUMNS: u32 = 32;
+const MELT_COLUMNS_VERSION: u32 = 1;
+const MELT_COLUMNS_HEADER: usize = 24;
 const POS_CHUNK_STRIDE: usize = 24 + VERT_CHUNK * 6;
 const CONTACT_RECORD: usize = 24;
 const CLING_RECORD: usize = 64;
@@ -100,6 +103,7 @@ struct Layout {
     glaze_len: usize,
     has_contacts: bool,
     has_cling: bool,
+    has_melt_columns: bool,
     total_len: usize,
 }
 
@@ -126,6 +130,7 @@ impl Layout {
         has_glaze: bool,
         has_contacts: bool,
         has_cling: bool,
+        has_melt_columns: bool,
     ) -> SnowResult<Self> {
         let overflow = || invalid("snow frame exceeds format limits");
         let chunk_count = if vertex_count == 0 {
@@ -210,12 +215,13 @@ impl Layout {
             glaze_len,
             has_contacts,
             has_cling,
+            has_melt_columns,
             total_len,
         })
     }
 
     pub(crate) fn has_trailing(&self) -> bool {
-        self.has_contacts || self.has_cling
+        self.has_contacts || self.has_cling || self.has_melt_columns
     }
 
     fn flags(&self) -> u32 {
@@ -234,6 +240,9 @@ impl Layout {
         }
         if self.has_cling {
             f |= FLAG_HAS_CLING;
+        }
+        if self.has_melt_columns {
+            f |= FLAG_HAS_MELT_COLUMNS;
         }
         f
     }
@@ -310,7 +319,8 @@ fn parse_header_meta(bytes: &[u8]) -> SnowResult<(Header, Layout)> {
             | FLAG_HAS_STAIN
             | FLAG_HAS_GLAZE
             | FLAG_HAS_CONTACTS
-            | FLAG_HAS_CLING)
+            | FLAG_HAS_CLING
+            | FLAG_HAS_MELT_COLUMNS)
         != 0
     {
         return Err(corrupt("unknown .bsnow flags"));
@@ -366,6 +376,7 @@ fn parse_header_meta(bytes: &[u8]) -> SnowResult<(Header, Layout)> {
         has_glaze,
         has_contacts,
         has_cling,
+        flags & FLAG_HAS_MELT_COLUMNS != 0,
     )
     .map_err(|_| corrupt("invalid .bsnow layout"))?;
     if layout.chunk_count != chunk_count as usize {
@@ -821,6 +832,7 @@ fn trailing_len(
     layout: &Layout,
     contacts: &[SolidContactFrame],
     cling: &[ClingPoint],
+    melt_columns: Option<&SnowMeltColumns>,
 ) -> SnowResult<usize> {
     let overflow = || invalid("snow frame exceeds format limits");
     let mut len = layout.total_len;
@@ -846,6 +858,12 @@ fn trailing_len(
             .and_then(|value| len.checked_add(value))
             .ok_or_else(overflow)?;
     }
+    if let Some(columns) = melt_columns {
+        len = align16(len)
+            .and_then(|n| n.checked_add(MELT_COLUMNS_HEADER))
+            .and_then(|n| columns.depth_m.len().checked_mul(4).and_then(|size| n.checked_add(size)))
+            .ok_or_else(overflow)?;
+    }
     Ok(len)
 }
 
@@ -864,7 +882,7 @@ fn read_trailing_padding(bytes: &[u8], cursor: &mut usize) -> SnowResult<()> {
 fn decode_trailing(
     bytes: &[u8],
     layout: &Layout,
-) -> SnowResult<(Vec<SolidContactFrame>, Vec<ClingPoint>)> {
+) -> SnowResult<(Vec<SolidContactFrame>, Vec<ClingPoint>, Option<SnowMeltColumns>)> {
     let mut cursor = layout.total_len;
     let mut contacts = Vec::new();
     let mut cling = Vec::new();
@@ -980,10 +998,37 @@ fn decode_trailing(
         }
         cursor = end;
     }
+    let melt_columns = if layout.has_melt_columns {
+        read_trailing_padding(bytes, &mut cursor)?;
+        let head = section(bytes, cursor, MELT_COLUMNS_HEADER)?;
+        cursor += MELT_COLUMNS_HEADER;
+        if read_u32(head, 0)? != MELT_COLUMNS_VERSION {
+            return Err(corrupt("unsupported snow melt columns version"));
+        }
+        let size = [read_u32(head, 16)?, read_u32(head, 20)?];
+        let data_len = (size[0] as usize)
+            .checked_mul(size[1] as usize)
+            .and_then(|count| count.checked_mul(4))
+            .ok_or_else(|| corrupt("snow melt columns size overflow"))?;
+        let raw = section(bytes, cursor, data_len)?;
+        cursor += data_len;
+        let columns = SnowMeltColumns {
+            origin: [read_f32(head, 4)?, read_f32(head, 8)?],
+            cell: read_f32(head, 12)?,
+            size,
+            depth_m: raw.as_chunks::<4>().0.iter().copied().map(f32::from_le_bytes).collect(),
+        };
+        if !columns.is_valid() {
+            return Err(corrupt("invalid snow melt columns"));
+        }
+        Some(columns)
+    } else {
+        None
+    };
     if cursor != bytes.len() {
         return Err(corrupt("trailing .bsnow data after frame"));
     }
-    Ok((contacts, cling))
+    Ok((contacts, cling, melt_columns))
 }
 
 /// Encode the legacy BSNOW001 layout for compatibility with existing cache users.
@@ -993,6 +1038,10 @@ pub fn encode(frame: &SnowFrame) -> SnowResult<Vec<u8>> {
     let has_glaze = !mesh.glaze.is_empty();
     let has_contacts = !frame.contacts.is_empty();
     let has_cling = !frame.cling.is_empty();
+    let melt_columns = mesh.melt_columns.as_ref();
+    if melt_columns.is_some_and(|columns| !columns.is_valid()) {
+        return Err(invalid("invalid snow melt columns"));
+    }
     if mesh.positions.len() != mesh.normals.len()
         || mesh.positions.len() != mesh.surface.len()
         || mesh.positions.len() != mesh.velocities.len()
@@ -1069,9 +1118,10 @@ pub fn encode(frame: &SnowFrame) -> SnowResult<Vec<u8>> {
         has_glaze,
         has_contacts,
         has_cling,
+        melt_columns.is_some(),
     )?;
 
-    let full_len = trailing_len(&layout, &frame.contacts, &frame.cling)?;
+    let full_len = trailing_len(&layout, &frame.contacts, &frame.cling, melt_columns)?;
     let mut bytes = Vec::with_capacity(full_len);
     bytes.resize(layout.total_len, 0);
     let (global_min, global_max) = {
@@ -1258,6 +1308,21 @@ pub fn encode(frame: &SnowFrame) -> SnowResult<Vec<u8>> {
             bytes.extend_from_slice(&record);
         }
     }
+    if let Some(columns) = melt_columns {
+        let aligned =
+            align16(bytes.len()).ok_or_else(|| invalid("snow frame exceeds format limits"))?;
+        bytes.resize(aligned, PAD);
+        bytes.extend_from_slice(&MELT_COLUMNS_VERSION.to_le_bytes());
+        for value in [columns.origin[0], columns.origin[1], columns.cell] {
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+        for size in columns.size {
+            bytes.extend_from_slice(&size.to_le_bytes());
+        }
+        for &depth in &columns.depth_m {
+            bytes.extend_from_slice(&depth.to_le_bytes());
+        }
+    }
     if bytes.len() != full_len {
         return Err(invalid("internal snow trailing size mismatch"));
     }
@@ -1405,10 +1470,10 @@ pub fn decode_v1(bytes: &[u8]) -> SnowResult<SnowFrame> {
     } else {
         Vec::new()
     };
-    let (contacts, cling) = if layout.has_trailing() {
+    let (contacts, cling, melt_columns) = if layout.has_trailing() {
         decode_trailing(bytes, &layout)?
     } else {
-        (Vec::new(), Vec::new())
+        (Vec::new(), Vec::new(), None)
     };
     if vertex_count == 0 {
         for axis in 0..3 {
@@ -1436,6 +1501,7 @@ pub fn decode_v1(bytes: &[u8]) -> SnowResult<SnowFrame> {
             velocities,
             stain,
             glaze,
+            melt_columns,
         },
         air,
         contacts,
@@ -2368,6 +2434,9 @@ pub fn frame_heap_bytes(frame: &SnowFrame) -> usize {
         .saturating_add(m.indices.len().saturating_mul(size_of::<u32>()))
         .saturating_add(m.stain.len().saturating_mul(size_of::<[f32; 4]>()))
         .saturating_add(m.glaze.len().saturating_mul(size_of::<f32>()))
+        .saturating_add(m.melt_columns.as_ref().map_or(0, |columns| {
+            columns.depth_m.len().saturating_mul(size_of::<f32>())
+        }))
         .saturating_add(frame.air.len().saturating_mul(size_of::<AirborneSnow>()))
         .saturating_add(contact_bytes)
         .saturating_add(frame.cling.len().saturating_mul(size_of::<ClingPoint>()))
@@ -3031,6 +3100,7 @@ mod tests {
                 ],
                 stain: Vec::new(),
                 glaze: Vec::new(),
+                melt_columns: None,
             },
             air: vec![AirborneSnow {
                 position: [1.0, 2.0, 3.0],
@@ -3155,6 +3225,7 @@ mod tests {
                 velocities,
                 stain: Vec::new(),
                 glaze: Vec::new(),
+                melt_columns: None,
             },
             air: Vec::new(),
             ..Default::default()
@@ -3242,6 +3313,7 @@ mod tests {
                     velocities,
                     stain,
                     glaze,
+                    melt_columns: None,
                 },
                 air: Vec::new(),
                 ..Default::default()
@@ -3384,6 +3456,7 @@ mod tests {
                     velocities,
                     stain,
                     glaze,
+                    melt_columns: None,
                 },
                 air: vec![AirborneSnow {
                     position: [0.1 * f as f32, 0.2, 1.0],
