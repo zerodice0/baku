@@ -370,13 +370,28 @@ impl ApiGraphs {
         self.active.is_some()
     }
 
-    pub(super) fn polygon_reader_id(&mut self, engine: &NativeEngine) -> Option<usize> {
-        let layer = self.active?.0;
-        let readers = &mut self.copies.get_mut(&layer)?.polygon_readers;
+    /// Read a counted mesh from an already active graph or borrow the graph copy
+    /// directly. Only geometry materialization needs the general graph switch.
+    pub(super) fn polygon_count_read<T>(
+        &mut self,
+        engine: &NativeEngine,
+        layer: Option<Handle>,
+        read: impl FnOnce(&NativeEngine) -> Rna<Option<T>>,
+    ) -> Rna<Option<(T, usize)>> {
+        let (engine, readers) = if let Some(layer) = layer {
+            let copy = self.copy_for(layer, engine)?;
+            (&*copy.engine, &mut copy.polygon_readers)
+        } else if let Some(copy) = self.active.and_then(|(layer, _)| self.copies.get_mut(&layer)) {
+            (engine, &mut copy.polygon_readers)
+        } else {
+            read(engine)?;
+            return Ok(None);
+        };
+        let Some(value) = read(engine)? else { return Ok(None); };
         if readers.last().is_none_or(|reader| reader.doc_generation() != engine.doc_generation()) {
             readers.push(engine.frozen_polygon_reader());
         }
-        Some(readers.len() - 1)
+        Ok(Some((value, readers.len() - 1)))
     }
 
     pub(super) fn polygon_reader(
@@ -403,13 +418,10 @@ impl ApiGraphs {
         Ok(self.snapshots.contains_key(&layer) && self.members(engine, layer)?.index.contains(&object))
     }
 
-    fn enter(&mut self, layer: Handle, engine: &mut NativeEngine, touched: bool) -> Rna<()> {
-        if self.is_active() {
-            return Err(ShimError::value("an evaluated graph is already active"));
-        }
+    fn copy_for(&mut self, layer: Handle, engine: &NativeEngine) -> Rna<&mut GraphCopy> {
         use std::collections::hash_map::Entry;
         let frame = (engine.frame(), engine.subframe().to_bits());
-        let copy = match self.copies.entry(layer) {
+        Ok(match self.copies.entry(layer) {
             Entry::Occupied(entry) => {
                 let copy = entry.into_mut();
                 if copy.frame != frame {
@@ -418,7 +430,14 @@ impl ApiGraphs {
                 copy
             }
             Entry::Vacant(entry) => entry.insert(GraphCopy::new(engine, layer, self.snapshots.get(&layer))?),
-        };
+        })
+    }
+
+    fn enter(&mut self, layer: Handle, engine: &mut NativeEngine, touched: bool) -> Rna<()> {
+        if self.is_active() {
+            return Err(ShimError::value("an evaluated graph is already active"));
+        }
+        let copy = self.copy_for(layer, engine)?;
         std::mem::swap(engine, copy.engine.as_mut());
         self.active = Some((layer, touched));
         Ok(())
@@ -1349,7 +1368,7 @@ fn guarded_step(
 }
 
 pub(super) fn graph_contains<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'a>> {
-    step_vm(cx, |_, run| {
+    step_vm_publish(cx, Some(super::super::host::Boundary::Document), |_, run| {
         let layer = run.refs.record(vm_number(&args, 0)?)?;
         let id = run.refs.record(vm_number(&args, 1)?)?;
         Ok(Val::bool(run.apidata_graphs.contains(run.engine, layer, id)?))
@@ -1357,7 +1376,7 @@ pub(super) fn graph_contains<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result
 }
 
 pub(super) fn graph_enter<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'a>> {
-    step_vm(cx, |_, run| {
+    step_vm_publish(cx, Some(super::super::host::Boundary::Document), |_, run| {
         let layer = run.refs.record(vm_number(&args, 0)?)?;
         run.apidata_graphs.enter(layer, run.engine, run.touched)?;
         Ok(Val::undefined())
@@ -1365,7 +1384,7 @@ pub(super) fn graph_enter<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Va
 }
 
 pub(super) fn graph_leave<'a>(cx: &mut HostCtx<'a>, _: Args<'a>) -> Result<Val<'a>, Val<'a>> {
-    step_vm(cx, |_, run| {
+    step_vm_publish(cx, Some(super::super::host::Boundary::Document), |_, run| {
         if let Some(touched) = run.apidata_graphs.leave(run.engine) {
             run.touched = touched;
         }

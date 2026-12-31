@@ -281,69 +281,89 @@ function __meshInvalidateEvaluation(call, graph) {
   } else state.frame = {};
 }
 
-function __evaluatedObject(base, graph) {
-  const h = base.__h;
-  let eo, evaluated, evaluatedGrease, evaluatedFrame, evaluatedGraph;
-  const readData = () => {
-    const frame = __meshEvaluationState().frame, lease = __meshGraphLease(graph);
-    if (evaluatedFrame === frame && evaluatedGraph === lease) {
-      return evaluatedGrease ?? evaluated?.mesh ?? null;
+class __ObjectEvaluation {
+  constructor(original, graph, lease, frame) {
+    this.original = original; this.graph = graph; this.lease = lease; this.frame = frame;
+  }
+  get isID() { return true; }
+  get isObject() { return true; }
+  readData() {
+    const base = this.original, graph = this.graph;
+    const frame = this.frame.removed ? __meshEvaluationState().frame : this.frame;
+    const lease = this.lease.removed ? __meshGraphLease(graph) : this.lease;
+    if (this.evaluatedFrame === frame && this.evaluatedGraph === lease) {
+      return this.evaluatedGrease ?? this.evaluated?.mesh ?? null;
+    }
+    // A first read of a regular Object can borrow the graph copy instead of
+    // activating it. Honor JS-defined type properties and enclosing graphs.
+    let needsSnapshot = false;
+    if (!__adInGraph.active && this.evaluated === undefined && this.evaluatedGrease === undefined
+        && !("type" in base)) {
+      const counts = __host.objectmeshcounts(base.__h,graph.__layer.__h);
+      if (counts) return this.countedMesh(frame,lease,counts);
+      needsSnapshot = counts === false;
     }
     return __adInGraph(graph, () => {
-      const type = base.type;
+      const type = needsSnapshot ? "MESH" : base.type;
       if (type !== "MESH" && type !== "GREASEPENCIL") return base.data;
       if (type === "GREASEPENCIL") {
         const check = () => {
           if (frame.removed || lease.removed) throw new ReferenceError("Evaluated Grease Pencil data has been removed");
         };
-        evaluated?.release();
-        evaluated = undefined;
-        evaluatedGrease = __gpEvaluatedData(base, __adInGraph(undefined, () => base.data), check);
-        evaluatedFrame = frame;
-        evaluatedGraph = lease;
-        return evaluatedGrease;
+        this.evaluated?.release();
+        this.evaluated = undefined;
+        this.evaluatedGrease = __gpEvaluatedData(base, __adInGraph(undefined, () => base.data), check);
+        this.evaluatedFrame = frame;
+        this.evaluatedGraph = lease;
+        return this.evaluatedGrease;
       }
-      evaluated?.release();
-      evaluatedGrease = undefined;
-      const counts = __host.objectmeshcounts(h);
-      if (counts) {
-        evaluated = __meshCountedSnapshot(base, graph, frame, lease, counts);
-      } else {
-        const raw = __host.objectmeshsnapshot(h, true);
-        evaluated = raw === null ? null : __meshSnapshot(raw, frame, lease);
-      }
-      if (evaluated && !counts) {
+      this.evaluated?.release();
+      this.evaluatedGrease = undefined;
+      const counts = needsSnapshot ? undefined : __host.objectmeshcounts(base.__h);
+      if (counts) return this.countedMesh(frame,lease,counts);
+      const raw = __host.objectmeshsnapshot(base.__h, true);
+      const evaluated = this.evaluated = raw === null ? null : __meshSnapshot(raw, frame, lease);
+      if (evaluated) {
         __member(evaluated.mesh, "original", () => __adInGraph(undefined, () => base.data));
         __member(evaluated.mesh, "is_evaluated", () => true);
         __member(evaluated.mesh, "is_runtime_data", () => true);
         __member(evaluated.mesh, "session_uid", () => 0);
         __member(evaluated.mesh, "shape_keys", () => __adInGraph(undefined, () => base.data.shape_keys));
       }
-      evaluatedFrame = frame;
-      evaluatedGraph = lease;
-      return evaluated?.mesh ?? null;
+      this.evaluatedFrame = frame;
+      this.evaluatedGraph = lease;
+      return this.evaluated?.mesh ?? null;
     });
-  };
-  const object = () => {
-    if (eo) return eo;
+  }
+  countedMesh(frame,lease,counts) {
+    const state = this.evaluated = __meshCountedSnapshot(this.original,this.graph,frame,lease,counts);
+    this.evaluatedFrame = frame;
+    this.evaluatedGraph = lease;
+    return state.mesh;
+  }
+  target() {
+    if (this.eo) return this.eo;
+    const base = this.original;
     const target = Object.create(Object.getPrototypeOf(base));
-    __hidden(target, "__h", h);
+    __hidden(target, "__h", base.__h);
     __hidden(target, "__eval", true);
     __member(target, "original", () => base);
     __member(target, "is_evaluated", () => true);
-    __member(target, "data", readData, function (data) {
+    __member(target, "data", () => this.readData(), data => {
       base.data=data;
-      evaluated?.release();
-      evaluated=undefined;
-      evaluatedGrease=undefined;
-      evaluatedGraph=undefined;
+      this.evaluated?.release();
+      this.evaluated=undefined;
+      this.evaluatedGrease=undefined;
+      this.evaluatedGraph=undefined;
     });
     __member(target, "dimensions", function () { return __dimensions_view(this); },
       function (value) { __set_dimensions(this, __unwrap(value), true); });
-    return eo = __host.hi(target, __RG, __RS, __RD);
-  };
-  return {object, readData};
+    return this.eo = __host.hi(target, __RG, __RS, __RD);
+  }
 }
+Object.assign(__ObjectEvaluation.prototype,{
+  eo:undefined, evaluated:undefined, evaluatedGrease:undefined, evaluatedFrame:undefined, evaluatedGraph:undefined,
+});
 
 function __meshTemporaryObjects() {
   /* The VM installs only functions before it initializes the bpy module. */
@@ -362,7 +382,6 @@ const __meshSnapshotKeys = Object.keys(__meshSnapshotWidths);
 const __meshAttributeWidths = {FLOAT_VECTOR:3,FLOAT2:2,FLOAT_COLOR:4,BYTE_COLOR:4,
   INT32_2D:2,INT16_2D:2,QUATERNION:4,FLOAT4:4,FLOAT4X4:16};
 
-const __meshCountedMeshes = new WeakMap(), __meshCountedViews = new WeakMap();
 let __meshCountedTemplate;
 const __meshCountedCollections = ["vertices", "edges", "polygons", "loops", "loop_triangles"];
 const __meshCountedViewTemplates = [];
@@ -376,14 +395,17 @@ function __snapshotLeaseError(frame, graph, type) {
   return __err(ReferenceError, message, "RNA_REMOVED");
 }
 class __MeshCountedState {
-  constructor(base, graph, frame, lease, counts, mesh) {
+  constructor(base, graph, frame, lease, counts) {
     this.base = base; this.graph = graph; this.frame = frame; this.lease = lease;
-    this.counts = counts; this.mesh = mesh; this.views = []; this.snapshot = undefined;
+    this.counts = counts;
   }
   release() { this.snapshot?.release(); this.snapshot = undefined; }
   check() {
-    const error = __snapshotLeaseError(this.frame, this.lease);
-    if (error) { this.release(); throw error; }
+    if (this.frame.removed || this.lease.removed) {
+      const error = __snapshotLeaseError(this.frame, this.lease);
+      this.release();
+      throw error;
+    }
   }
   materialize() {
     if (!this.snapshot) {
@@ -394,18 +416,22 @@ class __MeshCountedState {
     return this.snapshot.mesh;
   }
   view(index) {
-    if (this.views[index]) return this.views[index];
+    const name = __meshCountedCollections[index];
+    const cached = this[name];
+    if (cached) return cached;
     const template = __meshCountedViewTemplates[index] ??= __meshCountedViewTemplate(index);
-    const view = __host.cloneTemplate(template);
-    __meshCountedViews.set(view, this);
-    if (index < 4) this.views[index] = view;
+    const view = __host.cloneTemplate(template,this);
+    if (index < 4) this[name] = view;
     return view;
   }
 }
+Object.assign(__MeshCountedState.prototype,{
+  snapshot:undefined, vertices:undefined, edges:undefined, polygons:undefined, loops:undefined, loop_triangles:undefined,
+});
 function __meshCountedViewTemplate(index) {
   const name = __meshCountedCollections[index], triangleRows = index === 4 ? new WeakMap() : undefined;
   const inner = self => {
-    const state = __meshCountedViews.get(self);
+    const state = __host.itemState(self);
     state.check();
     if (!triangleRows) return state.materialize()[name];
     let view = triangleRows.get(self);
@@ -413,7 +439,7 @@ function __meshCountedViewTemplate(index) {
     return view;
   };
   const length = self => {
-    const state = __meshCountedViews.get(self);
+    const state = __host.itemState(self);
     state.check();
     if (state.snapshot || (index === 4 && state.counts[5] === undefined)) return inner(self).length;
     return index === 4 ? state.counts[5] : index === 2 ? Math.max(state.counts[2] - 1, 0) : state.counts[index];
@@ -442,22 +468,22 @@ function __meshCountedSnapshot(base, graph, frame, lease, counts) {
     const p = {};
     __adRna(p, "Mesh");
     function contents(self) {
-      const state = __meshCountedMeshes.get(self);
+      const state = __host.itemState(self);
       state.check();
       return state.materialize();
     }
     for (let i = 0; i < __meshCountedCollections.length; i++) {
       __member(p, __meshCountedCollections[i], function () {
-        const state = __meshCountedMeshes.get(this);
+        const state = __host.itemState(this);
         state.check();
         return state.view(i);
       });
     }
-    __member(p, "original", function () { return __adInGraph(undefined, () => __meshCountedMeshes.get(this).base.data); });
+    __member(p, "original", function () { return __adInGraph(undefined, () => __host.itemState(this).base.data); });
     __member(p, "is_evaluated", () => true);
     __member(p, "is_runtime_data", () => true);
     __member(p, "session_uid", () => 0);
-    __member(p, "shape_keys", function () { return __adInGraph(undefined, () => __meshCountedMeshes.get(this).base.data.shape_keys); });
+    __member(p, "shape_keys", function () { return __adInGraph(undefined, () => __host.itemState(this).base.data.shape_keys); });
     // Counts come without geometry. Every other mesh member belongs to the same snapshot as to_mesh().
     const template = __host.hi(p, function (key) {
       if (key === "then" || key === "toJSON" || key.startsWith("__")) return undefined;
@@ -468,9 +494,8 @@ function __meshCountedSnapshot(base, graph, frame, lease, counts) {
     });
     __meshCountedTemplate = __hidden(template, "__temporary_mesh", true);
   }
-  const mesh = __host.cloneTemplate(__meshCountedTemplate);
-  const state = new __MeshCountedState(base, graph, frame, lease, counts, mesh);
-  __meshCountedMeshes.set(mesh, state);
+  const state = new __MeshCountedState(base, graph, frame, lease, counts);
+  state.mesh = __host.cloneTemplate(__meshCountedTemplate,state);
   return state;
 }
 

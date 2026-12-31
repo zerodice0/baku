@@ -641,10 +641,11 @@ impl<F: FnMut(Ref)> Tracer<'_, F> {
             Kind::Bytes(b) => self.id(b.store),
             // Its prototype slot, traced above, is its `ArrayBuffer`.
             Kind::Storage(_) => {}
-            Kind::HostItems(hooks) => {
+            Kind::HostItems(hooks, state) => {
                 self.val(&hooks[0]);
                 self.val(&hooks[1]);
                 self.val(&hooks[2]);
+                self.slot_val(*state);
             }
             Kind::Namespace(ns) => {
                 self.atom(ns.name);

@@ -363,6 +363,7 @@ fn decoded_keys<'a>(raw: Option<Value<'a>>, curve: &'a ba_blend::rig::FCurve) ->
 }
 
 struct BezLayout {
+    sdna: usize,
     size: usize,
     vec: FieldOffset,
     ipo: Option<FieldOffset>,
@@ -397,6 +398,7 @@ fn bez_layout(file: &Blend<'_>) -> Result<BezLayout> {
         return Err(ShimError::unsupported("unexpected BezTriple vec layout"));
     }
     Ok(BezLayout {
+        sdna: index,
         size: structure.size,
         vec,
         ipo: get("ipo"),
@@ -543,8 +545,14 @@ fn create_bezts_for(
     }
     let layout = bez_layout(e.file)?;
     let endian = e.file.header().endian;
-    let block = e.add(namespace_owner, "BezTriple", keys.len())?;
-    let bytes = e.bytes_mut(block)?;
+    let len = layout.size.checked_mul(keys.len()).ok_or_else(|| ShimError::range("block size overflow"))?;
+    if i64::try_from(len).is_err() || i64::try_from(keys.len()).is_err() {
+        return Err(ShimError::range("invalid block size"));
+    }
+    let mut payload = Vec::new();
+    payload.try_reserve_exact(len).map_err(|_| ShimError::range("out of memory allocating block"))?;
+    payload.resize(len, 0);
+    let bytes = payload.as_mut_slice();
     let handles = fcurve_handles(keys, smoothing, cycle, constant);
     for (i, key) in keys.iter().enumerate() {
         let base = i
@@ -564,8 +572,19 @@ fn create_bezts_for(
         let coords = [
             left[0], left[1], 0.0, key.frame, key.value, 0.0, right[0], right[1], 0.0,
         ];
-        for (j, value) in coords.into_iter().enumerate() {
-            put_f32(bytes, base + layout.vec.offset + j * 4, value, endian)?;
+        let at = base + layout.vec.offset;
+        let end = at.checked_add(36).ok_or_else(|| ShimError::invalid("field offset overflow"))?;
+        let destination = bytes.get_mut(at..end).ok_or_else(|| ShimError::invalid("field outside block"))?;
+        if matches!(endian, Endian::Little) == cfg!(target_endian = "little") {
+            destination.copy_from_slice(bytemuck::cast_slice(&coords));
+        } else {
+            for (slot, value) in destination.chunks_exact_mut(4).zip(coords) {
+                let encoded = match endian {
+                    Endian::Little => value.to_le_bytes(),
+                    Endian::Big => value.to_be_bytes(),
+                };
+                slot.copy_from_slice(&encoded);
+            }
         }
         put_optional_uint(
             bytes,
@@ -603,7 +622,8 @@ fn create_bezts_for(
             put_f32(bytes, base + field.offset, key.period, endian)?;
         }
     }
-    Ok(block)
+    let old = e.append_data_batch(namespace_owner, layout.sdna, std::iter::once((keys.len(), payload.into())))?;
+    Ok(Key::data(namespace_owner, old))
 }
 
 /// A run of ascending inserts on existing curves. Store key data, not another
@@ -2058,10 +2078,10 @@ impl NativeEngine {
     /// `Edit` pass. Eliminates O(N) full-`.blend` rewrites when importing multi-bone skeletal
     /// or multi-target morph animations.
     #[allow(clippy::type_complexity)]
-    pub fn keyframes_insert_batch(
+    pub fn keyframes_insert_batch<K: AsRef<[f32]>>(
         &mut self,
         h: Handle,
-        channels: &[(String, Vec<(f64, Vec<f32>)>)],
+        channels: &[(String, Vec<(f64, K)>)],
     ) -> Result<()> {
         self.write_keyframes(h, channels, None)
     }
@@ -2079,19 +2099,19 @@ impl NativeEngine {
     }
 
     #[allow(clippy::type_complexity)]
-    fn write_keyframes(
+    fn write_keyframes<K: AsRef<[f32]>>(
         &mut self,
         h: Handle,
-        channels: &[(String, Vec<(f64, Vec<f32>)>)],
+        channels: &[(String, Vec<(f64, K)>)],
         replacement_repeat: Option<bool>,
     ) -> Result<()> {
-        type PreparedChannel = (String, Vec<Vec<(f32, f32)>>);
+        use std::borrow::Cow;
         if channels.is_empty() {
             return Ok(());
         }
         self.writable(h)?;
         let mut first_owner: Option<AnimOwner> = None;
-        let mut prepared: Vec<PreparedChannel> = Vec::with_capacity(channels.len());
+        let mut prepared = Vec::with_capacity(channels.len());
         let id_value = self.value(h)?;
         let is_id_owner = id_value.field("id.name").is_some();
         let has_drivers = id_value
@@ -2125,6 +2145,7 @@ impl NativeEngine {
             }
             let mut frames = Vec::with_capacity(keys.len());
             for (frame, values) in keys {
+                let values = values.as_ref();
                 if values.len() != width {
                     return Err(ShimError::value(format!(
                         "property {path:?} has {width} component(s), a key has {}",
@@ -2144,70 +2165,63 @@ impl NativeEngine {
                 let owner = self.animation_owner(h, path)?;
                 let p = owner.action_path.clone();
                 first_owner = Some(owner);
-                p
+                Cow::Owned(p)
             } else if is_id_owner {
-                path.clone()
+                Cow::Borrowed(path.as_str())
             } else {
-                self.animation_owner(h, path)?.action_path
+                Cow::Owned(self.animation_owner(h, path)?.action_path)
             };
-            let components: Vec<Vec<(f32, f32)>> = (0..width)
-                .map(|component| {
-                    frames
-                        .iter()
-                        .zip(keys)
-                        .map(|(frame, (_, values))| (*frame, values[component]))
-                        .collect()
-                })
-                .collect();
-            prepared.push((action_path, components));
+            prepared.push((action_path, width, frames, keys.as_slice()));
         }
         let Some(owner) = first_owner else {
             return Ok(());
         };
         self.edit(move |e| {
             let mut container = prepared_container(e, &owner)?;
+            let component_keys = |frames: &[f32], rows: &[(f64, K)], component| {
+                frames.iter().copied().zip(rows.iter().map(move |(_, row)| row.as_ref()[component]))
+                    .map(|(frame, value)| KeyData { interpolation: 1, ..KeyData::new(frame, value) })
+                    .collect::<Vec<_>>()
+            };
             if container.curves.is_empty() {
-                // Fast path: brand new action container — append all FCurves directly without
-                // O(N^2) linear scans.
-                let linear = |&(frame, value): &(f32, f32)| KeyData {
-                    interpolation: 1,
-                    ..KeyData::new(frame, value)
-                };
-                for (action_path, components) in &prepared {
-                    for (array_index, keys) in components.iter().enumerate() {
-                        let key_data: Vec<KeyData> = keys.iter().map(linear).collect();
-                        let curve = create_fcurve(
-                            e,
-                            container.namespace_owner,
-                            action_path,
-                            array_index as i32,
-                            &key_data,
-                        )?;
+                // A new action needs finished blocks and their addresses, not an
+                // editable copy of every curve's keys. Reuse one component buffer.
+                let count = prepared.iter().map(|(_, width, _, _)| width).sum();
+                let mut addrs = Vec::with_capacity(if container.layered || replacement_repeat.is_some() { count } else { 0 });
+                let mut keys = Vec::new();
+                for (path, width, frames, rows) in &prepared {
+                    for component in 0..*width {
+                        keys.clear();
+                        keys.extend(frames.iter().zip(*rows).map(|(&frame, (_, row))| KeyData {
+                            interpolation: 1, ..KeyData::new(frame, row.as_ref()[component])
+                        }));
+                        let curve = create_fcurve(e, container.namespace_owner, path, component as i32, &keys)?;
                         if !container.layered {
                             e.push(container.owner_key, "curves", curve.key)?;
                         }
-                        container.curves.push(CurveSpec {
-                            addr: curve.key.old,
-                            path_old: curve.path_old,
-                            bezt_old: curve.bezt_old,
-                            path: action_path.clone(),
-                            array_index: array_index as i32,
-                            keys: key_data,
-                        });
+                        if container.layered || replacement_repeat.is_some() {
+                            addrs.push(curve.key.old);
+                        }
                     }
                 }
-            } else {
-                for (action_path, components) in &prepared {
-                    for (array_index, keys) in components.iter().enumerate() {
-                        upsert_curve_keys(
-                            e, &mut container, action_path, array_index as i32, keys,
-                            false, replacement_repeat.is_some(),
-                        )?;
+                if let Some(repeat) = replacement_repeat {
+                    for &addr in &addrs {
+                        set_repeating(e, container.namespace_owner, addr, repeat)?;
                     }
+                }
+                if container.layered {
+                    write_ptr_array(e, container.namespace_owner, container.owner_key, "fcurve_array", "fcurve_array_num", &addrs)?;
+                }
+                return Ok(());
+            }
+            for (path, width, frames, rows) in &prepared {
+                for component in 0..*width {
+                    let keys = component_keys(frames, rows, component);
+                    insert_curve_keys(e, &mut container, path, component as i32, keys, replacement_repeat.is_some())?;
                 }
             }
             if let Some(repeat) = replacement_repeat {
-                let replaced: HashSet<_> = prepared.iter().map(|(path, _)| path.as_str()).collect();
+                let replaced: HashSet<_> = prepared.iter().map(|(path, ..)| path.as_ref()).collect();
                 for curve in &container.curves {
                     if replaced.contains(curve.path.as_str()) {
                         set_repeating(e, container.namespace_owner, curve.addr, repeat)?;

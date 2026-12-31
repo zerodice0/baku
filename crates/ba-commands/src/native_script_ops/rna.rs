@@ -175,10 +175,14 @@ fn read_object_type<'a>(cx: &mut HostCtx<'a>, id: Val<'a>) -> Result<Val<'a>, Va
         let id = id.as_f64().ok_or_else(|| ShimError::rna_type("expected a number as argument 1"))?;
         let handle = run.refs.record(id)?;
         let value = run.engine.value(handle).map_err(|error| at(run, &RnaRef::Record(handle), "type", error))?;
-        let raw = run.refs.object_layout(value).object_type
-            .map_or_else(|| value.int("type") as i16, |pos| value.uint_at(pos, 2) as i16);
-        Ok(cx.string(ba_blend::scene::ObjectType::from_raw(raw).as_str()))
+        Ok(cx.string(object_rna_type(&mut run.refs, value).as_str()))
     })
+}
+
+fn object_rna_type(refs: &mut Refs, value: ba_blend::Value<'_>) -> ba_blend::scene::ObjectType {
+    let raw = refs.object_layout(value).object_type
+        .map_or_else(|| value.int("type") as i16, |pos| value.uint_at(pos, 2) as i16);
+    ba_blend::scene::ObjectType::from_raw(raw)
 }
 
 fn object_data<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'a>> {
@@ -270,6 +274,7 @@ fn object_get<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'
         match cx.with_str(args.get(0), |key| match key {
             "location" => 1,
             "type" => 2,
+            "__eval" | "__temporary_mesh" | "then" | "toJSON" => 3,
             _ => 0,
         }) {
             Some(1) => {
@@ -282,6 +287,7 @@ fn object_get<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'
                 let handle = cx.get(args.this(), "__h")?;
                 return read_object_type(cx, handle);
             }
+            Some(3) => return Ok(Val::undefined()),
             _ => {}
         }
     }
@@ -3045,7 +3051,15 @@ fn host_items<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'
 }
 
 fn clone_template<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'a>> {
-    cx.clone_object_template(args.get(0))
+    if args.len() == 1 {
+        cx.clone_object_template(args.get(0))
+    } else {
+        cx.clone_host_item(args.get(0), args.get(1), args.get(2))
+    }
+}
+
+fn item_state<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'a>> {
+    Ok(cx.host_item_state(args.get(0)))
 }
 
 fn cached_wrapper<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'a>> {
@@ -3637,6 +3651,7 @@ pub(super) fn functions() -> HostValue {
         ("typed", typed_wrapper),
         ("nextObject", next_object),
         ("cloneTemplate", clone_template),
+        ("itemState", item_state),
         ("objectmeshcounts", mesh_edit::object_mesh_counts),
         ("graphContains", apidata::graph_contains),
         ("graphEnter", apidata::graph_enter),
@@ -3728,8 +3743,9 @@ pub(super) fn functions() -> HostValue {
             // `new Vector(...)` makes one as `Vector(...)` does.
             let function = match name {
                 // Scalar accessors publish their pending edits when switching targets.
-                "hi" | "cached" | "wrap" | "typed" | "nextObject" | "cloneTemplate" | "Vector" | "global" | "gget" | "gset" | "meshFloatValue" | "vco"
-                | "intProperty" | "plainFloat" | "obloc" | "obtype" | "obget" | "locx" | "locy" | "locz" => host::pure_direct(f),
+                "hi" | "cached" | "wrap" | "typed" | "nextObject" | "cloneTemplate" | "itemState" | "Vector" | "global" | "gget" | "gset" | "meshFloatValue" | "vco"
+                | "intProperty" | "plainFloat" | "obloc" | "obtype" | "obget" | "locx" | "locy" | "locz"
+                | "objectmeshcounts" | "graphContains" | "graphEnter" | "graphLeave" => host::pure_direct(f),
                 _ => host::direct(f),
             };
             let function = if name == "Vector" {

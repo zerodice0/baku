@@ -3,7 +3,7 @@
 use crate::{Block, Compression, Dna, Error, Header, Result, Value, compression};
 use im::{OrdMap, OrdSet, Vector};
 use rayon::prelude::*;
-use rustc_hash::{FxBuildHasher, FxHashMap};
+use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 
 mod references;
 pub use references::{IdReferrers, PointerBlock};
@@ -12,7 +12,7 @@ use std::{
     panic::{RefUnwindSafe, UnwindSafe},
     borrow::Cow,
     collections::{BTreeMap, HashMap, HashSet},
-    io::Write,
+    io::{self, IoSlice, Write},
     path::PathBuf,
     sync::{
         Arc, Mutex, OnceLock, Weak,
@@ -1053,7 +1053,8 @@ enum OrderEdit {
 pub struct PayloadRevision(u64, u64);
 
 pub struct PayloadEdits {
-    pub owners: Vec<u64>,
+    /// `(owner, local DATA address)`, with `None` for an owner payload.
+    pub blocks: Vec<(u64, Option<u64>)>,
     pub offsets_changed: bool,
 }
 
@@ -1141,20 +1142,23 @@ impl EditHistory {
     }
 }
 
-const SMALL_OWNER_DATA: usize = 16;
+const SMALL_OWNER_DATA: usize = 32;
+
+type LocalDataIndex = FxHashMap<usize, OnceLock<FxHashMap<u64, usize>>>;
 
 #[derive(Clone)]
 struct BlockLayout {
     blocks: Vec<Block>,
     max_old: u64,
     index: FxHashMap<u64, usize>,
-    unique_data: DataIndex,
-    // Duplicate DATA addresses are meaningful only within the owning ID.
-    scoped: FxHashMap<(usize, u64), usize>,
+    unique_data: OnceLock<DataIndex>,
+    local_data: OnceLock<LocalDataIndex>,
+    ordered_data: FxHashMap<usize, std::ops::Range<usize>>,
     owners: Vec<usize>,
     owner_indices: Vec<usize>,
     ids_by_code: OnceLock<HashMap<[u8; 4], Vec<usize>>>,
     added_before: usize,
+    typed_objects: Option<usize>,
 }
 
 fn insertion_point(blocks: &[Block], owners: &[usize]) -> usize {
@@ -1190,38 +1194,51 @@ impl BlockLayout {
         self.local_data_in_owner(self.owner_pos(from)?, old)
     }
 
+    fn unique_data(&self) -> &DataIndex {
+        self.unique_data.get_or_init(|| {
+            let mut pairs = Vec::with_capacity(self.blocks.len() - self.owner_indices.len());
+            pairs.extend(self.blocks.iter().enumerate()
+                .filter(|(_, b)| b.code == *b"DATA" && b.old != 0)
+                .map(|(i, b)| (b.old, i)));
+            DataIndex::build(pairs, self.blocks.len())
+        })
+    }
+
     fn local_data_in_owner(&self, pos: usize, old: u64) -> Option<&Block> {
         if old == 0 { return None; }
-        let owner = self.owner_indices[pos];
-        let start = owner + 1;
+        let start = self.owner_indices[pos] + 1;
         let end = self.owner_indices.get(pos + 1).copied().unwrap_or(self.blocks.len());
-        if end - start <= SMALL_OWNER_DATA {
-            // Small IDs tend to read their DATA in serialized order. Stay
-            // local instead of searching the file-wide address table.
-            return self.blocks[start..end].iter().rev().find(|block| block.old == old);
+        let data = &self.blocks[start..end];
+        if data.len() <= SMALL_OWNER_DATA {
+            return data.iter().rev().find(|block| block.old == old);
         }
-        let index = self.unique_data.get(old)?;
-        if index == usize::MAX {
-            return self.blocks.get(*self.scoped.get(&(self.blocks[owner].start, old))?);
+        let ordered = self.ordered_data.get(&start);
+        let (left, right) = if let Some(run) = ordered {
+            if let Ok(row) = self.blocks[run.clone()].binary_search_by_key(&old, |block| block.old) {
+                return Some(&self.blocks[run.start + row]);
+            }
+            (&self.blocks[start..run.start], &self.blocks[run.end..end])
+        } else {
+            (data, &[][..])
+        };
+        if left.len() + right.len() <= 2 * SMALL_OWNER_DATA {
+            return left.iter().chain(right).rev().find(|block| block.old == old);
         }
-        (start..end).contains(&index).then(|| &self.blocks[index])
-    }
-}
-
-#[derive(Default)]
-struct DuplicateData(Vec<u64>);
-
-impl DuplicateData {
-    fn contains(&self, index: usize) -> bool {
-        self.0[index / 64] & (1 << (index % 64)) != 0
-    }
-
-    fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-
-    fn mark(&mut self, index: usize) {
-        self.0[index / 64] |= 1 << (index % 64);
+        // Scoped reads never build or search the global address directory.
+        let groups = self.local_data.get_or_init(|| {
+            self.owner_indices.iter().copied()
+                .zip(self.owner_indices.iter().copied().skip(1).chain(std::iter::once(self.blocks.len())))
+                .filter(|&(owner, end)| end - owner - 1 > SMALL_OWNER_DATA)
+                .map(|(owner, _)| (owner + 1, OnceLock::new()))
+                .collect()
+        });
+        let map = groups[&start].get_or_init(|| {
+            let mut map = FxHashMap::with_capacity_and_hasher(left.len() + right.len(), Default::default());
+            map.extend(left.iter().zip(0..).chain(right.iter().zip(data.len() - right.len()..))
+                .filter(|(block, _)| block.old != 0).map(|(block, row)| (block.old, row)));
+            map
+        });
+        data.get(*map.get(&old)?)
     }
 }
 
@@ -1321,9 +1338,7 @@ impl DataIndex {
     fn decode_slot(slot: u32) -> usize {
         if slot == u32::MAX { usize::MAX } else { slot as usize }
     }
-    /// Record which rows need owner-scoped validation while their addresses
-    /// are adjacent; validation can then walk file order without more lookups.
-    fn build(mut pairs: Vec<(u64, usize)>, blocks: usize) -> (Self, DuplicateData) {
+    fn build(mut pairs: Vec<(u64, usize)>, blocks: usize) -> Self {
         let mut repeated = false;
         if !pairs.is_sorted_by(|a, b| {
             repeated |= a.0 == b.0;
@@ -1336,24 +1351,18 @@ impl DataIndex {
             }
             repeated = true;
         }
-        let mut duplicates = DuplicateData::default();
+        let mut duplicates = false;
         if repeated {
             pairs.dedup_by(|next, kept| {
                 let same = next.0 == kept.0;
                 if same {
-                    if duplicates.is_empty() {
-                        duplicates.0 = vec![0; blocks.div_ceil(64)];
-                    }
-                    if kept.1 != usize::MAX {
-                        duplicates.mark(kept.1);
-                        kept.1 = usize::MAX;
-                    }
-                    duplicates.mark(next.1);
+                    duplicates = true;
+                    kept.1 = usize::MAX;
                 }
                 same
             });
         }
-        (Self::from_sorted(pairs, !duplicates.is_empty(), blocks), duplicates)
+        Self::from_sorted(pairs, duplicates, blocks)
     }
 
     fn get(&self, old: u64) -> Option<usize> {
@@ -2334,7 +2343,7 @@ impl<'a> Blend<'a> {
         old_to_new: Vec<Option<usize>>,
         added: Vec<(u64, usize)>,
     ) -> Result<Self> {
-        if previous.is_structural() || previous.layout.unique_data.repeated {
+        if previous.is_structural() || previous.layout.unique_data().repeated {
             return Self::from_indexed(
                 BlendBytes::Shared(bytes.into()),
                 Some(Arc::clone(&previous.dna)),
@@ -2353,7 +2362,7 @@ impl<'a> Blend<'a> {
                 false
             }
         });
-        let mut data = previous.layout.unique_data.to_pairs();
+        let mut data = previous.layout.unique_data().to_pairs();
         data.retain_mut(|(_, slot)| {
             if let Some(new) = old_to_new.get(*slot).and_then(|value| *value) {
                 *slot = new;
@@ -2409,10 +2418,12 @@ impl<'a> Blend<'a> {
                 blocks,
                 max_old,
                 index,
-                unique_data,
-                scoped: FxHashMap::default(),
+                unique_data: OnceLock::from(unique_data),
+                local_data: OnceLock::new(),
+                ordered_data: FxHashMap::default(),
                 owners,
                 owner_indices,
+                typed_objects: None,
             }),
             dna: Arc::clone(&previous.dna),
             names: Arc::clone(&previous.names),
@@ -2445,8 +2456,11 @@ impl<'a> Blend<'a> {
         let mut index = FxHashMap::default();
         let mut owners = Vec::new();
         let mut owner_indices = Vec::new();
-        let mut data = Vec::new();
+        let mut typed_objects = 0;
         let mut max_old: u64 = 0;
+        let mut ordered_data = FxHashMap::default();
+        let (mut group_start, mut run_start, mut previous_old) = (0, 0, 0);
+        let mut longest = 0..0;
         loop {
             let Some(block) = Block::scan(bytes, offset) else {
                 return Err(Block::scan_error(bytes, offset, header));
@@ -2457,12 +2471,31 @@ impl<'a> Blend<'a> {
                 if owners.is_empty() {
                     return Err(Error::Invalid("orphan DATA block"));
                 }
-                if block.old != 0 {
-                    data.push((block.old, blocks.len()));
+                if block.old <= previous_old {
+                    let row = blocks.len();
+                    if row - run_start > longest.len() {
+                        longest = run_start..row;
+                    }
+                    run_start = row;
                 }
+                previous_old = block.old;
                 blocks.push(block);
                 continue;
             }
+            let row = blocks.len();
+            let data_len = row.saturating_sub(group_start);
+            if data_len > SMALL_OWNER_DATA {
+                if row - run_start > longest.len() {
+                    longest = run_start..row;
+                }
+                if data_len - longest.len() <= data_len / 8 {
+                    ordered_data.insert(group_start, longest);
+                }
+            }
+            group_start = row + 1;
+            run_start = group_start;
+            previous_old = 0;
+            longest = run_start..run_start;
             let last = block.code == *b"ENDB";
             if last && (block.len != 0 || offset != bytes.len()) {
                 return Err(Error::Invalid("bad end block"));
@@ -2501,13 +2534,13 @@ impl<'a> Blend<'a> {
             {
                 return Err(Error::Invalid("duplicate ID address"));
             }
+            typed_objects += usize::from(block.code == *b"OB\0\0" && block.old != 0 && block.sdna != 0);
             blocks.push(block);
             if last {
                 break;
             }
         }
         let dna = dna.ok_or(Error::Invalid("missing DNA1"))?;
-        let (unique_data, duplicates) = DataIndex::build(data, blocks.len());
         let sizes = if trusted {
             Vec::new()
         } else {
@@ -2522,31 +2555,56 @@ impl<'a> Blend<'a> {
             }
             Ok(())
         };
-        let mut scoped = FxHashMap::default();
-        if duplicates.is_empty() {
-            if !trusted {
-                blocks.iter().try_for_each(validate_size)?;
-            }
-        } else {
-            let mut ends = owner_indices.iter().copied().skip(1).chain(std::iter::once(blocks.len()));
-            let (mut owner, mut end) = (0, 0);
-            for (i, b) in blocks.iter().enumerate() {
-                if i == end {
-                    owner = i;
-                    end = ends.next().expect("end of the owner group");
+        // DATA addresses only have to be distinct inside one owner. Keep
+        // validation in file order, without sorting unrelated groups.
+        let mut seen = FxHashSet::default();
+        let mut small = [0; SMALL_OWNER_DATA];
+        let ends = owner_indices.iter().copied().skip(1).chain(std::iter::once(blocks.len()));
+        for (&owner, end) in owner_indices.iter().zip(ends) {
+            validate_size(&blocks[owner])?;
+            let data = &blocks[owner + 1..end];
+            if data.len() <= small.len() {
+                let mut used = 0;
+                for b in data {
+                    if b.old != 0 {
+                        if small[..used].contains(&b.old) {
+                            return Err(Error::Invalid("duplicate DATA address within ID"));
+                        }
+                        small[used] = b.old;
+                        used += 1;
+                    }
+                    validate_size(b)?;
                 }
-                if duplicates.contains(i) {
-                    let repeated = if end - owner - 1 <= SMALL_OWNER_DATA {
-                        // Small owners never need a retained scoped index.
-                        blocks[owner + 1..i].iter().any(|prev| prev.old == b.old)
-                    } else {
-                        scoped.insert((blocks[owner].start, b.old), i).is_some()
-                    };
-                    if repeated {
-                        return Err(Error::Invalid("duplicate DATA address within ID"));
+            } else if let Some(run) = ordered_data.get(&(owner + 1)) {
+                // A dominant monotone span (usually a bulk array) proves its
+                // own uniqueness. Only addresses outside it need checking.
+                let mut duplicate = end;
+                if run.len() != data.len() {
+                    seen.clear();
+                    let ordered = &blocks[run.clone()];
+                    for row in (owner + 1..run.start).chain(run.end..end) {
+                        let old = blocks[row].old;
+                        if old == 0 { continue; }
+                        if !seen.insert(old) {
+                            duplicate = duplicate.min(row);
+                        }
+                        if let Ok(found) = ordered.binary_search_by_key(&old, |block| block.old) {
+                            duplicate = duplicate.min(row.max(run.start + found));
+                        }
                     }
                 }
-                validate_size(b)?;
+                blocks[owner + 1..duplicate].iter().try_for_each(validate_size)?;
+                if duplicate != end {
+                    return Err(Error::Invalid("duplicate DATA address within ID"));
+                }
+            } else {
+                seen.clear();
+                for b in data {
+                    if b.old != 0 && !seen.insert(b.old) {
+                        return Err(Error::Invalid("duplicate DATA address within ID"));
+                    }
+                    validate_size(b)?;
+                }
             }
         }
         Ok(Self {
@@ -2567,10 +2625,12 @@ impl<'a> Blend<'a> {
                 blocks,
                 max_old,
                 index,
-                unique_data,
-                scoped,
+                unique_data: OnceLock::new(),
+                local_data: OnceLock::new(),
+                ordered_data,
                 owners,
                 owner_indices,
+                typed_objects: (!trusted).then_some(typed_objects),
             }),
             dna,
             names: names.unwrap_or_default(),
@@ -2705,7 +2765,6 @@ impl<'a> Blend<'a> {
             let mut index = FxHashMap::with_capacity_and_hasher(
                 self.layout.index.len() + ov.added_ids.len(), Default::default(),
             );
-            let mut data = Vec::with_capacity(self.layout.unique_data.len() + ov.live_added_count);
             let mut owners = Vec::with_capacity(self.layout.owners.len() + ov.added_ids.len());
             let mut owner_indices = Vec::with_capacity(self.layout.owners.len() + ov.added_ids.len());
             let mut cursor = h.len_bytes();
@@ -2716,11 +2775,7 @@ impl<'a> Blend<'a> {
                 let start = cursor + head_size;
                 cursor = start + src.len;
                 let idx = blocks.len();
-                if src.code == *b"DATA" {
-                    if src.old != 0 {
-                        data.push((src.old, idx));
-                    }
-                } else {
+                if src.code != *b"DATA" {
                     owners.push(start);
                     owner_indices.push(idx);
                     if is_tracked_id(src.code, src.old) {
@@ -2737,22 +2792,6 @@ impl<'a> Blend<'a> {
                 Ok(())
             });
 
-            let (unique_data, duplicates) = DataIndex::build(data, blocks.len());
-            let mut scoped = FxHashMap::default();
-            if !duplicates.is_empty() {
-                let ends = owner_indices.iter().copied().skip(1).chain(std::iter::once(blocks.len()));
-                for (&owner, end) in owner_indices.iter().zip(ends) {
-                    let start = owner + 1;
-                    if end - start <= SMALL_OWNER_DATA { continue; }
-                    for (offset, block) in blocks[start..end].iter().enumerate() {
-                        let index = start + offset;
-                        if duplicates.contains(index) {
-                            scoped.insert((blocks[owner].start, block.old), index);
-                        }
-                    }
-                }
-            }
-
             Arc::new(MaterializedLayout {
                 layout: Arc::new(BlockLayout {
                     added_before: insertion_point(&blocks, &owner_indices),
@@ -2760,10 +2799,12 @@ impl<'a> Blend<'a> {
                     blocks,
                     max_old,
                     index,
-                    unique_data,
-                    scoped,
+                    unique_data: OnceLock::new(),
+                    local_data: OnceLock::new(),
+                    ordered_data: FxHashMap::default(),
                     owners,
                     owner_indices,
+                    typed_objects: None,
                 }),
                 raw_starts,
                 raw_to_real,
@@ -3052,7 +3093,7 @@ impl<'a> Blend<'a> {
     }
 
     fn base_unique_data_live(&self, old: u64) -> Option<&Block> {
-        let i = self.layout.unique_data.get(old)?;
+        let i = self.layout.unique_data().get(old)?;
         let b = self.layout.blocks.get(i)?;
         if let Some(ov) = self.overlay.as_deref().filter(|ov| ov.structural)
             && let Some(owner_old) = self.layout.owner_old(b.start)
@@ -3064,6 +3105,7 @@ impl<'a> Blend<'a> {
     }
 
     fn unique_data_raw(&self, old: u64) -> Option<&Block> {
+        if old == 0 { return None; }
         if let Some(ov) = self.overlay.as_deref().filter(|ov| ov.structural)
             && let Some(slot) = ov.data_slot(old)
         {
@@ -3384,13 +3426,14 @@ impl<'a> Blend<'a> {
     /// Global IDs have priority. For DATA addresses reused across IDs,
     /// use Value::follow, Value::array or Value::data on the owner.
     pub fn block(&self, old: u64) -> Option<&Block> {
+        if old == 0 { return None; }
         if self.is_structural() {
             let layout = &self.materialize_layout().layout;
             return layout
                 .index
                 .get(&old)
                 .and_then(|&i| layout.blocks.get(i))
-                .or_else(|| layout.blocks.get(layout.unique_data.get(old)?));
+                .or_else(|| layout.blocks.get(layout.unique_data().get(old)?));
         }
         self.block_raw(old)
     }
@@ -3608,6 +3651,16 @@ impl<'a> Blend<'a> {
         }
     }
 
+    /// Number of readable Object datablocks, including unsaved structural edits.
+    pub fn object_count(&self) -> usize {
+        if let Some(count) = self.layout.typed_objects
+            && !self.is_structural()
+        {
+            return count;
+        }
+        self.ids("OB").count()
+    }
+
     /// Objects with at least one modifier, in no particular order.
     pub fn objects_with_modifiers(&self) -> impl Iterator<Item = Value<'_>> {
         let cached = self.ids.inner.lock().unwrap_or_else(|e| e.into_inner()).modifier_objects.clone();
@@ -3768,28 +3821,28 @@ impl<'a> Blend<'a> {
         PayloadRevision(self.base_revision, self.edit_history.revision)
     }
 
-    /// Distinct touched owners since `before`, allowing DATA additions and
+    /// Distinct touched blocks since `before`, allowing DATA additions and
     /// removals but no change to the owner directory.
     pub fn payload_edits_since(&self, before: PayloadRevision) -> Option<PayloadEdits> {
         if before.0 != self.base_revision {
             return None;
         }
         let history = &self.edit_history;
-        let mut owners = Vec::new();
+        let mut blocks = Vec::new();
         let mut offsets_changed = false;
         if before.1 == history.revision {
-            return Some(PayloadEdits { owners, offsets_changed });
+            return Some(PayloadEdits { blocks, offsets_changed });
         }
         for step in history.entries.iter().rev() {
             if step.order == OrderEdit::Owners {
                 break;
             }
             offsets_changed |= step.order == OrderEdit::Data;
-            owners.extend(step.blocks.iter().map(|&(owner, _, _)| owner));
+            blocks.extend(step.blocks.iter().map(|&(owner, data, _)| (owner, data)));
             if step.parent == before.1 {
-                owners.sort_unstable();
-                owners.dedup();
-                return Some(PayloadEdits { owners, offsets_changed });
+                blocks.sort_unstable();
+                blocks.dedup();
+                return Some(PayloadEdits { blocks, offsets_changed });
             }
         }
         None
@@ -4126,6 +4179,89 @@ impl<'a> Blend<'a> {
         self.raw_chunks(self.mapping().is_some(), |chunk| Ok(out.write_all(chunk.as_ref())?))
     }
 
+    /// Write sorted, nonoverlapping replacements and unchanged payloads in
+    /// bounded batches. Both the payload and splice bytes remain borrowed.
+    pub fn write_raw_spliced<'s>(
+        &'s self,
+        mut out: impl Write,
+        splices: impl Iterator<Item = (std::ops::Range<usize>, &'s [u8])>,
+    ) -> Result<()> {
+        fn send(out: &mut impl Write, mut slices: &mut [IoSlice<'_>]) -> io::Result<()> {
+            while !slices.is_empty() {
+                match out.write_vectored(slices) {
+                    Ok(0) => return Err(io::Error::new(io::ErrorKind::WriteZero, "failed to write whole buffer")),
+                    Ok(n) => IoSlice::advance_slices(&mut slices, n),
+                    Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+                    Err(err) => return Err(err),
+                }
+            }
+            Ok(())
+        }
+        const BATCH: usize = 128;
+        fn push<'a>(
+            out: &mut impl Write, slices: &mut [IoSlice<'a>], used: &mut usize, bytes: &'a [u8],
+        ) -> io::Result<()> {
+            if !bytes.is_empty() {
+                slices[*used] = IoSlice::new(bytes);
+                *used += 1;
+                if *used == slices.len() {
+                    send(out, slices)?;
+                    *used = 0;
+                }
+            }
+            Ok(())
+        }
+        let mut splices = splices.peekable();
+        let mapped = self.mapping().is_some();
+        if splices.peek().is_none() && (self.overlay.as_ref().is_none_or(|ov|
+            !ov.structural && ov.base_overrides.is_empty()
+        ) || !mapped && self.materialized_bytes.get().is_some()) {
+            return self.write_raw(out);
+        }
+        let mut offset = 0;
+        let mut batch = Vec::with_capacity(BATCH);
+        let mut flush = |batch: &[SerializedChunk<'s>]| -> Result<()> {
+            let mut slices = [IoSlice::new(&[]); BATCH];
+            let mut used = 0;
+            for chunk in batch {
+                let chunk = chunk.as_ref();
+                let end = offset + chunk.len();
+                let mut pos = offset;
+                while let Some((range, replacement)) = splices.peek().filter(|(range, _)| range.start < end) {
+                    if pos <= range.start {
+                        push(&mut out, &mut slices, &mut used, &chunk[pos - offset..range.start - offset])?;
+                        push(&mut out, &mut slices, &mut used, replacement)?;
+                    }
+                    pos = range.end;
+                    if range.end > end {
+                        break;
+                    }
+                    splices.next();
+                }
+                if pos < end {
+                    push(&mut out, &mut slices, &mut used, &chunk[pos - offset..])?;
+                }
+                offset = end;
+            }
+            Ok(send(&mut out, &mut slices[..used])?)
+        };
+        self.raw_chunks(mapped, |chunk| {
+            if !chunk.as_ref().is_empty() {
+                batch.push(chunk);
+                if batch.len() == BATCH {
+                    flush(&batch)?;
+                    batch.clear();
+                }
+            }
+            Ok(())
+        })?;
+        flush(&batch)?;
+        if splices.next().is_some() {
+            return Err(Error::Invalid("blend splice exceeds stream"));
+        }
+        Ok(())
+    }
+
     fn raw_chunks<'s>(
         &'s self,
         use_source: bool,
@@ -4306,7 +4442,7 @@ impl<'a> Blend<'a> {
 }
 
 #[test]
-fn compressed_splices_preserve_bytes_across_overlay_boundaries() -> Result<()> {
+fn raw_and_compressed_splices_preserve_bytes_across_overlay_boundaries() -> Result<()> {
     let mut file = Blend::from_raw(crate::writer::Scene::default().encode(Compression::Raw)?)?;
     let owner = file.ids("SC").next().unwrap().old();
     let old = file.blocks().iter().map(|b| b.old).max().unwrap() + 8;
@@ -4327,8 +4463,31 @@ fn compressed_splices_preserve_bytes_across_overlay_boundaries() -> Result<()> {
     let mut expected = Vec::new();
     file.write(&mut expected, Compression::Raw)?;
     expected.splice(at..end, [8, 9, 10]);
+    let splices = || std::iter::once((at..end, &[8, 9, 10][..]));
+    struct PartialOutput(Vec<u8>);
+    impl Write for PartialOutput {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            let n = bytes.len().min(127);
+            self.0.extend_from_slice(&bytes[..n]);
+            Ok(n)
+        }
+        fn write_vectored(&mut self, slices: &[IoSlice<'_>]) -> io::Result<usize> {
+            let mut remaining = 127;
+            for slice in slices {
+                let n = slice.len().min(remaining);
+                self.0.extend_from_slice(&slice[..n]);
+                remaining -= n;
+                if remaining == 0 { break; }
+            }
+            Ok(127 - remaining)
+        }
+        fn flush(&mut self) -> io::Result<()> { Ok(()) }
+    }
+    let mut raw = PartialOutput(Vec::new());
+    file.write_raw_spliced(&mut raw, splices())?;
+    assert_eq!(raw.0, expected);
     let mut compressed = Vec::new();
-    file.write_zstd_spliced(&mut compressed, std::iter::once((at..end, &[8, 9, 10][..])))?;
+    file.write_zstd_spliced(&mut compressed, splices())?;
     assert_eq!(compressed, compression::encode(&expected, Compression::Zstd)?);
     Ok(())
 }
@@ -4584,6 +4743,8 @@ fn overlay_data_addresses_are_scoped_and_checkpoints_keep_their_payloads() {
     assert_eq!(edited.local_payload(scene, address), Some([2].as_slice()));
     assert_eq!(stream.local_payload(object, address), Some([1].as_slice()));
     assert_eq!(stream.local_payload(scene, address), Some([2].as_slice()));
+    assert!(stream.get(0).is_none());
+    assert!(stream.layout.unique_data.get().is_none());
     assert_eq!(stream.data(address), None);
 
     edited.apply_delta_in_place(BlockDelta {
@@ -4603,36 +4764,46 @@ fn overlay_data_addresses_are_scoped_and_checkpoints_keep_their_payloads() {
 fn duplicate_data_in_one_owner_reports_the_original_error() {
     let blend = Blend::parse(include_bytes!("../tests/instances.blend")).unwrap();
     let owner = blend.ids("OB").next().unwrap().old();
-    let old = u64::MAX - 1;
-    let added = [old, old + 1].into_iter().map(|old| AddedBlockSpec {
-        owner: Some(owner),
-        code: *b"DATA",
-        old,
-        sdna: 0,
-        count: 1,
-        payload: vec![1].into(),
-    }).collect();
-    let edited = blend.with_delta(BlockDelta { added, ..Default::default() }).unwrap();
-    let offset = edited.blocks().iter().find(|block| block.old == old + 1).unwrap().start
-        - edited.header().block_size();
-    let mut bytes = edited.to_bytes(Compression::Raw).unwrap();
-    bytes[offset + 8..offset + 16].copy_from_slice(&old.to_le_bytes());
-    assert!(matches!(Blend::parse(&bytes), Err(Error::Invalid("duplicate DATA address within ID"))));
+    for count in [2, 128] {
+        let old = u64::MAX - count;
+        let added = (old..old + count).map(|old| AddedBlockSpec {
+            owner: Some(owner),
+            code: *b"DATA",
+            old,
+            sdna: 0,
+            count: 1,
+            payload: vec![1].into(),
+        }).collect();
+        let edited = blend.with_delta(BlockDelta { added, ..Default::default() }).unwrap();
+        let offset = edited.blocks().iter()
+            .find(|block| block.old == old + count - 1).unwrap().start
+            - edited.header().block_size();
+        let mut bytes = edited.to_bytes(Compression::Raw).unwrap();
+        {
+            let reopened = Blend::parse(&bytes).unwrap();
+            assert_eq!(reopened.local_payload(owner, old + count - 1), Some([1].as_slice()));
+            assert!(reopened.layout.unique_data.get().is_none());
+            if count > 2 {
+                assert!(!reopened.layout.ordered_data.is_empty());
+            }
+        }
+        bytes[offset + 8..offset + 16].copy_from_slice(&old.to_le_bytes());
+        assert!(matches!(Blend::parse(&bytes), Err(Error::Invalid("duplicate DATA address within ID"))));
+    }
 }
 
 #[test]
 fn address_bands_keep_sparse_endpoints_and_scoped_duplicates() {
     let mut rows: Vec<_> = (1..=4096).map(|i| (u64::MAX - 2 * i, i as usize)).collect();
     rows.extend([(1, 4097), (1, 4098), (u64::MAX, 4099)]);
-    let (index, duplicates) = DataIndex::build(rows, 4100);
+    let index = DataIndex::build(rows, 4100);
     assert_eq!(index.get(0), None);
     assert_eq!(index.get(1), Some(usize::MAX));
     assert_eq!(index.get(2), None);
     assert_eq!(index.get(u64::MAX - 42), Some(21));
     assert_eq!(index.get(u64::MAX - 41), None);
     assert_eq!(index.get(u64::MAX), Some(4099));
-    assert!(duplicates.contains(4097) && duplicates.contains(4098));
-    assert!(!duplicates.contains(4099));
+    assert!(index.repeated);
 }
 
 #[test]

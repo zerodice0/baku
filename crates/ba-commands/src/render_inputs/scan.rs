@@ -246,7 +246,7 @@ fn scan(
     }
 
     let (simulations, local) = cached_simulations.map_or_else(|| {
-        file.ids("OB").fold((0, true), |(count, local), object| {
+        file.objects_with_any_pointer(["modifiers.first"]).fold((0, true), |(count, local), object| {
             let (has_simulation, object_local) = object_simulation(object);
             (count + usize::from(has_simulation), local && object_local)
         })
@@ -276,7 +276,7 @@ fn scan(
     }
 
     if simulations != 0 {
-        for object in file.ids("OB").filter(|object| object.ptr("modifiers.first") != 0) {
+        for object in file.objects_with_any_pointer(["modifiers.first"]) {
             let base = id_base(file, object, blend)?;
             for modifier in object.list("modifiers") {
                 if modifier.ty() == "MeshCacheModifierData" {

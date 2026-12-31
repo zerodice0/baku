@@ -1456,15 +1456,27 @@ impl MeshSnapshotBacking {
 
 
 pub(super) fn object_mesh_counts<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'a>> {
-    step_vm(cx, |cx, run| {
+    super::step_vm_publish(cx, Some(host::Boundary::Document), |cx, run| {
         let object = run.refs.record(vm_number(&args, 0)?)?;
-        let Some(counts) = run.engine.object_polygon_count_columns(object)? else {
-            return Ok(Val::undefined());
+        let layer = args.get(1).as_f64().map(|id| run.refs.record(id)).transpose()?;
+        let mut mesh = false;
+        let counted = run.apidata_graphs.polygon_count_read(run.engine, layer, |engine| {
+            if layer.is_some() {
+                // Defer non-mesh data and invalid handles to the ordinary
+                // RNA getter, including its property-specific error context.
+                mesh = engine.value(object).is_ok_and(|v| {
+                    matches!(super::object_rna_type(&mut run.refs, v), ba_blend::scene::ObjectType::Mesh)
+                });
+                if !mesh {
+                    return Ok(None);
+                }
+            }
+            engine.object_polygon_count_columns(object)
+        })?;
+        let Some((counts, reader)) = counted else {
+            return Ok(if mesh { Val::bool(false) } else { Val::undefined() });
         };
         let [vertices, edges, offsets, corners] = counts.columns;
-        let Some(reader) = run.apidata_graphs.polygon_reader_id(run.engine) else {
-            return Ok(Val::undefined());
-        };
         Ok(cx.array(&[Val::num(vertices as f64), Val::num(edges as f64), Val::num(offsets as f64),
             Val::num(corners as f64), Val::num(reader as f64),
             counts.triangles.map_or(Val::undefined(), |n| Val::num(n as f64))]))

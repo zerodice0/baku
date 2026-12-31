@@ -303,7 +303,7 @@ pub fn render_view(mesh:&Mesh,world_to_view:Mat4,projection:Mat4,settings:Settin
 fn render_prepared(mesh:&Mesh,view:View,settings:Settings,n:usize,clipping:&[glam::Vec4]) -> Result<Frame> {
     let Settings { width, height, .. } = settings;
     mesh.validate()?;
-    let tris = surface_clip::prepare(mesh,&view,&settings,clipping)?;
+    let (tris, shades) = surface_clip::prepare(mesh,&view,&settings,clipping)?;
     let mut frame = Frame {
         width,
         height,
@@ -320,7 +320,7 @@ fn render_prepared(mesh:&Mesh,view:View,settings:Settings,n:usize,clipping:&[gla
     let band = width * height.div_ceil(workers);
     let draw = |i: usize, color: &mut [[u8; 4]], z: &mut [f32]| {
         surface_draw::band(
-            &tris,
+            (&tris, &shades),
             &settings,
             view.perspective,
             i * band / width,

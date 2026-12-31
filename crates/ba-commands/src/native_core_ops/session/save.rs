@@ -32,22 +32,21 @@ struct SavePlanStamp {
 
 impl SavePlanCache {
     fn plan(&mut self, engine: &NativeEngine, file: &ba_blend::Blend<'_>) -> Arc<PlannedSave> {
-        let revision = engine.save_graph_revision().filter(|_| {
-            !engine.has_apidata_user_overrides() && file.same_backing(engine.document())
-        });
+        let session_users = |id| engine.apidata_session_users(id);
+        let revision = engine.save_graph_revision().filter(|_| file.same_backing(engine.document()));
         let Some(revision) = revision else {
-            let graph = unused::Graph::new(file);
+            let mut graph = unused::Graph::new(file);
             return Arc::new(PlannedSave {
-                plan: unused::plan_with_users(&graph, file, |id| engine.apidata_session_users(id)),
+                plan: graph.plan(file, session_users),
                 linked: graph.linked(file),
             });
         };
-        let stamp = SavePlanStamp {
+        let stamp = (!engine.has_apidata_user_overrides()).then(|| SavePlanStamp {
             revision,
             frame: engine.frame(),
             subframe: engine.subframe().to_bits(),
-        };
-        if let Some((key, plan)) = &self.last && *key == stamp {
+        });
+        if let (Some(stamp), Some((key, plan))) = (stamp, &self.last) && *key == stamp {
             return Arc::clone(plan);
         }
         let cursor = file.payload_revision();
@@ -59,9 +58,18 @@ impl SavePlanCache {
         }
         let (previous, graph) = self.graph.as_mut().unwrap();
         *previous = cursor;
+        let Some(stamp) = stamp else {
+            if changed != Some(false) {
+                self.last = None;
+            }
+            return Arc::new(PlannedSave {
+                plan: graph.plan(file, session_users),
+                linked: graph.linked(file),
+            });
+        };
         let plan = match (&self.last, changed) {
             (Some((_, plan)), Some(false)) => Arc::clone(plan),
-            _ => Arc::new(PlannedSave { plan: graph.plan(file), linked: graph.linked(file) }),
+            _ => Arc::new(PlannedSave { plan: graph.plan(file, |_| 0), linked: graph.linked(file) }),
         };
         self.last = Some((stamp, Arc::clone(&plan)));
         plan
@@ -266,7 +274,7 @@ fn write_scene(
     let save = cache.plan(engine, authored);
     let authored = recovery.as_ref().unwrap_or(authored);
     drop(_plan_phase);
-    let encode = move |file: &ba_blend::Blend<'_>, out: &mut std::io::BufWriter<SpliceFile<'_>>| -> Result<(), ShimError> {
+    let encode = move |file: &ba_blend::Blend<'_>, out: &mut SpliceFile<'_>| -> Result<(), ShimError> {
         let plan = &save.plan;
         if !save.linked {
             return if compress {
@@ -305,7 +313,7 @@ fn write_file(
     dest: &Path,
     document: &ba_blend::Blend<'_>,
     versions: u32,
-    write: impl FnOnce(&mut std::io::BufWriter<SpliceFile<'_>>) -> Result<(), ShimError>,
+    write: impl FnOnce(&mut SpliceFile<'_>) -> Result<(), ShimError>,
 ) -> Result<u64, ShimError> {
     let folder = dest
         .parent()

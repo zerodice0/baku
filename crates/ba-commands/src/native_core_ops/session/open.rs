@@ -65,7 +65,7 @@ struct PriorSession {
 
 /// The objects in the whole document (bpy.data.objects), as a plain open reports them.
 fn object_count(engine: &NativeEngine) -> usize {
-    engine.document().ids("OB").count()
+    engine.document().object_count()
 }
 
 pub(crate) fn looks_like_python_text(name: &str, body: &str) -> bool {
@@ -308,6 +308,7 @@ fn open_with(
         // A plain open: the file is loaded, nothing ran, and the session is clean whatever the
         // one it replaced was. Retire any warm out-of-process renderer so stale Cycles scene,
         // shader, mesh, and attribute state cannot survive across documents.
+        ba_core::file_source::discard_open_pages(ctx.engine.document());
         crate::render_executor::reset();
         crate::set_dirty_override(Some(false));
         return Ok(result);

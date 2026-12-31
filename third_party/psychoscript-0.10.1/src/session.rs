@@ -568,6 +568,15 @@ impl<'a> HostCtx<'a> {
         None
     }
 
+    #[inline]
+    fn ascii_atom_is(&self, key: crate::strings::Atom, name: &str) -> bool {
+        if key <= crate::object::SYM_LAST {
+            return false;
+        }
+        let s = self.vm.atoms.atom_str(key);
+        self.vm.atoms.is_ascii(s) && self.vm.atoms.get(s) == name
+    }
+
     fn key(&mut self, name: &str) -> crate::strings::Atom {
         let slot = atom_cache_slot(name);
         if let Some(cand) = self.cached_atom(name, slot) {
@@ -787,7 +796,7 @@ impl<'a> HostCtx<'a> {
             self.vm.gc_shade_value(set);
             self.vm.gc_shade_value(delete);
         }
-        let obj = crate::object::Obj::new(proto, Kind::HostItems(Arc::new([get.v, set, delete])));
+        let obj = crate::object::Obj::new(proto, Kind::HostItems(Arc::new([get.v, set, delete]), Slot::UNDEF));
         Ok(Val::of(Value::Obj(self.vm.alloc(obj))))
     }
 
@@ -812,8 +821,7 @@ impl<'a> HostCtx<'a> {
         property: &str,
         number: f64,
     ) -> Result<Val<'a>, Val<'a>> {
-        let key = self.key(property);
-        self.copy_object_template(template, Some((key, number)))
+        self.copy_object_template(template, Some((property, number)))
     }
 
     /// Clone the shape, own properties and handlers of an ordinary or host-items template.
@@ -821,24 +829,84 @@ impl<'a> HostCtx<'a> {
         self.copy_object_template(template, None)
     }
 
+    /// Instantiate shared host-item hooks with GC-traced state that is not a JS property.
+    /// `prototype` may override the template's prototype, or be undefined to retain it.
+    pub fn clone_host_item(
+        &mut self,
+        template: Val<'a>,
+        state: Val<'a>,
+        prototype: Val<'a>,
+    ) -> Result<Val<'a>, Val<'a>> {
+        let Value::Obj(id) = template.v else { return Err(self.type_error("expected a host-items template")); };
+        let prototype = match prototype.v {
+            Value::Undef => None,
+            Value::Null => Some(None),
+            Value::Obj(id) => Some(Some(id)),
+            _ => return Err(self.type_error("expected an object prototype")),
+        };
+        let obj = &self.vm.heap[id as usize];
+        if !matches!(&obj.kind, Kind::HostItems(..)) {
+            return Err(self.type_error("expected a host-items template"));
+        }
+        let mut obj = obj.clone_boot().expect("host-items objects are cloneable");
+        let Kind::HostItems(_, slot) = &mut obj.kind else { unreachable!() };
+        *slot = Slot::pack(state.v);
+        if let Some(prototype) = prototype {
+            obj.set_proto(prototype);
+            if let Some(proto) = prototype {
+                self.vm.heap.mark_contained(Value::Obj(proto));
+            }
+        }
+        if self.vm.heap.marking {
+            self.vm.gc_shade_value(template.v);
+            self.vm.gc_shade_value(state.v);
+            if let Some(Some(proto)) = prototype {
+                self.vm.gc_shade_value(Value::Obj(proto));
+            }
+        }
+        self.vm.heap.mark_contained(state.v);
+        obj.visit = 0;
+        obj.contained = false;
+        Ok(Val::of(Value::Obj(self.vm.alloc(obj))))
+    }
+
+    /// Read the private state of a host-items instance.
+    pub fn host_item_state(&self, value: Val<'a>) -> Val<'a> {
+        if let Value::Obj(id) = value.v
+            && let Kind::HostItems(_, state) = &self.vm.heap[id as usize].kind
+        {
+            return Val::of(state.get());
+        }
+        Val::undefined()
+    }
+
     fn copy_object_template(
-        &mut self, template: Val<'a>, replacement: Option<(crate::strings::Atom, f64)>,
+        &mut self, template: Val<'a>, replacement: Option<(&str, f64)>,
     ) -> Result<Val<'a>, Val<'a>> {
         if self.vm.heap.marking {
             self.vm.gc_shade_value(template.v);
         }
         let Value::Obj(id) = template.v else { return Err(self.type_error("expected an object template")); };
         let obj = &self.vm.heap[id as usize];
-        if !matches!(&obj.kind, Kind::Ordinary | Kind::HostItems(_)) {
+        if !matches!(&obj.kind, Kind::Ordinary | Kind::HostItems(..)) {
             return Err(self.type_error("expected an ordinary or host-items template"));
         }
-        let slot = if let Some((key, number)) = replacement {
-            let Some(slot) = obj.props.find(key, &self.vm.shapes) else {
+        let slot = if let Some((name, number)) = replacement {
+            let slot = if let crate::object::Props::Inline1 { key, .. } = &obj.props
+                && self.ascii_atom_is(*key, name)
+            {
+                Some(0)
+            } else {
+                let key = self.key(name);
+                self.vm.heap[id as usize].props.find(key, &self.vm.shapes)
+            };
+            let Some(slot) = slot else {
                 return Err(self.type_error("missing template property"));
             };
             Some((slot, number))
         } else { None };
-        let mut obj = obj.clone_boot().expect("ordinary and host-items objects are cloneable");
+        let mut obj = self.vm.heap[id as usize].clone_boot()
+            .expect("ordinary and host-items objects are cloneable");
         if let Some((slot, number)) = slot {
             obj.props.set_slot_at(slot, Slot::pack(Value::Num(number)), &self.vm.shapes);
         }
@@ -912,6 +980,16 @@ impl<'a> HostCtx<'a> {
             && (id as usize) < self.vm.heap.len()
             && !self.vm.gc_is_doomed(o.v)
         {
+            let obj = &self.vm.heap[id as usize];
+            if let crate::object::Props::Inline1 { flags, key, value } = &obj.props
+                && *key != self.vm.names.stack
+                && matches!(obj.kind, Kind::Ordinary | Kind::HostItems(..))
+                && flags & (crate::object::ACCESSOR | crate::object::PENDING_STACK) == 0
+                && !value.is_uninit()
+                && self.ascii_atom_is(*key, name)
+            {
+                return Ok(Val::of(value.get()));
+            }
             let slot = atom_cache_slot(name);
             let cached = self.cached_atom(name, slot);
             if cached.is_some() || !crate::strings::has_mark(name) {
@@ -1800,7 +1878,7 @@ fn format_readonly_inner(
                 }
                 Kind::WeakMap(_) => out.push_str("WeakMap { <items unknown> }"),
                 Kind::WeakSet(_) => out.push_str("WeakSet { <items unknown> }"),
-                Kind::Ordinary | Kind::HostItems(_) | Kind::Arguments(_) => {
+                Kind::Ordinary | Kind::HostItems(..) | Kind::Arguments(_) => {
                     out.push('{');
                     let mut first = true;
                     for p in obj.props.iter(&vm.shapes) {

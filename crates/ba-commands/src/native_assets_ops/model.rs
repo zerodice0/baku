@@ -275,6 +275,17 @@ pub struct MorphTarget {
     pub default_weight: f32,
 }
 
+pub(super) fn normal_transform(linear: DMat3, mirrored: bool) -> DMat3 {
+    // The cofactor is the inverse transpose without its division, so a
+    // millimetre scale does not underflow.
+    let (x, y, z) = (linear.x_axis, linear.y_axis, linear.z_axis);
+    DMat3::from_cols(y.cross(z), z.cross(x), x.cross(y)) * if mirrored { -1.0 } else { 1.0 }
+}
+
+pub(super) fn transform_normal(transform: DMat3, normal: [f32; 3]) -> [f32; 3] {
+    (transform * Vec3::from_array(normal).as_dvec3()).normalize_or_zero().as_vec3().to_array()
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Mesh {
     pub name: String,
@@ -415,22 +426,15 @@ impl Mesh {
                 *d = m.transform_vector3(Vec3::from_array(*d)).to_array();
             }
         }
-        // Normals follow the cofactor matrix: the inverse transpose without its
-        // division, so a millimetre scale does not underflow.
         let linear = DMat3::from_mat4(m.as_dmat4());
-        let det = linear.determinant();
+        let mirrored = linear.determinant() < 0.;
         if !self.normals.is_empty() {
-            let (x, y, z) = (linear.x_axis, linear.y_axis, linear.z_axis);
-            let sign = if det < 0. { -1.0 } else { 1.0 };
-            let normal = DMat3::from_cols(y.cross(z), z.cross(x), x.cross(y)) * sign;
+            let transform = normal_transform(linear, mirrored);
             for n in &mut self.normals {
-                *n = (normal * Vec3::from_array(*n).as_dvec3())
-                    .normalize_or_zero()
-                    .as_vec3()
-                    .to_array();
+                *n = transform_normal(transform, *n);
             }
         }
-        if det < 0. {
+        if mirrored {
             for face in self.face_offsets.windows(2) {
                 let (start, end) = (face[0] as usize + 1, face[1] as usize);
                 if start < end {

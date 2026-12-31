@@ -16,7 +16,7 @@ pub(super) fn stage(file: &Blend<'_>, dir: &Path, scene: &mut Scene) -> Option<(
     let shutter = scene.render.shutter;
     if shutter[0] >= shutter[1]
         || file.libraries().next().is_none()
-        || file.actions().next().is_some()
+        || file.ids("AC").any(|value| value.ty() == "bAction")
         || !file
             .ids("ID")
             .any(|v| v.string("name").starts_with("AC") && v.ptr("lib") != 0)

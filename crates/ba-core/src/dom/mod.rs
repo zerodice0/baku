@@ -2038,11 +2038,11 @@ impl Document {
         self.lazy.sampled_channels.get_or_init(|| {
             let materialized = self.with_materialized_studio_edits()?;
             let doc = materialized.as_ref().unwrap_or(self);
-            let actions = doc.eval_cache.actions(doc.blend());
+            let actions = doc.eval_cache.actions_for_rev(doc.plan_rev);
             let owners = doc.eval_cache.adt_owners_for_rev(doc.plan_rev);
             let sampled = eval::compute_channel_patches_blend(
                 doc.blend(), owners.as_deref(), Some(&doc.driver_state),
-                Some((actions.actions.as_slice(), actions.stacks.as_ref())),
+                actions.as_ref().map(|(actions, stacks)| (actions.as_slice(), stacks.as_ref())),
             )?;
             Ok(sampled.or_else(|| materialized.map(|doc| doc.blend().clone_shared())))
         }).as_ref().map(|file| file.as_ref().unwrap_or(self.blend())).map_err(Clone::clone)
@@ -2432,15 +2432,16 @@ fn read_blend(path: &Path) -> Result<(Blend<'static>, Option<Arc<Vec<u8>>>)> {
     file_source::wait();
     // A large uncompressed file is mapped from a private clone: its bytes never enter the heap,
     // and a save shares the extents of what did not change.
-    if std::fs::metadata(path)?.len() >= file_source::MAP_MIN
-        && let Some(mut source) = file_source::Source::open(path)?
+    let mut file = std::fs::File::open(path)?;
+    if let Some(mut source) = file_source::Source::clone_raw_blend(&mut file, path)?
         && source.starts_with(b"BLENDER")
     {
         let len = strip_fluid_trailer(&source).len();
         source.truncate(len);
         return Ok((Blend::from_mapped(Arc::new(source))?, None));
     }
-    let mut raw = std::fs::read(path)?;
+    let mut raw = Vec::new();
+    std::io::Read::read_to_end(&mut file, &mut raw)?;
     raw.truncate(strip_fluid_trailer(&raw).len());
     if raw.starts_with(b"BLENDER") {
         Ok((Blend::from_raw(raw)?, None))
@@ -4554,7 +4555,7 @@ impl NativeEngine {
         let loaded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<_> {
             let mut next = Self::open_blend(blend, path, None, original, true)?;
             next.defer_edit_no_flush(Self::restore_override_values_on_open)?;
-            let count = next.document().ids("OB").count() as i32;
+            let count = next.document().object_count() as i32;
             let graph = crate::store::retag((*next.store.head()).clone(), next_revision)?;
             Ok((next.doc, graph, count))
         }));
@@ -4672,7 +4673,7 @@ impl NativeEngine {
         } else {
             next.restore_override_values_on_open()?;
         }
-        let count = next.document().ids("OB").count() as i32;
+        let count = next.document().object_count() as i32;
         // Opening a different .blend replaces the scene; drop any prior
         // persistent Cycles worker so stale scene/attribute state never leaks.
         self.stop_renderer();
@@ -4749,7 +4750,7 @@ impl NativeEngine {
             || Ok(blend),
         )?;
         doc.original = original;
-        let count = doc.file.blend().ids("OB").count() as i32;
+        let count = doc.file.blend().object_count() as i32;
         let graph = (*doc.graph).clone();
         self.publish(doc, graph)?;
         self.session_jobs_clear();

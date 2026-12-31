@@ -659,7 +659,7 @@ pub(super) fn import(
     {
         return Ok(());
     }
-    if file.actions().next().is_none()
+    if !file.ids("AC").any(|value| value.ty() == "bAction")
         && !file.ids("CA").any(|camera| camera.ptr("adt") != 0)
         && !frame_data::has_bindings(file)
         && !file.objects().any(|o| has_solo_render_modifier(&o, "MESH_CACHE")

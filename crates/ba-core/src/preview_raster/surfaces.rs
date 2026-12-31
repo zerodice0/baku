@@ -130,7 +130,7 @@ impl SurfaceRaster {
         let mut projected = Vec::new();
         let mut sources = Vec::new();
         let triangles = surface_clip::prepare_with_varying(mesh,&view,&options,uv,colors,normals,clipping,&mut varyings,
-            fixed_coverage.then_some(&mut projected),track_sources.then_some(&mut sources),face_forward)?;
+            fixed_coverage.then_some(&mut projected),track_sources.then_some(&mut sources),face_forward,None)?;
         Ok(Self { triangles,varyings,projected,sources,view,width,height })
     }
 
@@ -156,9 +156,10 @@ impl SurfaceRaster {
         if self.triangles.is_empty() { return ([0;2],[0;2]); }
         let (mut min,mut max) = (size,[0;2]);
         for t in &self.triangles {
+            let (lo, hi) = t.bounds();
             for axis in 0..2 {
-                min[axis] = min[axis].min(t.min[axis].saturating_sub(1));
-                max[axis] = max[axis].max(t.max[axis].saturating_add(1).min(size[axis]));
+                min[axis] = min[axis].min(lo[axis].saturating_sub(1));
+                max[axis] = max[axis].max(hi[axis].saturating_add(1).min(size[axis]));
             }
         }
         (min,max)
@@ -184,8 +185,9 @@ impl SurfaceRaster {
         -> impl Iterator<Item = (&surface_draw::Triangle, Option<[Vec2;3]>, [usize;2], [usize;2])> + '_
     {
         self.triangles.iter().enumerate().filter_map(move |(index,t)| {
-            let lo = [0,1].map(|a| t.min[a].saturating_sub(1).max(min[a]));
-            let hi = [0,1].map(|a| t.max[a].saturating_add(1).min(max[a]));
+            let (lo, hi) = t.bounds();
+            let lo = [0,1].map(|a| lo[a].saturating_sub(1).max(min[a]));
+            let hi = [0,1].map(|a| hi[a].saturating_add(1).min(max[a]));
             (lo[0]<hi[0] && lo[1]<hi[1]).then(|| (t,self.projected.get(index).copied(),lo,hi))
         })
     }
@@ -255,12 +257,13 @@ impl SurfaceRaster {
                 // float coverage fast path except inside this edge margin.
                 let margin = if projected.is_some() { (t.dx.abs() + t.dy.abs()) / 256. } else { Vec3::splat(1e-6) };
                 let mut snapped = None;
-                let start_y = t.min[1].saturating_sub(1).max(begin);
-                let end_y = t.max[1].saturating_add(1).min(end);
+                let (lo, hi) = t.bounds();
+                let start_y = lo[1].saturating_sub(1).max(begin);
+                let end_y = hi[1].saturating_add(1).min(end);
                 for y in start_y..end_y {
                     let row = (y - begin)*width;
                     let bary = t.base + t.dy * (y as f32 + offset.y) + t.dx * offset.x;
-                    for x in t.min[0].saturating_sub(1).max(left)..t.max[0].saturating_add(1).min(right) {
+                    for x in lo[0].saturating_sub(1).max(left)..hi[0].saturating_add(1).min(right) {
                         let w = bary + t.dx * x as f32;
                         if w.cmplt(-margin).any() { continue; }
                         if let Some(&p) = projected && w.cmple(margin).any()
