@@ -249,7 +249,7 @@ pub fn ctx_new(meta: DaemonMeta, parked_gpu: u8, unclaimed_lease_ns: u64) -> Dae
 }
 
 priv fn ctx_encode(ctx: DaemonCtx) -> Vec<u8> {
-    let w = BinWriter.with_capacity(51u64 * 8u64)
+    let w = BinWriter.with_capacity(53u64 * 8u64)
     w.write_u64(ctx.actor_chan)
     w.write_u64(ctx.shutdown)
     w.write_u64(ctx.stop_requested)

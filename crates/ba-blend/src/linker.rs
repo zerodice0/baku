@@ -547,7 +547,11 @@ impl Context<'_, '_> {
                 if let Some(file) = projected { (file, None) } else {
                     let data = (self.read)(&resolved)?;
                     let nested_hash = (mode == Mode::Pack).then(|| packed::source_hash(&data));
-                    (Blend::from_owned(data)?, nested_hash)
+                    let nested = Blend::from_owned(data).map_err(|source| Error::LinkedLibrary {
+                        path: resolved.clone(),
+                        source: Box::new(source),
+                    })?;
+                    (nested, nested_hash)
                 }
             };
             let targets = missing
@@ -1649,27 +1653,59 @@ fn local_id_references(
     Ok(())
 }
 
-/// Materialize Blender's linked ID headers for authoring while preserving their
-/// addresses. Unavailable IDs stay as headers so a subsequent save can keep them.
-pub fn materialize_file_links(file: &mut Blend<'static>, path: &Path) -> Result<()> {
+fn object_hierarchy(
+    file: &Blend<'_>,
+    roots: impl IntoIterator<Item = u64>,
+    include: impl Fn(Value<'_>) -> bool,
+) -> Vec<u64> {
+    let mut children = HashMap::<u64, Vec<u64>>::new();
+    for object in file.ids("OB").filter(|&object| include(object)) {
+        let parent = object.ptr("parent");
+        if parent != 0 {
+            children.entry(parent).or_default().push(object.old());
+        }
+    }
+    let mut seen = HashSet::new();
+    let mut objects: Vec<_> = roots.into_iter().filter(|&root| seen.insert(root)).collect();
+    let mut cursor = 0;
+    while let Some(&parent) = objects.get(cursor) {
+        if let Some(children) = children.remove(&parent) {
+            objects.extend(children.into_iter().filter(|&child| seen.insert(child)));
+        }
+        cursor += 1;
+    }
+    objects
+}
+
+/// Materialize Blender's linked ID headers while preserving their addresses.
+/// A missing source stays a header; an unreadable or invalid source is an error.
+pub fn materialize_file_links(
+    file: &mut Blend<'static>,
+    path: &Path,
+    mut read: impl FnMut(&Path) -> std::io::Result<Vec<u8>>,
+) -> Result<()> {
     if !file.blocks().iter().any(|block| block.code == *b"ID\0\0") {
         return Ok(());
     }
-    use crate::library::FileLibraryProvider;
-    use crate::linked::{LibraryProvider, LibraryRequest, resolve_library_path};
+    use crate::linked::resolve_library_path;
 
     let Some(name) = path.file_name() else {
         return Ok(());
     };
     let dir = path.parent().filter(|dir| !dir.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    let Ok(dir) = dir.canonicalize() else {
-        return Ok(());
-    };
-    let Some(mut provider) = FileLibraryProvider::new(&dir) else {
-        return Ok(());
-    };
-    let document = dir.join(name);
+    let document = dir.canonicalize()?.join(name);
     let document = document.to_string_lossy();
+    let library_error = |path: &str, source| Error::LinkedLibrary {
+        path: path.to_owned(),
+        source: Box::new(source),
+    };
+    let mut read = |path: &str| {
+        read(Path::new(path)).map_err(|source| library_error(path, Error::Io(source)))
+    };
+    let missing = |err: &Error| {
+        matches!(err, Error::LinkedLibrary { source, .. }
+            if matches!(source.as_ref(), Error::Io(err) if err.kind() == std::io::ErrorKind::NotFound))
+    };
     let mut placeholders = std::collections::BTreeMap::<u64, Vec<_>>::new();
     for id in file.ids("ID") {
         let address = id.ptr("lib");
@@ -1680,6 +1716,11 @@ pub fn materialize_file_links(file: &mut Blend<'static>, path: &Path) -> Result<
                 .push((id.old(), code.to_owned(), id.id_name().to_owned()));
         }
     }
+    let hierarchy_references: HashSet<_> = file.ids("OB").filter_map(|object| {
+        let over = object.follow("id.override_library")?;
+        (over.ptr("hierarchy_root") == object.old() && over.int("flag") & 1 == 0)
+            .then(|| over.ptr("reference"))
+    }).collect();
     let libraries: Vec<_> = file.libraries().collect();
     for library in libraries {
         if library.flag != 0 || library.archive_parent != 0 {
@@ -1689,43 +1730,49 @@ pub fn materialize_file_links(file: &mut Blend<'static>, path: &Path) -> Result<
             continue;
         };
         let resolved = resolve_library_path(Some(&document), &library.path);
-        let mut read = |path: &str| -> Result<Vec<u8>> {
-            provider.load(&LibraryRequest {
-                from_file: 0,
-                library_old: library.old,
-                raw_path: path,
-                declaring_path: Some(&document),
-                resolved_path: path.to_owned(),
-                depth: 1,
-                flag: 0,
-            }).map_err(std::io::Error::other)?
-                .ok_or_else(|| Error::Invalid("linked library is not available"))
-        };
-        let source = if let Some(bytes) = library.packed_bytes(file) {
-            Blend::parse(bytes)
-        } else if let Ok(bytes) = read(&resolved) {
-            Blend::from_owned(bytes)
+        if resolved.is_empty() || resolved == document {
+            continue;
+        }
+        let source = if library.packed.is_some() {
+            library.packed_bytes(file)
+                .ok_or_else(|| library_error(&resolved, Error::Invalid("corrupt packed library")))
+                .and_then(|bytes| Blend::parse(bytes).map_err(|err| library_error(&resolved, err)))?
         } else {
-            continue;
+            let bytes = match read(&resolved) {
+                Ok(bytes) => bytes,
+                Err(err) if missing(&err) => continue,
+                Err(err) => return Err(err),
+            };
+            Blend::from_owned(bytes).map_err(|err| library_error(&resolved, err))?
         };
-        let Ok(source) = source else {
-            continue;
-        };
+        let mut hierarchies = Vec::new();
         let roots: Vec<_> = ids.iter().filter_map(|(address, code, name)| {
             if file.block(*address).is_none_or(|b| b.code != *b"ID\0\0") {
                 return None;
             }
-            source.ids(code)
-                .find(|v| v.id_name() == name.as_str() && v.ptr("id.lib") == 0)
-                .map(|v| v.old())
+            let source = source.ids(code)
+                .find(|v| v.id_name() == name.as_str() && v.ptr("id.lib") == 0)?.old();
+            if code == "OB" && hierarchy_references.contains(address) {
+                hierarchies.push(source);
+            }
+            Some(source)
         }).collect();
         if roots.is_empty() {
             continue;
         }
-        if let Ok((merged, _)) = merge_document(
-            file, &source, &resolved, &library.path, &roots, Mode::Link, Some(&document), read,
+        let mut roots = roots;
+        if !hierarchies.is_empty() {
+            let mut known: HashSet<_> = roots.iter().copied().collect();
+            roots.extend(object_hierarchy(&source, hierarchies, |object| object.ptr("id.lib") == 0)
+                .into_iter().filter(|&address| known.insert(address)));
+        }
+        match merge_document(
+            file, &source, &resolved, &library.path, &roots, Mode::Link, Some(&document), &mut read,
         ) {
-            *file = merged;
+            Ok((merged, _)) => *file = merged,
+            Err(err) if missing(&err) => continue,
+            Err(err @ Error::LinkedLibrary { .. }) => return Err(err),
+            Err(err) => return Err(library_error(&resolved, err)),
         }
     }
     Ok(())
@@ -2460,6 +2507,14 @@ fn collect_data_subgraph(
     order
 }
 
+/// DATA addresses owned by `owner` and reachable from one of its pointers.
+pub fn owned_data_subgraph<'a>(file: &'a Blend<'_>, owner: u64, root: u64) -> impl Iterator<Item = u64> + 'a {
+    let blocks = file.blocks();
+    let indices = blocks.iter().position(|block| block.old == owner && block.code != *b"DATA")
+        .map_or_else(Vec::new, |index| collect_data_subgraph(file, index, root, &mut HashMap::new()));
+    indices.into_iter().map(|index| blocks[index].old)
+}
+
 fn data_subgraphs_equal(
     file: &Blend<'_>,
     owner_a: usize,
@@ -2788,9 +2843,7 @@ pub fn reload_libraries_with(
 
     let mut parsed_libs: Vec<(u64, Blend<'_>)> = Vec::new();
     for (lib_old, bytes) in &loaded_libs {
-        let Ok(src) = Blend::parse(bytes) else {
-            continue;
-        };
+        let src = Blend::parse(bytes)?;
         if src.header().pointer_size != h.pointer_size || src.header().endian != h.endian {
             continue;
         }

@@ -15,18 +15,17 @@ pub(super) fn resolve_confined(draft: &Draft, raw: &str) -> Result<PathBuf> {
     let p = Path::new(raw);
     if let Some(root) = &draft.root {
         let base = fs::canonicalize(root)
-            .with_context(|| format!("error[BA404]: invalid root '{}'", root.display()))?;
+            .with_context(|| diag::Diagnostic::new("BA404", format!("invalid root '{}'", root.display())))?;
         let cand = if p.is_absolute() { p.to_path_buf() } else { base.join(p) };
         let canon = fs::canonicalize(&cand)
-            .with_context(|| format!("error[BA404]: cannot find import file '{raw}'"))?;
+            .with_context(|| diag::Diagnostic::new("BA404", format!("cannot find import file '{raw}'")))?;
         ensure!(
             canon.starts_with(&base),
-            "error[BA404]: import path '{raw}' escapes root '{}'",
-            base.display()
+            diag::Diagnostic::new("BA404", format!("import path '{raw}' escapes root '{}' | fix: use a path inside the root", base.display()))
         );
         Ok(canon)
     } else {
-        fs::canonicalize(p).with_context(|| format!("error[BA404]: cannot find import file '{raw}'"))
+        fs::canonicalize(p).with_context(|| diag::Diagnostic::new("BA404", format!("cannot find import file '{raw}'")))
     }
 }
 
@@ -71,7 +70,7 @@ pub(super) struct ImportPlacement {
 impl ImportPlacement {
     fn from_options(p: &Value) -> Result<Self> {
         let scale = if p["scale"].is_null() { 1. } else { super::num(&p["scale"], "import scale")? };
-        ensure!(scale.is_normal(), "error[BA302]: import scale must be nonzero");
+        ensure!(scale.is_normal(), diag::Diagnostic::new("BA302", format!("import scale is {scale} | fix: pass a finite nonzero scale")));
         let at = p.get("at").or_else(|| p.get("offset")).filter(|v| !v.is_null())
             .map(|v| super::point(v, "import at").map(|v| v.to_array())).transpose()?.unwrap_or_default();
         Ok(Self { scale, at })
@@ -471,7 +470,7 @@ pub(super) fn import_file(draft: &mut Draft, p: &Value) -> Result<Value> {
         "glb" | "gltf" => load_gltf(&path, &mut warnings)?,
         "obj" => (load_obj(&path, &mut warnings)?, Vec::new()),
         "stl" => (load_stl(&path)?, Vec::new()),
-        other => bail!("error[BA404]: unsupported import format '.{other}' (supported: .blend, .glb, .gltf, .obj, .stl)"),
+        other => bail!(diag::Diagnostic::new("BA404", format!("unsupported import format '.{other}' | fix: use .blend, .glb, .gltf, .obj or .stl"))),
     };
     let prefix = p["prefix"].as_str().unwrap_or("");
     let replace = p["replace"].as_bool().unwrap_or(false);

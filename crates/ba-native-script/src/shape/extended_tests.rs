@@ -11,6 +11,14 @@ fn run_session(draft: &mut Draft, code: &str) -> Result<Value> {
     vm::run(draft, &json!({ "code": code }))
 }
 
+fn caught_diagnostic(draft: &mut Draft, code: &str) -> Value {
+    let out = run_session(draft, &format!(
+        "try {{ {code} }} catch (e) {{ return {{ code:e.code, message:e.message, fix_hint:e.fix_hint, type_error:e instanceof TypeError }}; }}"
+    )).unwrap();
+    assert_eq!(out["result"]["type_error"], true, "{out}");
+    out["result"].clone()
+}
+
 #[test]
 fn core_solids_are_watertight_and_centered() -> Result<()> {
     let out = run(r##"
@@ -181,22 +189,27 @@ fn surgical_edits_groups_and_turntable_preserve_unrelated_parts() -> Result<()> 
 
 #[test]
 fn diagnostics_teach_with_fuzzy_matches_and_preserve_values() {
-    let err = run(r##"ba.shape.mat("brazz", { roughness: 0.2 })"##).unwrap_err().to_string();
-    assert!(err.contains("BA102") && err.contains("brass") && err.contains("0.2"), "{err}");
-    let err = run(r##"ba.shape.mat("walnut", { roughnes: 0.4 })"##).unwrap_err().to_string();
-    assert!(err.contains("BA103") && err.contains("roughness") && err.contains("0.4"), "{err}");
-    let err = run(r##"ba.shape.box(0.4, 0.3, 0.2).fillet("all", 0.15)"##).unwrap_err().to_string();
-    assert!(err.contains("BA304"), "{err}");
-    let err = run(r##"ba.shape.box(1).fillet("top_edge", 0.05)"##).unwrap_err().to_string();
-    assert!(err.contains("BA306") && err.contains("top_rim"), "{err}");
-    let err = run(r##"ba.shape.box(1).put("Leg"); ba.shape.box(1).put("Leg");"##).unwrap_err().to_string();
-    assert!(err.contains("BA201"), "{err}");
-    let err = run(r##"ba.shape.frame("all", { fill: 1.4 })"##).unwrap_err().to_string();
-    assert!(err.contains("BA205"), "{err}");
-    let err = run(r##"ba.shape.box(1).bevel(0.01)"##).unwrap_err().to_string();
-    assert!(err.contains("BA306") && err.contains("0.01"), "{err}");
-    let err = run(r##"ba.shape.box(1).join()"##).unwrap_err().to_string();
-    assert!(err.contains("BA301"), "{err}");
+    for (js, code, fragments) in [
+        (r#"ba.shape.mat("brazz", { roughness: 0.2 })"#, "BA102", &["brass", "0.2"][..]),
+        (r#"ba.shape.mat("walnut", { roughnes: 0.4 })"#, "BA103", &["roughness", "0.4"]),
+        (r#"ba.shape.box(0.4, 0.3, 0.2).fillet("all", 0.15)"#, "BA304", &["0.15"]),
+        (r#"ba.shape.box(1).fillet("top_edge", 0.05)"#, "BA306", &["top_rim"]),
+        (r#"ba.shape.box(1).put("Leg"); ba.shape.box(1).put("Leg");"#, "BA201", &["Leg"]),
+        (r#"ba.shape.frame("all", { fill: 1.4 })"#, "BA205", &["1.4"]),
+        (r#"ba.shape.box(1).bevel(0.01)"#, "BA306", &["0.01"]),
+        (r#"ba.shape.box(1).join()"#, "BA301", &[]),
+    ] {
+        let err = caught_diagnostic(&mut Draft::default(), js);
+        assert_eq!(err["code"], code, "{err}");
+        let message = err["message"].as_str().unwrap();
+        assert!(!message.contains(code), "{err}");
+        for &fragment in fragments {
+            assert!(message.contains(fragment), "{err}");
+        }
+        if code == "BA304" {
+            assert!(err["fix_hint"].as_str().is_some_and(|hint| hint.contains("half shortest side")), "{err}");
+        }
+    }
 }
 
 #[test]
@@ -313,34 +326,33 @@ fn import_blend_glb_obj_stl_and_confines_root() -> Result<()> {
 #[test]
 fn cloth_and_rigid_physics_execute_natively() -> Result<()> {
     let mut draft = Draft::default();
-    let res = run_session(&mut draft, r##"
-        const { box, plane, cloth, rigid, doc } = ba.shape;
-        box(0.2, 0.2, 0.2).z0(0).put("Pedestal");
-        plane(0.4, 0.4, { segs: 12 }).z0(0.24).put("Drape");
-        const beforeC = doc.bounds(["Drape"]).min[2];
-        const cr = cloth("Drape", { preset: "linen", frames: 12 });
-        const afterC = doc.bounds(["Drape"]).min[2];
-        box(0.1).z0(0.6).put("Drop");
-        const beforeR = doc.bounds(["Drop"]).min[2];
-        const rr = rigid([{ name: "Drop", mass: 1.0 }], { frames: 20, floorZ: 0.0 });
-        const afterR = doc.bounds(["Drop"]).min[2];
-        const q = ba.shape.qa();
-        return { cr, beforeC, afterC, rr, beforeR, afterR, presets: ba.cloth.presets().length, open: q.open.length, nonWt: q.nonWatertight.length };
-    "##);
-    match res {
-        Ok(val) => {
-            assert_eq!(val["result"]["cr"]["ok"], true);
-            assert_eq!(val["result"]["rr"]["ok"], true);
-            assert!(val["result"]["afterC"].as_f64().unwrap() < val["result"]["beforeC"].as_f64().unwrap(), "cloth did not fall: {val}");
-            assert!(val["result"]["afterR"].as_f64().unwrap() < val["result"]["beforeR"].as_f64().unwrap(), "rigid box did not fall: {val}");
-            assert_eq!(val["result"]["presets"], 7);
-            assert_eq!(val["result"]["open"], 0, "isCloth must not be flagged in open: {val}");
-            assert_eq!(val["result"]["nonWt"], 0, "isCloth must not be flagged in nonWatertight: {val}");
+    let val = run_session(&mut draft, r##"
+        try {
+            const { box, plane, cloth, rigid, doc } = ba.shape;
+            box(0.2, 0.2, 0.2).z0(0).put("Pedestal");
+            plane(0.4, 0.4, { segs: 12 }).z0(0.24).put("Drape");
+            const beforeC = doc.bounds(["Drape"]).min[2];
+            const cr = cloth("Drape", { preset: "linen", frames: 12 });
+            const afterC = doc.bounds(["Drape"]).min[2];
+            box(0.1).z0(0.6).put("Drop");
+            const beforeR = doc.bounds(["Drop"]).min[2];
+            const rr = rigid([{ name: "Drop", mass: 1.0 }], { frames: 20, floorZ: 0.0 });
+            const afterR = doc.bounds(["Drop"]).min[2];
+            const q = ba.shape.qa();
+            return { cr, beforeC, afterC, rr, beforeR, afterR, presets: ba.cloth.presets().length, open: q.open.length, nonWt: q.nonWatertight.length };
+        } catch (e) {
+            if (e.code === "BA403") return { gpu_unavailable: true };
+            throw e;
         }
-        Err(e) => {
-            let msg = format!("{e:#}");
-            assert!(msg.contains("BA403"), "unexpected physics error (not GPU-unavailable): {msg}");
-        }
+    "##)?;
+    if val["result"]["gpu_unavailable"] != true {
+        assert_eq!(val["result"]["cr"]["ok"], true);
+        assert_eq!(val["result"]["rr"]["ok"], true);
+        assert!(val["result"]["afterC"].as_f64().unwrap() < val["result"]["beforeC"].as_f64().unwrap(), "cloth did not fall: {val}");
+        assert!(val["result"]["afterR"].as_f64().unwrap() < val["result"]["beforeR"].as_f64().unwrap(), "rigid box did not fall: {val}");
+        assert_eq!(val["result"]["presets"], 7);
+        assert_eq!(val["result"]["open"], 0, "isCloth must not be flagged in open: {val}");
+        assert_eq!(val["result"]["nonWt"], 0, "isCloth must not be flagged in nonWatertight: {val}");
     }
     Ok(())
 }
@@ -418,10 +430,11 @@ fn mat_graph_roundtrips_blend_and_bsg1_with_full_cycles_nodes() -> Result<()> {
     let _ = ba_core::blend_bridge::load_blend_to_store(tmp.path(), &mut store)?;
 
     // Unknown node/socket gives fuzzy BA104/BA103
-    let bad = run_session(&mut draft, r##"ba.shape.mat.graph(n => n.node("principledd", {}));"##).unwrap_err().to_string();
-    assert!(bad.contains("BA104") && bad.contains("principled"), "{bad}");
-    let bad_s = run_session(&mut draft, r##"ba.shape.mat.graph(n => n.principled({ baseColorr: "#fff" }));"##).unwrap_err().to_string();
-    assert!(bad_s.contains("BA103"), "{bad_s}");
+    let bad = caught_diagnostic(&mut draft, r##"ba.shape.mat.graph(n => n.node("principledd", {}));"##);
+    assert_eq!(bad["code"], "BA104", "{bad}");
+    assert!(bad["message"].as_str().unwrap().contains("principled"), "{bad}");
+    let bad_s = caught_diagnostic(&mut draft, r##"ba.shape.mat.graph(n => n.principled({ baseColorr: "#fff" }));"##);
+    assert_eq!(bad_s["code"], "BA103", "{bad_s}");
     Ok(())
 }
 

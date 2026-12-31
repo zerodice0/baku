@@ -59,7 +59,7 @@ use views::{View, ViewCamera};
 #[cfg(feature = "farm")]
 pub(crate) mod farm;
 #[cfg(feature = "farm")]
-pub use farm::render_farm_unit;
+pub use farm::{FarmFrameFormat, farm_unit_format, render_farm_unit};
 
 // --------------------------------------------------------------------------- //
 // Constants
@@ -135,6 +135,11 @@ fn extend_engine_warnings(engine: &NativeEngine, warnings: &mut Vec<String>) {
             warnings.push(warning);
         }
     }
+}
+
+/// Report materials the last Cycles render found over an upstream shader limit.
+fn note_shader_limits(eng: &NativeEngine) {
+    render_console::note_warnings(eng.take_shader_limit_warnings());
 }
 
 /// The worker or shim returns the device message, "Error: ...\n", or
@@ -230,8 +235,9 @@ fn with_gpu_free_retry(err: CommandError, cmd: &str) -> CommandError {
 /// Gate in front of every `ba_render_*` / `render_result_pixels` call: a GPU-free process
 /// never opens a GPU device.
 ///
-/// EEVEE and Workbench need Vulkan, which the shim would otherwise bring up lazily (and keep
-/// for the daemon's lifetime), so they fail fast with `INVALID_STATE`. Cycles renders run on
+/// EEVEE needs Vulkan, which the shim would otherwise bring up lazily (and keep for the
+/// daemon's lifetime), so it fails fast with `INVALID_STATE`. Workbench previews render on
+/// the CPU unless the caller explicitly asked for a GPU preview device. Cycles renders run on
 /// the CPU because the process has no compute device type, whatever `scene.cycles.device`
 /// says; ba never writes the scene's value.
 ///
@@ -282,7 +288,7 @@ pub fn watch_uses_realtime(eng: &NativeEngine) -> bool {
 }
 
 fn default_raster_gpu(config: &ba_protocol::BaConfig) -> bool {
-    if !super::gpu::daemon_gpu_allowed() {
+    if !super::gpu::daemon_gpu_allowed() || std::env::var("BAKU_GPU").as_deref() == Ok("0") {
         return false;
     }
     match config.gpu {
@@ -292,12 +298,22 @@ fn default_raster_gpu(config: &ba_protocol::BaConfig) -> bool {
     }
 }
 
+fn preview_device(eng: &NativeEngine) -> preview_raster::Device {
+    PREVIEW_DEVICE.get().unwrap_or_else(|| {
+        if eng.gpu_enabled() {
+            preview_raster::Device::Auto
+        } else {
+            preview_raster::Device::Cpu
+        }
+    })
+}
+
 fn raster_gpu(eng: &NativeEngine) -> bool {
-    RASTER_GPU.get().unwrap_or_else(|| eng.gpu_enabled())
+    preview_device(eng) != preview_raster::Device::Cpu
 }
 
 struct StormDevice {
-    previous: Option<bool>,
+    previous: Option<preview_raster::Device>,
     _slot: super::gpu::SolverSlot,
 }
 
@@ -307,12 +323,12 @@ impl StormDevice {
             return Err(CommandError::new(ErrorCode::InvalidState, "Hydra Storm requires a hardware GPU").with_hint(GPU_OPT_IN_HINT));
         }
         let slot = super::gpu::solver_slot(config)?;
-        Ok(Self { previous:RASTER_GPU.replace(Some(true)), _slot:slot })
+        Ok(Self { previous: PREVIEW_DEVICE.replace(Some(preview_raster::Device::Gpu)), _slot:slot })
     }
 }
 
 impl Drop for StormDevice {
-    fn drop(&mut self) { RASTER_GPU.set(self.previous); }
+    fn drop(&mut self) { PREVIEW_DEVICE.set(self.previous); }
 }
 
 fn admit_render(eng: &NativeEngine, engine: Option<&str>) -> Result<(), CommandError> {
@@ -330,7 +346,7 @@ fn admit_render(eng: &NativeEngine, engine: Option<&str>) -> Result<(), CommandE
         return super::gpu::acquire();
     }
     if realtime_engine(&effective) {
-        if !raster_gpu(eng) && !super::gpu::cpu_renders_queue() {
+        if !raster_gpu(eng) && (effective == "BLENDER_WORKBENCH" || !super::gpu::cpu_renders_queue()) {
             super::gpu::skip_slot();
         }
         return super::gpu::acquire();
@@ -1098,7 +1114,7 @@ thread_local! {
     static WIREFRAME_MODE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static WORKBENCH_PREVIEW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static BINARY_PREVIEW_EXR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    static RASTER_GPU: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static PREVIEW_DEVICE: std::cell::Cell<Option<preview_raster::Device>> = const { std::cell::Cell::new(None) };
     static LAST_PREVIEW_BACKEND: std::cell::Cell<Option<preview_raster::Backend>> = const { std::cell::Cell::new(None) };
     static DENOISE_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     static CAMERA_OVERRIDE_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
@@ -1277,7 +1293,7 @@ struct DeviceOverride {
     previous: Option<String>,
     previous_reason: Option<String>,
     previous_gpu: Option<bool>,
-    previous_raster: Option<Option<bool>>,
+    previous_raster: Option<Option<preview_raster::Device>>,
     scene_checkpoint: Option<Checkpoint>,
     #[cfg(feature = "farm")]
     selected_cycles: Option<ba_protocol::farm::Device>,
@@ -1298,7 +1314,7 @@ impl DeviceOverride {
             if workbench && !ctx.engine.gpu_enabled() && default_raster_gpu(ctx.config) {
                 return Ok(Some(Self {
                     previous: None, previous_reason: None, previous_gpu: None,
-                    previous_raster: Some(RASTER_GPU.replace(Some(true))),
+                    previous_raster: Some(PREVIEW_DEVICE.replace(Some(preview_raster::Device::Auto))),
                     #[cfg(feature = "farm")]
                     selected_cycles: None,
                     scene_checkpoint: None, active: false,
@@ -1319,21 +1335,25 @@ impl DeviceOverride {
             .or_else(|| rna_str(ctx.engine, "scene.render.engine"))
             .unwrap_or_default();
         if realtime_engine(&effective) {
-            if !matches!(requested.as_str(), "CPU" | "GPU") {
-                return Err(invalid(format!("{effective} does not use the {requested} Cycles backend"),
-                    "Choose GPU for wgpu, or CPU for software rendering."));
-            }
-            let gpu = requested == "GPU";
-            if gpu && !ctx.engine.gpu_enabled()
-                && (matches!(ctx.config.gpu, ba_protocol::GpuMode::Off)
-                    || !super::gpu::daemon_gpu_allowed())
+            let device = match requested.as_str() {
+                "CPU" => preview_raster::Device::Cpu,
+                "GPU" => preview_raster::Device::Gpu,
+                // BKU1's named GPU tags select the raster GPU for Workbench.
+                "OPTIX" | "METAL" if effective == "BLENDER_WORKBENCH" => preview_raster::Device::Gpu,
+                _ => return Err(invalid(format!("{effective} does not use the {requested} Cycles backend"),
+                    "Choose GPU for wgpu, or CPU for software rendering.")),
+            };
+            if device == preview_raster::Device::Gpu && (std::env::var("BAKU_GPU").as_deref() == Ok("0")
+                || (!ctx.engine.gpu_enabled()
+                    && (matches!(ctx.config.gpu, ba_protocol::GpuMode::Off)
+                        || !super::gpu::daemon_gpu_allowed())))
             {
                 return Err(CommandError::new(ErrorCode::InvalidState, "GPU rendering is disabled for this session")
                     .with_hint(GPU_OPT_IN_HINT));
             }
             return Ok(Some(Self {
                 previous: None, previous_reason: None, previous_gpu: None,
-                previous_raster: Some(RASTER_GPU.replace(Some(gpu))),
+                previous_raster: Some(PREVIEW_DEVICE.replace(Some(device))),
                 #[cfg(feature = "farm")]
                 selected_cycles: None,
                 scene_checkpoint: None, active: false,
@@ -1463,7 +1483,7 @@ impl Drop for DeviceOverride {
     fn drop(&mut self) {
         self.restore_global();
         if let Some(previous) = self.previous_raster.take() {
-            RASTER_GPU.set(previous);
+            PREVIEW_DEVICE.set(previous);
         }
     }
 }
@@ -1486,8 +1506,7 @@ pub fn test_device_override_probe(
 }
 
 /// Test-only wrapper around `preflight_requested_device`.
-#[cfg(feature = "test-hooks")]
-#[cfg(feature = "farm")]
+#[cfg(all(feature = "test-hooks", feature = "farm"))]
 pub fn test_preflight_requested_device(device: &str) -> Result<String, CommandError> {
     preflight_requested_device(&json!({ "device": device }))
 }
@@ -1821,8 +1840,10 @@ pub(crate) fn paint_view_snapshot(
     }).map_err(|e|CommandError::new(ErrorCode::InvalidState,e.to_string()))?;
     let config=LiveConfig::new(discover_cycles_worker()?,w,h,vec![samples])
         .with_device(effective_cycles_backend(eng)).with_linear(false);
-    eng.render_cycles_snapshot_overlapping(std::sync::Arc::new(snapshot),config,CYCLES_RENDER_TIMEOUT,
-        super::jobs::cancel_check(),|_|{},|_|Ok(())).map_err(render_err)
+    let result = eng.render_cycles_snapshot_overlapping(std::sync::Arc::new(snapshot),config,CYCLES_RENDER_TIMEOUT,
+        super::jobs::cancel_check(),|_|{},|_|Ok(()));
+    note_shader_limits(eng);
+    result.map_err(render_err)
 }
 
 pub(crate) fn encode_image_editor_exr(
@@ -2181,20 +2202,17 @@ fn native_render_products(
             background,
             ..Default::default()
         };
-        let device = match RASTER_GPU.get() {
-            Some(true) => preview_raster::Device::Gpu,
-            Some(false) => preview_raster::Device::Cpu,
-            None if eng.gpu_enabled() => preview_raster::Device::Auto,
-            None => preview_raster::Device::Cpu,
-        };
         let depth = kinds.iter().any(|(kind, _)| *kind == "depth")
             || rna_str(eng, "scene.render.image_settings.file_format")
                 .is_some_and(|format| format.starts_with("OPEN_EXR"));
-        eng.render_preview_output_opts(settings, device, depth)
+        eng.render_preview_output_opts(settings, preview_device(eng), depth)
             .map(|image| (image, Vec::new())).map_err(render_err)
     });
-    if result.is_ok() && config.as_ref().is_some_and(|c| c.device != "CPU") {
-        KERNELS_READY.store(true, Ordering::Release);
+    if let Some(config) = config {
+        note_shader_limits(eng);
+        if result.is_ok() && config.device != "CPU" {
+            KERNELS_READY.store(true, Ordering::Release);
+        }
     }
     result.map(|products| (products,display_view,wb_active))
     });
@@ -3018,7 +3036,7 @@ fn render_sequence_run_with(
                 let token = eng.cancel_token();
                 super::jobs::install_render_cancel(move || token.cancel());
                 let cancel_check = super::jobs::cancel_check();
-                let mut out = eng
+                let rendered_frame = eng
                     .render_cycles_snapshot_overlapping(
                         std::sync::Arc::clone(&cur_snap),
                         config.clone(),
@@ -3034,8 +3052,9 @@ fn render_sequence_run_with(
                             }
                             Ok(())
                         },
-                    )
-                    .map_err(render_err)?;
+                    );
+                note_shader_limits(eng);
+                let mut out = rendered_frame.map_err(render_err)?;
                 if backend != "CPU" {
                     KERNELS_READY.store(true, Ordering::Release);
                 }
@@ -5087,6 +5106,10 @@ fn handle_frame_inner(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
     if let Some(sidecar) = &cam_sidecar {
         ba_core::cam_sidecar::write_cam_sidecar(&out, sidecar);
     }
+    #[cfg(feature = "farm")]
+    if wants_farm {
+        let _ = crate::render_plan::published()?;
+    }
     Ok(result)
 }
 
@@ -5326,6 +5349,8 @@ fn handle_contact_sheet_scene(
     // composition, labels and cells.json never leave this actor.
     let overlay_active = overlay_active(ctx);
     let mut warnings: Vec<String> = Vec::new();
+    #[cfg(feature = "farm")]
+    let _publication = crate::render_plan::PublicationScope::new();
     #[cfg(feature = "farm")]
     let mut farm_report = farm::Report::default();
     let fallback_start = denoise::fallbacks();
@@ -5677,6 +5702,10 @@ fn handle_contact_sheet_scene(
     if let (Some(plan), Some(sr)) = (&shot_plan, &shot_render) {
         result["shots"] = shot_report(plan, sr);
         result["cache"] = cache_report(sr, &ctx.state.shot_tiles);
+    }
+    #[cfg(feature = "farm")]
+    if farm_active {
+        let _ = crate::render_plan::published()?;
     }
     Ok(result)
 }
@@ -7959,7 +7988,9 @@ pub fn render_sequence_binary(
     let device_name = bin_device_str(req.device)?;
     let format = bin_format(req.file_format)?;
     let _wireframe = WireframeGuard::apply(wireframe);
-    let _preview_exr = BinaryPreviewExrGuard::apply(matches!(req.engine, 2 | 3) && req.file_format == 1);
+    let _preview_exr = BinaryPreviewExrGuard::apply(
+        engine_name == "BLENDER_WORKBENCH" && format == ba_frames::FrameFormat::OpenExr,
+    );
     let out_dir = match &req.output_dir {
         Some(dir) => PathBuf::from(dir),
         None => unique_path(&ctx.state.scratch_dir, "bin-seq"),
@@ -8040,7 +8071,7 @@ pub fn render_sequence_binary(
         let _ = ctx.engine.restore(&checkpoint);
         res
     };
-    res?;
+    render_console::report_binary_warnings(&res?);
     let outcome = outcome_slot
         .ok_or_else(|| CommandError::new(ErrorCode::InternalError, "missing sequence outcome"))?;
     Ok(BinaryRenderSequenceReply {
@@ -8070,7 +8101,9 @@ pub fn render_frame_binary(
     let device_name = bin_device_str(req.device)?;
     let format = bin_format(req.file_format)?;
     let _wireframe = WireframeGuard::apply(wireframe);
-    let _preview_exr = BinaryPreviewExrGuard::apply(matches!(req.engine, 2 | 3) && req.file_format == 1);
+    let _preview_exr = BinaryPreviewExrGuard::apply(
+        engine_name == "BLENDER_WORKBENCH" && format == ba_frames::FrameFormat::OpenExr,
+    );
     if !remote_pinned && req.use_cache && ba_frames::Store::from_env().is_some() {
         let percentage = if req.percentage == 0 && (req.width != 0 || req.height != 0) {
             100
@@ -8185,6 +8218,7 @@ pub fn render_frame_binary(
         "render.frame", &Value::Object(map),
         ctx.engine, ctx.state, ctx.config, ctx.registry,
     )?;
+    render_console::report_binary_warnings(&res);
     let path = res["path"].as_str().unwrap_or_default().to_owned();
     let width = res["width"].as_u64().unwrap_or(0) as u32;
     let height = res["height"].as_u64().unwrap_or(0) as u32;
@@ -9837,7 +9871,10 @@ fn render_sequence_inner(
                 device
             }
         }
-        None => device,
+        None => {
+            farm::clear_resume_sidecar(&out_dir);
+            device
+        }
     };
 
     #[cfg(feature = "farm")]
@@ -10410,7 +10447,11 @@ pub fn watch_preview_rgba8(
     let device = if raster { default_raster_gpu(config) } else { eng.gpu_enabled() };
     let _device = raster.then(|| DeviceOverride {
         previous: None, previous_reason: None, previous_gpu: None,
-        previous_raster: Some(RASTER_GPU.replace(Some(device))),
+        previous_raster: Some(PREVIEW_DEVICE.replace(Some(if device {
+            preview_raster::Device::Gpu
+        } else {
+            preview_raster::Device::Cpu
+        }))),
         #[cfg(feature = "farm")]
         selected_cycles: None,
         scene_checkpoint: None, active: false,
@@ -11356,6 +11397,56 @@ mod tests {
         match saved.0 {
             Some(d) => record_cycles_device(&d, saved.1),
             None => clear_last_cycles_device(),
+        }
+    }
+
+    #[test]
+    fn workbench_preview_accepts_cpu_and_rejects_explicit_gpu_when_gpu_off() {
+        let mut eng = NativeEngine::init_default(false).unwrap();
+        let mut state = crate::SessionState::new("workbench-device-test");
+        let mut cfg = ba_protocol::BaConfig {
+            gpu: ba_protocol::GpuMode::Off,
+            ..Default::default()
+        };
+        let specs = ba_spec::SpecRegistry::load_all();
+        let mut ctx = CommandContext {
+            engine: &mut eng,
+            state: &mut state,
+            config: &mut cfg,
+            registry: &specs,
+            registered_commands: &[],
+        };
+        assert!(
+            DeviceOverride::apply(&mut ctx, &json!({}), Some("BLENDER_WORKBENCH"), "test")
+                .unwrap()
+                .is_none()
+        );
+        assert!(!ctx.engine.gpu_enabled());
+        {
+            let guard = DeviceOverride::apply(
+                &mut ctx,
+                &json!({"device": "CPU"}),
+                Some("BLENDER_WORKBENCH"),
+                "test",
+            )
+            .unwrap()
+            .expect("CPU guard");
+            assert_eq!(PREVIEW_DEVICE.get(), Some(preview_raster::Device::Cpu));
+            drop(guard);
+        }
+        assert_eq!(PREVIEW_DEVICE.get(), None);
+        for tag in [2, 3, 4] {
+            let err = DeviceOverride::apply(
+                &mut ctx,
+                &json!({"device": bin_device_str(tag).unwrap()}),
+                Some("BLENDER_WORKBENCH"),
+                "test",
+            )
+            .err()
+            .expect("GPU workbench on GpuMode::Off must be rejected");
+            assert_eq!(err.code, ErrorCode::InvalidState);
+            assert_eq!(err.fix_hint.as_deref(), Some(GPU_OPT_IN_HINT));
+            assert!(!ctx.engine.gpu_enabled());
         }
     }
 

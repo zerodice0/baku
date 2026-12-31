@@ -249,7 +249,29 @@ fn sequence_png_accepts_rgb_rgba_at_8_and_16_bits_only() {
     }
 }
 
-/// Render one indivisible farm unit and return its PNG bytes.
+/// Frame container a farm unit is expected to produce.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FarmFrameFormat {
+    Png,
+    OpenExr,
+    OpenExrMultilayer,
+}
+
+/// Frame format one farm unit will produce for the scene's current output settings.
+/// Contact-sheet tiles always encode lossless RGBA8 PNG; sequence frames follow
+/// `scene.render.image_settings.file_format`.
+pub fn farm_unit_format(eng: &NativeEngine, product: Product) -> FarmFrameFormat {
+    if product == Product::Tile {
+        return FarmFrameFormat::Png;
+    }
+    match rna_str(eng, "scene.render.image_settings.file_format").as_deref() {
+        Some("OPEN_EXR") => FarmFrameFormat::OpenExr,
+        Some("OPEN_EXR_MULTILAYER") => FarmFrameFormat::OpenExrMultilayer,
+        _ => FarmFrameFormat::Png,
+    }
+}
+
+/// Render one indivisible farm unit and return its encoded PNG or OpenEXR frame bytes.
 ///
 /// A [`Product::Sequence`] frame is written by Blender's own native writer through
 /// `ba_render_frames` into the fresh, private `dir` (never a user path) and read back as the exact
@@ -798,6 +820,13 @@ impl RenderLane for FarmLane<'_> {
     }
 }
 
+/// A farm worker's Cycles log stays on that machine; this one holds the same shaders.
+fn note_remote_shader_limits(eng: &NativeEngine) {
+    if let Ok(worker) = super::discover_cycles_worker() {
+        super::render_console::note_warnings(&eng.remote_shader_limit_warnings(&worker));
+    }
+}
+
 /// Per-invocation receipt: never infer a job's reason from a shared broker snapshot.
 #[derive(Default)]
 pub(crate) struct Report {
@@ -1012,7 +1041,7 @@ fn load_resume_sidecar(out_dir: &Path, expected_key: &[u8; 32]) -> std::collecti
     out
 }
 
-fn clear_resume_sidecar(out_dir: &Path) {
+pub(super) fn clear_resume_sidecar(out_dir: &Path) {
     let _ = std::fs::remove_file(out_dir.join(RESUME_SIDECAR));
 }
 
@@ -1190,6 +1219,9 @@ impl SequenceFarm {
             Outcome::Local(_) => unreachable!("handled by DispatchResult::Local"),
         }
         self.rendered_here |= completed.rendered_here;
+        if !is_remote {
+            note_remote_shader_limits(eng);
+        }
         self.batch = Some(Batch {
             stage: completed.stage,
             frames: missing,
@@ -3008,6 +3040,7 @@ pub(crate) fn run_sheet(
         }
         Outcome::Local(_) => unreachable!("handled by DispatchResult::Local"),
     }
+    note_remote_shader_limits(ctx.engine);
     let mut images = Vec::with_capacity(frames.len());
     for (ordinal, frame) in frames.iter().enumerate() {
         let path = completed.stage.path().join(format!("{ordinal:010}.png"));

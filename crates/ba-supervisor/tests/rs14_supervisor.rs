@@ -1335,7 +1335,7 @@ fn missing_daemon_reports_actionable_error() {
 }
 
 #[test]
-#[ignore = "starts one short-lived no-GPU ba-daemon; run manually after cargo build -p ba-daemon"]
+#[ignore = "starts one short-lived no-GPU ba-daemon; run manually after tools/build-blood-host.sh"]
 fn real_daemon_cold_vs_warm_boot() {
     let tmp = TempDir::new("realdaemon");
     let config = ba_supervisor::ba_protocol::BaConfig {

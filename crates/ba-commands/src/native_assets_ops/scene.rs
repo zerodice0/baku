@@ -1771,10 +1771,20 @@ fn create_material(
     let finite = |v: f32, fallback: f32| if v.is_finite() { v } else { fallback };
     let color = material.base_color.map(|c| finite(c, 0.8).clamp(0., 1.));
     engine.set_socket_color(engine.find_socket(node, "Base Color")?, color)?;
+    // A mask without a texture has a constant, binary coverage value.
+    let alpha = if material.alpha_mode == "MASK"
+        && material.texture.is_none()
+        && material.alpha_map_texture.is_none()
+        && material.vertex_color.is_none()
+    {
+        f32::from(u8::from(color[3] >= material.alpha_cutoff))
+    } else {
+        color[3]
+    };
     for (name, value) in [
         ("Metallic", material.metallic),
         ("Roughness", material.roughness),
-        ("Alpha", color[3]),
+        ("Alpha", alpha),
     ] {
         engine.set_socket_float(
             engine.find_socket(node, name)?,

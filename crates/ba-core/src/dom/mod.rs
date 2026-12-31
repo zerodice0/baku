@@ -2228,6 +2228,7 @@ pub struct NativeEngine {
     epochs: epochs::Epochs,
     renderer: Option<LiveRenderer>,
     xr: Option<xr::Session>,
+    shader_limits: Mutex<render::ShaderLimits>,
     cancel: RenderCancel,
     gpu: bool,
     defer_eval: bool,
@@ -2338,19 +2339,35 @@ fn open_linked_libraries(
     blend: &mut Blend<'static>,
     original: &mut Option<Arc<Vec<u8>>>,
     path: &Path,
-) -> Result<()> {
+) -> Result<HashSet<u64>> {
     if path.as_os_str().is_empty() || blend.libraries().next().is_none() {
-        return Ok(());
+        return Ok(HashSet::new());
     }
-    // Blender's ID placeholders have no previous payload to compare against
-    // local overrides. Materialization already reads their current library data.
+    // Placeholders have no previous payload for the byte-level reload to compare against.
+    // Materialize the references first, then resync the override hierarchy from its operations.
     if blend.blocks().iter().any(|block| block.code == *b"ID\0\0") {
-        ba_blend::linker::materialize_file_links(blend, path)?;
-    } else if let Some(bytes) = ba_blend::linker::reload_libraries(blend, path)? {
+        let libraries = blend.ids("ID").map(|id| id.ptr("lib")).filter(|&id| id != 0).collect();
+        ba_blend::linker::materialize_file_links(blend, path, |input| {
+            crate::blend_bridge::external_read(input)
+        })?;
+        return Ok(libraries);
+    }
+    let reloaded = if crate::blend_bridge::external_reads_confined() {
+        ba_blend::linker::reload_libraries_with(blend, Some(path), |input| {
+            match crate::blend_bridge::external_read(input) {
+                Ok(bytes) => Ok(Some(bytes)),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(err) => Err(err.into()),
+            }
+        })?
+    } else {
+        ba_blend::linker::reload_libraries(blend, path)?
+    };
+    if let Some(bytes) = reloaded {
         *blend = Blend::from_owned_bytes(bytes, usize::MAX)?;
         *original = None;
     }
-    Ok(())
+    Ok(HashSet::new())
 }
 
 fn read_blend(path: &Path) -> Result<(Blend<'static>, Option<Arc<Vec<u8>>>)> {
@@ -2447,7 +2464,7 @@ impl NativeEngine {
         if blend.clean_file_paths()? {
             original = None;
         }
-        open_linked_libraries(&mut blend, &mut original, path)?;
+        let materialized = open_linked_libraries(&mut blend, &mut original, path)?;
         if ids::repair_image_stereo_formats(&mut blend)? {
             original = None;
         }
@@ -2464,7 +2481,11 @@ impl NativeEngine {
             None, mesh_columns_validated, || Ok(blend),
         )?;
         doc.original = original;
-        Ok(Self::from_document(doc))
+        let mut engine = Self::from_document(doc);
+        if !materialized.is_empty() {
+            engine.transaction(|engine| engine.resync_library_overrides(&materialized))?;
+        }
+        Ok(engine)
     }
 
     fn validate_plain_mesh_scene(
@@ -2606,6 +2627,7 @@ impl NativeEngine {
             store: SceneStore::new(graph),
             renderer: None,
             xr: None,
+            shader_limits: Mutex::default(),
             cancel: RenderCancel::default(),
             epochs: epochs::Epochs::default(),
             gpu: false,
@@ -3554,6 +3576,7 @@ impl NativeEngine {
             store: SceneStore::new((*self.store.head()).clone()),
             renderer: None,
             xr: None,
+            shader_limits: Mutex::default(),
             cancel: RenderCancel::default(),
             epochs: epochs::Epochs::default(),
             gpu: self.gpu,

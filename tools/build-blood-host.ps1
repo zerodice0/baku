@@ -9,11 +9,12 @@ binaries on Windows x64, staging a self-contained layout under `dist/blood-host/
 Cargo outputs `ba_host_ffi.dll` and `ba_host_ffi.dll.lib` whose import descriptors
 embed the DLL name `ba_host_ffi.dll`. This script copies the DLL to `bin\ba_ffi.dll`
 and regenerates `lib\ba_ffi.dll.lib` with `LIBRARY ba_ffi.dll` via `dumpbin.exe` and
-`lib.exe` so `ba.exe`, `ba-daemon.exe`, and direct-linked `ba run` plugins all import
-`ba_ffi.dll` directly.
+`lib.exe` so `ba-daemon.exe` and direct-linked `ba run` plugins import `ba_ffi.dll`.
+`ba.exe` links the CLI bootstrap archive and loads the DLL only when needed.
 
 Environment overrides:
   BLOOD / BA_BLOOD_BIN  Path to blood.exe
+  BAKU_HOST_FEATURES    Extra Cargo features for ba-host-bridge (e.g. test-hooks)
   CARGO_BUILD_JOBS      Parallel Rust build jobs (default: 8)
   CARGO_TARGET_DIR      Cargo target directory (default: <repo>\target)
   CARGO_LOCKED=true     Pass --locked to cargo
@@ -24,7 +25,9 @@ param(
     [string] $Blood,
     [switch] $SkipRust,
     [switch] $SkipBlood,
-    [switch] $Dev
+    [switch] $Dev,
+    [string] $Features,
+    [switch] $CloudMock
 )
 
 Set-StrictMode -Version Latest
@@ -71,15 +74,42 @@ if ([string]::IsNullOrWhiteSpace($env:CARGO_BUILD_JOBS)) {
 }
 
 if (-not $SkipRust) {
-    Write-Output "[build-blood-host] building ba-host-bridge and ba-cli-bootstrap (release, jobs=$($env:CARGO_BUILD_JOBS))"
     $cargoArgs = @('build', '--manifest-path', ([IO.Path]::Combine($repoRoot, 'Cargo.toml')), '--release')
     if ($env:CARGO_LOCKED -eq 'true') {
         $cargoArgs += '--locked'
     }
-    $cargoArgs += @('-p', 'ba-host-bridge', '-p', 'ba-cli-bootstrap')
-    & cargo @cargoArgs
+
+    $hostFeatures = @($env:BAKU_HOST_FEATURES, $Features)
+    if ($CloudMock) {
+        $hostFeatures += 'test-hooks'
+    }
+    $hostFeatures = ($hostFeatures | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }) -join ','
+    $hostArgs = $cargoArgs + @('-p', 'ba-host-bridge')
+    $featureNote = ''
+    if ($hostFeatures) {
+        $hostArgs += @('--features', $hostFeatures)
+        $featureNote = ", features=$hostFeatures"
+    }
+    Write-Output "[build-blood-host] building ba-host-bridge (release, jobs=$($env:CARGO_BUILD_JOBS)$featureNote)"
+    & cargo @hostArgs
     if ($LASTEXITCODE -ne 0) {
-        Stop-HostBuild "cargo build for the Blood host failed (exit $LASTEXITCODE)"
+        Stop-HostBuild "cargo build -p ba-host-bridge failed (exit $LASTEXITCODE)"
+    }
+
+    Write-Output "[build-blood-host] building ba-iroh-transport and ba-cli-bootstrap (release, jobs=$($env:CARGO_BUILD_JOBS))"
+    & cargo @cargoArgs -p ba-iroh-transport -p ba-cli-bootstrap
+    if ($LASTEXITCODE -ne 0) {
+        Stop-HostBuild "cargo build for the Blood host static libraries failed (exit $LASTEXITCODE)"
+    }
+}
+
+$releaseDir = [IO.Path]::Combine($targetDir, 'release')
+if (-not $SkipBlood) {
+    foreach ($archive in @('ba_iroh.lib', 'ba_cli_bootstrap.lib')) {
+        $archivePath = [IO.Path]::Combine($releaseDir, $archive)
+        if (-not (Test-Path -LiteralPath $archivePath -PathType Leaf)) {
+            Stop-HostBuild "missing built static library: $archivePath"
+        }
     }
 }
 
@@ -163,22 +193,25 @@ if (-not $SkipBlood) {
         Stop-HostBuild "blood compiler not found: $bloodBin"
     }
 
-    $releaseDir = [IO.Path]::Combine($targetDir, 'release')
-    $bootstrap = [IO.Path]::Combine($releaseDir, 'ba_cli_bootstrap.lib')
-    if (-not (Test-Path -LiteralPath $bootstrap -PathType Leaf)) {
-        Stop-HostBuild "missing built archive: $bootstrap"
-    }
-
     $bloodMode = if ($Dev) { '--dev' } else { '--release' }
     $savedLib = $env:LIB
     $savedLibraryPath = $env:LIBRARY_PATH
     try {
-        $linkDirs = "$releaseDir;$libDir"
+        $linkDirs = "$libDir;$releaseDir"
         $env:LIB = if ($savedLib) { "$linkDirs;$savedLib" } else { $linkDirs }
         $env:LIBRARY_PATH = if ($savedLibraryPath) { "$linkDirs;$savedLibraryPath" } else { $linkDirs }
 
         Push-Location -LiteralPath $repoRoot
         try {
+            $lockPath = [IO.Path]::Combine($repoRoot, 'package.lock')
+            if ((Test-Path -LiteralPath $lockPath -PathType Leaf) -and $env:BLOOD_OFFLINE -ne '1' -and $env:BLOOD_OFFLINE -ne 'true') {
+                Write-Output '[build-blood-host] fetching locked Blood packages'
+                & $bloodBin --no-color pkg fetch
+                if ($LASTEXITCODE -ne 0) {
+                    Stop-HostBuild "blood pkg fetch failed (exit $LASTEXITCODE)"
+                }
+            }
+
             $baOut = [IO.Path]::Combine($binDir, 'ba.exe')
             Write-Output "[build-blood-host] building blood/ba -> $baOut"
             & $bloodBin --no-color build ba_cli.main $bloodMode -o $baOut

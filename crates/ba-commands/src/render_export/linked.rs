@@ -449,6 +449,10 @@ impl Plan {
         self.0.as_ref().map_or(0, |p| p.external_bytes)
     }
 
+    pub(super) fn has_libraries(&self) -> bool {
+        self.0.as_ref().is_some_and(|plan| plan.entries.iter().any(|entry| entry.is_library))
+    }
+
     pub(super) fn rewrite_main(
         &self,
         bytes: Mmap,

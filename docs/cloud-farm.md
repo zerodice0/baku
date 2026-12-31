@@ -133,7 +133,7 @@ a loopback HTTP listener, isolated short-lived command roots and the literal tes
 credential built into the fixture. Production builds have no HTTP override.
 
 ```sh
-cargo build --locked -p ba-cli -p ba-daemon --features test-hooks
+tools/build-blood-host.sh --cloud-mock
 cargo test --locked -p ba-cli --features test-hooks --test cloud_farm -- \
     --ignored --nocapture --test-threads=1
 # Optional: on Linux with an isolated NVIDIA GPU and two free GPU slots

@@ -4,7 +4,7 @@ Use a short checkout path (daemon sockets), Bun and a matching Baku library.
 From the repository root:
 
 ```sh
-cargo build -p ba-cli -p ba-daemon
+tools/build-blood-host.sh
 benchmarks/tasks/fast.sh
 # Optional: compare against a separately built base executable
 bun benchmarks/tasks/wire.mjs /absolute/path/to/base/ba

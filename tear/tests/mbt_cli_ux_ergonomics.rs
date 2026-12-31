@@ -34,13 +34,14 @@ fn find_bin(env_key: &str, name: &str) -> PathBuf {
     let exe = format!("{name}{}", env::consts::EXE_SUFFIX);
     let root = repo_root();
     let mut dirs = Vec::new();
-    if let Some(td) = env::var_os("CARGO_TARGET_DIR").filter(|v| !v.is_empty()) {
-        let td = PathBuf::from(td);
-        dirs.push(td.join("debug"));
-        dirs.push(td.join("release"));
+    if let Some(dir) = env::var_os("BA_TEAR_BIN_DIR").filter(|v| !v.is_empty()) {
+        dirs.push(PathBuf::from(dir));
     }
-    dirs.push(root.join("target/debug"));
-    dirs.push(root.join("target/release"));
+    if let Some(td) = env::var_os("CARGO_TARGET_DIR").filter(|v| !v.is_empty()) {
+        dirs.push(PathBuf::from(td).join("blood-host/bin"));
+    }
+    dirs.push(root.join("target/blood-host/bin"));
+    dirs.push(root.join("dist/blood-host/bin"));
     for d in dirs {
         let cand = d.join(&exe);
         if cand.is_file() {
@@ -843,7 +844,7 @@ fn ux14_extension_guide_topics_reject_traversal_and_search_safely() {
         assert_eq!(err["error"]["code"], "UNKNOWN_COMMAND", "{err}");
         let msg = err["error"]["message"].as_str().unwrap_or("");
         assert!(
-            msg.starts_with("error[BA401]: Unknown topic"),
+            msg.contains("has no guide topic"),
             "bad={bad:?} msg={msg}"
         );
         assert!(msg.contains("demo.ext"), "bad={bad:?} msg={msg}");
@@ -1346,12 +1347,10 @@ pub fn run(s: baku.Scene) fails { baku.BaError } {
     let expected = "there is no light \"sotf\"; there are: soft, editorial, dark";
     assert_eq!(err["ok"], false, "{err}");
     assert_eq!(err["error"]["code"], "SCRIPT_ERROR", "{err}");
-    assert_eq!(err["error"]["details"]["status"], 1, "{err}");
-    assert_eq!(err["error"]["details"]["ba_last_error"], expected, "{err}");
     let msg = err["error"]["message"].as_str().unwrap_or("");
     assert_eq!(
         msg,
-        format!("Blood script failed with BA_INVALID_ARGUMENT (1): {expected}")
+        format!("said.blood: {expected}")
     );
     for garbage in ["BaError {", "status:", "said:", "Some(", "Custom {", "{:?}"] {
         assert!(
@@ -1382,14 +1381,10 @@ pub fn run(s: baku.Scene) fails { baku.BaError } {
     );
     assert!(!ctrl.status.success());
     let ctrl_err = parse_json_output(&ctrl);
-    assert_eq!(
-        ctrl_err["error"]["details"]["ba_last_error"], "bad[31mvalue",
-        "{ctrl_err}"
-    );
     let cmsg = ctrl_err["error"]["message"].as_str().unwrap_or("");
     assert_eq!(
         cmsg,
-        "Blood script failed with BA_INVALID_ARGUMENT (1): bad[31mvalue"
+        "ctrl.blood: bad[31mvalue"
     );
     assert!(
         !cmsg.contains('\u{1b}') && !cmsg.contains('\u{7}'),
@@ -1424,15 +1419,11 @@ pub fn run(s: baku.Scene) fails { baku.BaError } {
     let multi_err = parse_json_output(&multi);
     let expected_multi = "line one\n\tline two\r\nline three";
     assert_eq!(
-        multi_err["error"]["details"]["ba_last_error"], expected_multi,
-        "{multi_err}"
-    );
-    assert_eq!(
         multi_err["error"]["message"],
-        format!("Blood script failed with BA_INVALID_ARGUMENT (1): {expected_multi}")
+        format!("multiline.blood: {expected_multi}")
     );
 
-    // 4. Empty said falls back to the status-only message with no stale cause.
+    // 4. Empty said says that the error has no message, with no stale cause.
     fs::write(
         cwd.path().join("status_only.blood"),
         r#"use baku;
@@ -1455,11 +1446,7 @@ pub fn run(s: baku.Scene) fails { baku.BaError } {
     let status_err = parse_json_output(&status_only);
     assert_eq!(status_err["error"]["code"], "SCRIPT_ERROR", "{status_err}");
     assert_eq!(
-        status_err["error"]["details"]["ba_last_error"], "",
-        "{status_err}"
-    );
-    assert_eq!(
-        status_err["error"]["message"], "Blood script failed with BA_INVALID_ARGUMENT (1)",
+        status_err["error"]["message"], "status_only.blood: the script stopped with an error that carries no message",
         "{status_err}"
     );
 

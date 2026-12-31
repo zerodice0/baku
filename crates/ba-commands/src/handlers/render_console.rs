@@ -20,12 +20,12 @@ use serde_json::{Value, json};
 use std::cell::RefCell;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
-use std::ops::Range;
 #[cfg(unix)]
 use std::io::{Read, Seek, SeekFrom};
+use std::ops::Range;
+use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(unix)]
 use std::os::fd::AsRawFd;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Lines that mean an allocation failed, so the frame is certainly incomplete.
 const OUT_OF_MEMORY_MARKERS: &[&str] = &[
@@ -288,11 +288,7 @@ pub(crate) fn apply(
     if report.truncated {
         lines.push(format!("Only the first {MAX_MESSAGES} degraded warnings are listed. Check the daemon log for further affected chunks."));
     }
-    if let Some(Value::Array(existing)) = out.get_mut("warnings") {
-        existing.extend(lines.drain(..).map(Value::String));
-    } else if let Some(obj) = out.as_object_mut() {
-        obj.insert("warnings".into(), json!(lines));
-    }
+    append_warnings(&mut out, lines);
     if report.out_of_memory.is_empty() {
         return Ok(out);
     }
@@ -494,16 +490,77 @@ impl Drop for CaptureLock {
     }
 }
 
-static CYCLES_DENOISER_CHANGES: AtomicU64 = AtomicU64::new(0);
-
-/// Record that Cycles fell back from OPTIX denoising to OPENIMAGEDENOISE on a
-/// non-OPTIX backend so `run_with_chunks` attaches Blender's standard warning.
-pub(super) fn note_cycles_denoiser_fallback() {
-    CYCLES_DENOISER_CHANGES.fetch_add(1, Ordering::Relaxed);
+thread_local! {
+    static NOTED_WARNINGS: RefCell<Option<Vec<String>>> = const { RefCell::new(None) };
 }
 
-pub(super) fn cycles_denoiser_changes() -> u64 {
-    CYCLES_DENOISER_CHANGES.load(Ordering::Relaxed)
+/// Nested renders get their own diagnostics without clearing the caller's.
+struct NotedWarnings(Option<Vec<String>>);
+
+impl NotedWarnings {
+    fn start() -> Self {
+        Self(NOTED_WARNINGS.with(|slot| slot.replace(Some(Vec::new()))))
+    }
+
+    fn finish(self) -> Vec<String> {
+        NOTED_WARNINGS.with(|slot| slot.take().unwrap_or_default())
+    }
+}
+
+impl Drop for NotedWarnings {
+    fn drop(&mut self) {
+        NOTED_WARNINGS.with(|slot| slot.replace(self.0.take()));
+    }
+}
+
+/// These diagnostics describe the render as a whole, not a console byte range.
+pub(super) fn note_warnings<W: AsRef<str> + Into<String>>(warnings: impl IntoIterator<Item = W>) {
+    let mut warnings = warnings.into_iter().peekable();
+    if warnings.peek().is_none() {
+        return;
+    }
+    NOTED_WARNINGS.with(|slot| {
+        if let Some(buf) = slot.borrow_mut().as_mut() {
+            for w in warnings {
+                if !buf.iter().any(|seen| seen == w.as_ref()) {
+                    buf.push(w.into());
+                }
+            }
+        } else {
+            let _lock = CaptureLock::acquire();
+            let mut stderr = std::io::stderr().lock();
+            for warning in warnings {
+                let _ = writeln!(stderr, "Warning: {}", warning.as_ref());
+            }
+        }
+    });
+}
+
+/// BKU1 render replies have no warning field; report these to the daemon console.
+pub(super) fn report_binary_warnings(out: &Value) {
+    if let Some(warnings) = out.get("warnings").and_then(Value::as_array) {
+        note_warnings(warnings.iter().filter_map(Value::as_str));
+    }
+}
+
+fn append_warnings(out: &mut Value, warnings: Vec<String>) {
+    if warnings.is_empty() {
+        return;
+    }
+    if let Some(Value::Array(existing)) = out.get_mut("warnings") {
+        for w in warnings {
+            if !existing.iter().any(|v| v.as_str() == Some(w.as_str())) {
+                existing.push(Value::String(w));
+            }
+        }
+    } else if let Some(obj) = out.as_object_mut() {
+        obj.insert("warnings".into(), Value::Array(warnings.into_iter().map(Value::String).collect()));
+    }
+}
+
+/// Report Blender's standard warning when Cycles falls back from OPTIX denoising.
+pub(super) fn note_cycles_denoiser_fallback() {
+    note_warnings(["Cycles used OPENIMAGEDENOISE for this render because OPTIX denoising requires the OPTIX backend."]);
 }
 
 pub(super) fn run_with_chunks(
@@ -514,19 +571,11 @@ pub(super) fn run_with_chunks(
         capture: Capture::start(),
         chunks: Vec::new(),
     };
-    let denoiser_changes = cycles_denoiser_changes();
+    let noted = NotedWarnings::start();
     let mut result = f(&mut console);
-    if cycles_denoiser_changes() != denoiser_changes
-        && let Ok(out) = &mut result
-    {
-        let warning = "Cycles used OPENIMAGEDENOISE for this render because OPTIX denoising requires the OPTIX backend.";
-        if let Some(Value::Array(existing)) = out.get_mut("warnings") {
-            if !existing.iter().any(|v| v.as_str() == Some(warning)) {
-                existing.push(json!(warning));
-            }
-        } else if let Some(obj) = out.as_object_mut() {
-            obj.insert("warnings".into(), json!([warning]));
-        }
+    let warnings = noted.finish();
+    if let Ok(out) = &mut result {
+        append_warnings(out, warnings);
     }
     let bytes = console.capture.map(Capture::finish).unwrap_or_default();
     let mut report = ConsoleReport::default();
@@ -1077,6 +1126,25 @@ mod tests {
         );
         let clean = apply(Ok(json!({"a": 1})), scan("nothing\n")).unwrap();
         assert_eq!(clean, json!({"a": 1}));
+    }
+
+    #[test]
+    fn nested_render_warnings_stay_local_and_do_not_repeat_fork_warnings() {
+        let out = run_captured(|| {
+            note_warnings(["Shared compositor warning", "Outer material shader limit"]);
+            let nested = run_captured(|| {
+                note_warnings(["Inner material shader limit"]);
+                Ok(json!({}))
+            })?;
+            assert_eq!(nested["warnings"], json!(["Inner material shader limit"]));
+            note_warnings(["Outer material shader limit"]);
+            Ok(json!({"warnings": ["Shared compositor warning"]}))
+        })
+        .unwrap();
+        assert_eq!(
+            out["warnings"],
+            json!(["Shared compositor warning", "Outer material shader limit"]),
+        );
     }
 
     #[test]

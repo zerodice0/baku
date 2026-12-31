@@ -10,7 +10,7 @@ const __call = (cmd, args) => {
             const name = args.path.replace(/\\/g, "/").split("/").pop();
             return { name: D.images.get(name)?.name ?? name };
         }
-        throw new Error("error[BA105]: cannot load image '" + args.path + "'");
+        throw __shapeErr("BA105", "cannot load image '" + args.path + "'");
     }
     throw new TypeError("Unknown shape host operation '" + cmd + "'");
 };

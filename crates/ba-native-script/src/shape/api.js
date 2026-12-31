@@ -2,16 +2,33 @@
 // Z-up, meters, degrees, sRGB colors. Pure immutable Shape/Mat/Anchor values.
 // Only .put(name)/.set(name) and doc.* mutate the session; throws roll back atomically.
 
+const __shapeTypeError = (code, message, hint) => {
+    const error = new TypeError(message);
+    error.code = code;
+    if (hint) error.fix_hint = hint;
+    return error;
+};
+
 const __shapeErr = (code, msg, got, help, fix) => {
-    let s = `error[${code}]: ${msg}`;
-    if (got !== undefined) s += ` | got: ${got}`;
-    if (help) s += ` | help: ${help}`;
-    if (fix) s += ` | fix: ${fix}`;
-    return new TypeError(s);
+    if (got !== undefined) msg += `, got ${got}`;
+    const hint = fix ? (help ? `${help}, such as ${fix}` : fix) : help;
+    if (hint) msg += ` | fix: ${hint}`;
+    return __shapeTypeError(code, msg, hint);
+};
+
+const __shapeHost = (cmd, args) => {
+    try {
+        return __call(cmd, args);
+    } catch (error) {
+        if (error?.__baku_shape_error === true) {
+            throw __shapeTypeError(error.code, error.message, error.fix_hint);
+        }
+        throw error;
+    }
 };
 
 const __shapeUnknown = (code, kind, got, valid, fixFn, extraCount = 0, sampleHint = "") => {
-    const hits = __call("shape", { kind: "nearest", input: String(got), candidates: valid });
+    const hits = __shapeHost("shape", { kind: "nearest", input: String(got), candidates: valid });
     const more = extraCount > 0 ? ` (+${extraCount} more)` : "";
     let help = hits.length
         ? `did you mean ${hits.map(h => `'${h}'`).join(", ")}?`
@@ -20,7 +37,7 @@ const __shapeUnknown = (code, kind, got, valid, fixFn, extraCount = 0, sampleHin
     else if (hits.length && sampleHint) help += ` (e.g. ${sampleHint})`;
     else if (hits.length && extraCount > 0) help += more;
     const fix = hits.length && fixFn ? fixFn(hits[0]) : undefined;
-    return __shapeErr(code, `unknown ${kind} '${got}'`, JSON.stringify(got), help, fix);
+    return __shapeErr(code, `${kind} ${JSON.stringify(got)} does not exist`, undefined, help, fix);
 };
 
 // Units & math
@@ -203,7 +220,7 @@ __shapeMat.presets = Object.freeze(__PRESET_NAMES.slice());
 function __shapeLoadImage(relPath) {
     const existing = state.images.find(im => im.shapePath === relPath);
     if (existing) return existing.name;
-    const loaded = __call("studio.image", { path: relPath });
+    const loaded = __shapeHost("studio.image", { path: relPath });
     const name = unique(state.images, relPath.split("/").pop() || "img.png");
     append(state.images, { ...loaded, name, packed: true, shapePath: relPath, colorspace_settings: { name: "sRGB" } });
     changed();
@@ -557,7 +574,7 @@ function __spline(pts, segs = 24, opts = {}) {
     const n = typeof segs === "number" ? segs : (segs?.segs ?? 24);
     const closed = typeof segs === "object" ? !!segs.closed : !!opts.closed;
     if (!closed && n >= 2) {
-        return __call("shape", { kind: "spline", args: [clean, Math.max(2, Math.round(n / Math.max(1, clean.length - 1)))] });
+        return __shapeHost("shape", { kind: "spline", args: [clean, Math.max(2, Math.round(n / Math.max(1, clean.length - 1)))] });
     }
     // Closed Catmull-Rom in JS
     const out = [], L = clean.length, per = Math.max(2, Math.round(n / L));
@@ -649,7 +666,7 @@ function __shapeInit() {
 }
 
 function __shapeCall(kind, args, opts = {}, id = null, target = null) {
-    return __call("shape", { kind, args, opts, id, target });
+    return __shapeHost("shape", { kind, args, opts, id, target });
 }
 
 class __Shape {
@@ -661,7 +678,7 @@ class __Shape {
         this.decals = decals;
         Object.freeze(this);
     }
-    stats() { return __call("shape", { kind: "stats", id: this.id }); }
+    stats() { return __shapeHost("shape", { kind: "stats", id: this.id }); }
     get bbox() { return this.stats().bbox; }
     get size() { return this.stats().size; }
     get center() { return this.stats().center; }
@@ -686,7 +703,7 @@ class __Shape {
         throw __shapeUnknown("BA203", "anchor", name, [...__BUILTIN_ANCHORS, ...Object.keys(this.anchors)], h => `.anchor("${h}")`);
     }
     face(side, opts = {}) {
-        const f = __call("shape", { kind: "face_frame", id: this.id, side });
+        const f = __shapeHost("shape", { kind: "face_frame", id: this.id, side });
         const u = opts.u ?? 0.5, v = opts.v ?? 0.5;
         const pos = __vAdd(__vAdd(f.origin, __vMul(f.u, (u - 0.5) * f.w)), __vMul(f.v, (v - 0.5) * f.h));
         return { pos, dir: f.n, up: f.v, u: f.u, v: f.v, w: f.w, h: f.h };
@@ -699,7 +716,7 @@ class __Shape {
         const sz = opts.size ?? 0.05;
         if (Array.isArray(sz)) { [w, h] = sz; }
         else {
-            const info = __call("shape", { kind: "png_size", path: imgPath });
+            const info = __shapeHost("shape", { kind: "png_size", path: imgPath });
             w = sz;
             h = sz * (info.height / info.width);
         }
@@ -851,7 +868,7 @@ class __Shape {
             if (opts.parent) rec = findObject(published);
             changed();
         } else {
-            const res = __call("shape", { kind: "commit", id: this.id, name, replace });
+            const res = __shapeHost("shape", { kind: "commit", id: this.id, name, replace });
             if (existing && replace) {
                 rec = existing;
                 __resetPublishedShape(rec);
@@ -871,9 +888,9 @@ class __Shape {
             for (let i = 0; i < this.decals.length; i++) {
                 const dc = this.decals[i];
                 const dName = `${name}__decal_${i}`.slice(0, 63);
-                const qid = __call("shape", { kind: "decal_quad", id: this.id, opts: dc });
+                const qid = __shapeHost("shape", { kind: "decal_quad", id: this.id, opts: dc });
                 const oldD = findObject(dName);
-                const dRes = __call("shape", { kind: "commit", id: qid, name: dName, replace: !!oldD });
+                const dRes = __shapeHost("shape", { kind: "commit", id: qid, name: dName, replace: !!oldD });
                 const dRec = oldD || registerMesh(dRes.object);
                 dRec.isDecal = true;
                 dRec.smooth = false;
@@ -890,14 +907,14 @@ class __Shape {
 
 function __shapeId(v) {
     if (v instanceof __Shape) return v.id;
-    if (v && v.__shapePart) return __call("shape", { kind: "from_object", name: v.name });
+    if (v && v.__shapePart) return __shapeHost("shape", { kind: "from_object", name: v.name });
     throw __shapeErr("BA301", "expected a Shape or Part", typeof v, "pass a shape such as box(1) or a committed Part");
 }
 
 function __targetBbox(v) {
     if (v instanceof __Shape) return v.stats().bbox;
-    if (v && v.__shapePart) return __call("shape", { kind: "obj_bounds", name: v.name });
-    if (typeof v === "string") return __call("shape", { kind: "obj_bounds", name: v });
+    if (v && v.__shapePart) return __shapeHost("shape", { kind: "obj_bounds", name: v.name });
+    if (typeof v === "string") return __shapeHost("shape", { kind: "obj_bounds", name: v });
     throw __shapeErr("BA202", "expected a Shape, Part, or part name", String(v));
 }
 
@@ -910,7 +927,7 @@ function __makePart(name) {
         }
         return r;
     };
-    const bounds = () => __call("shape", { kind: "obj_bounds", name });
+    const bounds = () => __shapeHost("shape", { kind: "obj_bounds", name });
     const part = {
         __shapePart: true, name,
         get bbox() { const b = bounds(); return { min: b.min, max: b.max }; },
@@ -1314,7 +1331,7 @@ function __shapeFinish() {
         state.scene.render.resolution_y = __shapeTargetRes[1];
     }
     __flush();
-    const all = __call("shape", { kind: "bounds" }) ?? __shapeView?.box ?? (__shapeRig ? { min: [-0.5, -0.5, 0], max: [0.5, 0.5, 1] } : null);
+    const all = __shapeHost("shape", { kind: "bounds" }) ?? __shapeView?.box ?? (__shapeRig ? { min: [-0.5, -0.5, 0], max: [0.5, 0.5, 1] } : null);
     if (!all) throw __shapeErr("BA204", "cannot frame an empty scene", undefined, "commit at least one part with .put(\"Name\") before calling frame()");
     const mid = [(all.min[0] + all.max[0]) / 2, (all.min[1] + all.max[1]) / 2, (all.min[2] + all.max[2]) / 2];
     const size = Math.max(all.max[0] - all.min[0], all.max[1] - all.min[1], all.max[2] - all.min[2], 0.01);
@@ -1384,14 +1401,14 @@ function __shapeFinish() {
             }
             if (rView) {
                 const { axMat, grMat } = __compileRulerMats();
-                const built = __call("shape", { kind: "ortho_rulers", opts: { min: b.min, max: b.max, view: rView } });
-                const rAx = __call("shape", { kind: "commit", id: built.axes, name: "__StudioRulerAxes", replace: true });
+                const built = __shapeHost("shape", { kind: "ortho_rulers", opts: { min: b.min, max: b.max, view: rView } });
+                const rAx = __shapeHost("shape", { kind: "commit", id: built.axes, name: "__StudioRulerAxes", replace: true });
                 let recAx = findObject("__StudioRulerAxes") || registerMesh(rAx.object);
                 recAx.studioRig = true; recAx.isRuler = true; recAx.smooth = false; recAx.material = axMat;
-                const rGr = __call("shape", { kind: "commit", id: built.grid, name: "__StudioRulerGrid", replace: true });
+                const rGr = __shapeHost("shape", { kind: "commit", id: built.grid, name: "__StudioRulerGrid", replace: true });
                 let recGr = findObject("__StudioRulerGrid") || registerMesh(rGr.object);
                 recGr.studioRig = true; recGr.isRuler = true; recGr.smooth = false; recGr.material = grMat;
-                const rb = __call("shape", { kind: "obj_bounds", name: "__StudioRulerAxes" });
+                const rb = __shapeHost("shape", { kind: "obj_bounds", name: "__StudioRulerAxes" });
                 if (rb) {
                     b = {
                         min: [Math.min(b.min[0], rb.min[0]), Math.min(b.min[1], rb.min[1]), Math.min(b.min[2], rb.min[2])],
@@ -1459,7 +1476,7 @@ function __applyGroupDelta(name, at, rot) {
         if (drot[0] || drot[1] || drot[2]) next = next.rot(drot[0], drot[1], drot[2], g.pivot);
         if (dat[0] || dat[1] || dat[2]) next = next.move(dat[0], dat[1], dat[2]);
         const r = findObject(cn);
-        __call("shape", { kind: "commit", id: next.id, name: cn, replace: true });
+        __shapeHost("shape", { kind: "commit", id: next.id, name: cn, replace: true });
         if (r) __resetPublishedShape(r);
     }
     g.rot = rot.slice();
@@ -1517,7 +1534,7 @@ function __shapeInst(shapeOrName, transforms, opts = {}) {
     // With every name free the host makes all of them in one call; rows queue
     // until a material has to be compiled between two of them.
     const batch = typeof __newShapeInstances === "function"
-        && !__call("shape", { kind: "any_object", names: Array.from(transforms, (_, i) => `${prefix}_${i}`) })
+        && !__shapeHost("shape", { kind: "any_object", names: Array.from(transforms, (_, i) => `${prefix}_${i}`) })
         ? __newShapeInstances(protoRec) : null;
     const protoData = protoRec.data || protoName;
     let activeCollection;
@@ -1674,7 +1691,7 @@ function __turntable(frames = 24, opts = {}) {
     const fps = opts.fps ?? 24, azimuth = opts.azimuth ?? 32, elevation = opts.elevation ?? 18;
     const fov = opts.fov ?? 36, fill = opts.fill ?? 0.82, turns = opts.turns ?? 1, loop = opts.loop !== false;
     __timeline({ fps, start: 1, end: frames, frame: 1 });
-    const all = opts.target && opts.target !== "all" ? __targetBbox(opts.target) : __call("shape", { kind: "bounds" });
+    const all = opts.target && opts.target !== "all" ? __targetBbox(opts.target) : __shapeHost("shape", { kind: "bounds" });
     if (!all) throw __shapeErr("BA204", "turntable() requires at least one committed part");
     const c = [(all.min[0] + all.max[0]) / 2, (all.min[1] + all.max[1]) / 2, (all.min[2] + all.max[2]) / 2];
     const r = Math.hypot(all.max[0] - all.min[0], all.max[1] - all.min[1], all.max[2] - all.min[2]) * 0.5;
@@ -1695,7 +1712,7 @@ function __cloth(target, opts = {}) {
     const name = typeof target === "string" ? target : (target?.name ?? opts.target ?? opts.object);
     const o = { ...(typeof target === "object" && !target?.__shapePart && !(target instanceof __Shape) ? target : opts), target: name };
     if (Array.isArray(o.colliders)) o.colliders = o.colliders.map(c => typeof c === "string" ? c : c.name);
-    const res = __call("shape", { kind: "cloth", opts: o });
+    const res = __shapeHost("shape", { kind: "cloth", opts: o });
     const rec = findObject(name);
     if (rec) { __resetPublishedShape(rec); rec.smooth = true; rec.isCloth = true; changed(); }
     return res;
@@ -1705,7 +1722,7 @@ function __fluid(opts = {}) {
     __flush();
     const o = { ...opts };
     if (Array.isArray(o.colliders)) o.colliders = o.colliders.map(c => typeof c === "string" ? c : c.name);
-    const res = __call("shape", { kind: "fluid", opts: o });
+    const res = __shapeHost("shape", { kind: "fluid", opts: o });
     const name = res.object;
     let rec = findObject(name);
     if (!rec) rec = registerMesh(name);
@@ -1722,7 +1739,7 @@ function __rigid(bodies, opts = {}) {
     const list = (Array.isArray(bodies) ? bodies : (opts.bodies ?? [])).map(b =>
         typeof b === "string" ? { name: b } : (b?.__shapePart ? { name: b.name } : { ...b, name: typeof b.name === "string" ? b.name : b.name?.name })
     );
-    const res = __call("shape", { kind: "rigid", opts: { ...opts, bodies: list } });
+    const res = __shapeHost("shape", { kind: "rigid", opts: { ...opts, bodies: list } });
     if (opts.apply !== false) {
         for (const b of list) {
             const rec = findObject(b.name);
@@ -1772,7 +1789,7 @@ function __solvePhysics(opts = {}) {
 
 function __import(path, opts = {}) {
     __flush();
-    const res = __call("shape", { kind: "import", opts: { ...opts, path: String(path) } });
+    const res = __shapeHost("shape", { kind: "import", opts: { ...opts, path: String(path) } });
     if (typeof __publishShapeImport === "function" && res.format === "blend")
         return __publishShapeImport(res, opts);
     const names = [];
@@ -1835,7 +1852,7 @@ function __import(path, opts = {}) {
 
 function __compare(a, b) {
     __flush();
-    return __call("shape", { kind: "compare", opts: { a: typeof a === "string" ? a : a.name, b: typeof b === "string" ? b : b.name } });
+    return __shapeHost("shape", { kind: "compare", opts: { a: typeof a === "string" ? a : a.name, b: typeof b === "string" ? b : b.name } });
 }
 
 const __doc = {
@@ -1843,7 +1860,7 @@ const __doc = {
         const parts = state.objects
             .filter(o => o.type === "MESH" && !o.studioRig && !o.isDecal && o.name.startsWith(prefix));
         if (!parts.length) return [];
-        const boxes = __call("shape", { kind: "obj_bounds_many", names: parts.map(o => o.name) });
+        const boxes = __shapeHost("shape", { kind: "obj_bounds_many", names: parts.map(o => o.name) });
         return parts.map((o, i) => ({ name: o.name, kind: "part", mat: o.material, visible: o.linked !== false, bbox: boxes[i] }));
     },
     has: name => !!findObject(name) || !!__ensureGroups()[name],
@@ -1880,7 +1897,7 @@ const __doc = {
             if (patch.rotBy) sh = sh.rot(...patch.rotBy, pivot);
             if (patch.at) { const d = __vSub(__toPt(patch.at), sh.center); sh = sh.move(d[0], d[1], d[2]); }
             if (patch.move) sh = sh.move(...patch.move);
-            __call("shape", { kind: "commit", id: sh.id, name, replace: true });
+            __shapeHost("shape", { kind: "commit", id: sh.id, name, replace: true });
             __resetPublishedShape(r);
         }
         changed();
@@ -1891,7 +1908,7 @@ const __doc = {
         return newShape.put(name, { replace: true });
     },
     toShape(name) {
-        const id = __call("shape", { kind: "from_object", name });
+        const id = __shapeHost("shape", { kind: "from_object", name });
         const r = findObject(name);
         return new __Shape(id, null, r?.smooth === false ? null : 35, r?.shapeAnchors ?? {});
     },
@@ -1912,7 +1929,7 @@ const __doc = {
         const sh = __doc.toShape(oldName);
         const matName = r.material;
         remove(r);
-        const res = __call("shape", { kind: "commit", id: sh.id, name: newName, replace: false });
+        const res = __shapeHost("shape", { kind: "commit", id: sh.id, name: newName, replace: false });
         const nr = registerMesh(res.object);
         nr.material = matName; nr.shape = true;
         return __makePart(newName);
@@ -1940,10 +1957,10 @@ const __doc = {
     bounds(names) {
         __flush();
         if (typeof names === "string") names = [names];
-        if (!names || !names.length) return __call("shape", { kind: "bounds" });
+        if (!names || !names.length) return __shapeHost("shape", { kind: "bounds" });
         let box = null;
         for (const n of names) {
-            const b = __call("shape", { kind: "obj_bounds", name: n });
+            const b = __shapeHost("shape", { kind: "obj_bounds", name: n });
             if (!box) box = { min: b.min.slice(), max: b.max.slice() };
             else for (let i = 0; i < 3; i++) { box.min[i] = Math.min(box.min[i], b.min[i]); box.max[i] = Math.max(box.max[i], b.max[i]); }
         }
@@ -1964,8 +1981,8 @@ const __doc = {
     },
 };
 
-const __qa = (opts = {}) => { __flush(); return __call("shape", { kind: "qa", opts }); };
-const __clearance = (a, b) => { __flush(); return __call("shape", { kind: "exact_clearance", a: typeof a === "string" ? a : a.name, b: typeof b === "string" ? b : b.name }); };
+const __qa = (opts = {}) => { __flush(); return __shapeHost("shape", { kind: "qa", opts }); };
+const __clearance = (a, b) => { __flush(); return __shapeHost("shape", { kind: "exact_clearance", a: typeof a === "string" ? a : a.name, b: typeof b === "string" ? b : b.name }); };
 
 // --- Declarative Cycles Shader Graph Builder (`mat.graph(fn, opts)` & `world.graph(fn, opts)`) ---
 function __isSocket(v) { return !!(v && typeof v === "object" && v.__sock); }
@@ -2238,7 +2255,7 @@ function __skinPart(partName, rigObj, mode = "auto", opts = {}) {
     const rigName = typeof rigObj === "string" ? rigObj : rigObj?.name;
     const arm = __armatureNamed(rigName);
     if (!arm) throw __shapeUnknown("BA202", "rig", String(rigName), (state.armatures ?? []).map(a => a.name));
-    const res = __call("shape", { kind: "skin", opts: { part: partName, bones: arm.bones, mode, ...opts }, rig: rigName });
+    const res = __shapeHost("shape", { kind: "skin", opts: { part: partName, bones: arm.bones, mode, ...opts }, rig: rigName });
     if (typeof __liveShapeDocument !== "undefined") return res;
     if (!state.skins) state.skins = {};
     state.skins[partName] = { armature: rigName, groups: res.groups, weights: res.weights };
@@ -2274,7 +2291,7 @@ function __shapeRigCreate(name, bonesSpec, opts = {}) {
         b.tail = __toPt(b.tail ?? [b.head[0], b.head[1] + 0.2, b.head[2]]);
         b.roll = ((b.roll ?? 0) * Math.PI) / 180;
     }
-    const validated = __call("shape", { kind: "rig_validate", opts: { bones: rawList } });
+    const validated = __shapeHost("shape", { kind: "rig_validate", opts: { bones: rawList } });
     const arm = { name, bones: validated.bones, pose: {}, constraints: [] };
     const at = __toPt(opts.at ?? [0, 0, 0]);
     if (typeof __writeShapeRig === "function") __writeShapeRig(arm,at);
@@ -2377,8 +2394,8 @@ function __evalShapeCurve(count, keyAt, frame) {
     return a.value + (b.value - a.value) * t;
 }
 
-const __exactClearance = (a, b) => { __flush(); return __call("shape", { kind: "exact_clearance", a: typeof a === "string" ? a : a.name, b: typeof b === "string" ? b : b.name }); };
-const __exactOverlaps = (tol = 0) => { __flush(); return __call("shape", { kind: "exact_overlaps", tol }); };
+const __exactClearance = (a, b) => { __flush(); return __shapeHost("shape", { kind: "exact_clearance", a: typeof a === "string" ? a : a.name, b: typeof b === "string" ? b : b.name }); };
+const __exactOverlaps = (tol = 0) => { __flush(); return __shapeHost("shape", { kind: "exact_overlaps", tol }); };
 const __shapeApi = Object.freeze({
     ...__builders,
     sketch: __sketch, spline: __spline, bezier: __bezier, path: __path, stack: __stack,
@@ -2390,7 +2407,7 @@ const __shapeApi = Object.freeze({
     timeline: __timeline, physics: __physics, cloth: __cloth, fluid: __fluid, rigid: __rigid,
     solvePhysics: __solvePhysics, import: __import, compare: __compare,
     rig: __shapeRigCreate, doc: __doc, qa: __qa, clearance: __clearance, _exactClearance: __exactClearance, _exactOverlaps: __exactOverlaps,
-    _surfaces: (names) => { __flush(); return __call("shape", { kind: "surfaces", names: names ?? null }); },
+    _surfaces: (names) => { __flush(); return __shapeHost("shape", { kind: "surfaces", names: names ?? null }); },
     _setRes: (w, h) => {
         __shapeTargetRes = [w, h];
         state.scene.render.resolution_x = w;

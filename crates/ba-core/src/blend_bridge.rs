@@ -488,6 +488,7 @@ impl BlendSidecar {
             .find(|m| m.name == name)
             .map(|m| key(self.namespace, b"MA", m.old))
     }
+
     pub(crate) fn material_ids_by_old(&self) -> HashMap<u64, Id> {
         self.blend.ids("MA").map(|material| {
             let old = material.old();
@@ -498,6 +499,12 @@ impl BlendSidecar {
     pub(crate) fn material_id_by_old(&self, old: u64) -> Option<Id> {
         self.blend.get(old).filter(|m| m.ty() == "Material")?;
         Some(key(self.namespace, b"MA", old))
+    }
+
+    pub fn material_names(&self) -> impl Iterator<Item = (Id, String)> + '_ {
+        self.blend.ids("MA").map(|material| {
+            (key(self.namespace, b"MA", material.old()), material.id_name().to_owned())
+        })
     }
 }
 

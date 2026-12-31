@@ -1,6 +1,6 @@
 use super::{Edit, Handle, Key, Kind, NativeEngine, Result, ShimError, all_collection_keys,
     relationships::{local, replace_collection_objects, update_scene_bases}, unlink::{pointer_uses,rewrite_pointers}};
-use crate::dom::{authoring::{read_uint_slice,write_uint_slice},library::{LINKABLE,stored_library_path}};
+use crate::dom::{authoring::{read_uint_slice,write_uint_slice},library::{LIBOVERRIDE_OP_FLAG_IDPOINTER_MATCH_REFERENCE,LINKABLE,stored_library_path}};
 use ba_blend::{Blend,Value};
 use std::collections::{HashMap,HashSet};
 
@@ -514,14 +514,31 @@ impl NativeEngine {
                     discard.push(prop.old());
                     continue;
                 }
-                if pointer {
-                    values.push(Replay::Pointer(path.to_owned(), self.operator_path_pointer(target, path)?));
-                } else if let Ok(value) = self.operator_path_get(target, path) {
-                    values.push(Replay::Value(path.to_owned(), value));
-                } else if record.ty() == "Collection" && matches!(path, "objects" | "children") {
-                    values.push(Replay::Members(path.to_owned(), self.collection_items(target, path)?));
-                } else if !prop.list("operations").all(|op| op.int("operation") == 0) {
-                    return Err(ShimError::unsupported(format!("cannot resync the overridden property '{path}'")));
+                // Reference-match operations describe automatic ID remapping, not an
+                // edit to replay over the freshly remapped hierarchy.
+                if prop.list("operations").any(|op| {
+                    op.int("operation") != 0
+                        && op.int("flag") & LIBOVERRIDE_OP_FLAG_IDPOINTER_MATCH_REFERENCE == 0
+                }) {
+                    if record.ty() == "Collection" && matches!(path, "objects" | "children") {
+                        values.push(Replay::Members(path.to_owned(), self.collection_items(target, path)?));
+                    } else if pointer {
+                        values.push(Replay::Pointer(path.to_owned(), self.operator_path_pointer(target, path)?));
+                    } else if let Ok(value) = self.operator_path_get(target, path) {
+                        values.push(Replay::Value(path.to_owned(), value));
+                    } else {
+                        return Err(ShimError::unsupported(format!("cannot resync the overridden property '{path}'")));
+                    }
+                } else if pointer && !enforce && prop.list("operations").any(|op| op.int("operation") != 0)
+                    && let Ok(Some(local)) = self.operator_path_pointer(target, path)
+                    && let Ok(Some(original)) = self.operator_path_pointer(source, path)
+                    && !replacement_ids.contains_key(&original.old())
+                    && self.value(local)?.follow("id.override_library")
+                        .is_some_and(|over| over.ptr("reference") == original.old())
+                {
+                    // This pointer was remapped to a separately requested override.
+                    // Its hierarchy is resynchronized separately, but the binding survives.
+                    values.push(Replay::Pointer(path.to_owned(), Some(local)));
                 }
                 keep.extend([prop.old(), prop.ptr("rna_path")]);
                 for op in prop.list("operations") {

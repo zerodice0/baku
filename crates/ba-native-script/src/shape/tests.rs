@@ -271,8 +271,8 @@ fn rounds_both_caps_preserves_smooth_samples_and_rejects_folds() -> Result<()> {
     let result = &report["result"];
     assert_eq!(result[0]["watertight"], true);
     for (message, hint) in result[1].as_array().unwrap().iter().zip([
-        "convex",
-        "convex",
+        "inward crease",
+        "inward crease",
         "thickness",
         "coordinates",
         "size",
@@ -304,7 +304,7 @@ fn vertical_rounds_preserve_islands_holes_and_open_boundaries() -> Result<()> {
             for(const n of [1,4]){
                 let diagnostic="";
                 try{pair.bevel("vertical",.45,n);}catch(e){diagnostic=e.message;}
-                if(!diagnostic.includes("reduce width"))throw new Error("expected clearance error: "+diagnostic);
+                if(!/reduce width|use a smaller width/.test(diagnostic))throw new Error("expected clearance error: "+diagnostic);
             }
         }
         let error="";

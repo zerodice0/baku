@@ -1128,8 +1128,8 @@ impl Bundle {
         } else {
             None
         };
-        let blend = farm
-            .then(|| super::exact(engine, scratch).map_err(ExportError::reason))
+        let blend = plan.as_ref()
+            .map(|plan| super::exact(engine, scratch, plan.has_libraries()).map_err(ExportError::reason))
             .transpose()?;
         let (blend, rewritten) = if compress_blend && farm {
             let raw = blend.ok_or_else(|| ExportError::reason(LOCAL_ONLY))?;

@@ -90,7 +90,7 @@ pub fn deform(g: &Geometry, a: &[Value], o: &Value) -> Result<Geometry> {
             }
             let towards = dir_vec(o.get("towards").and_then(Value::as_str).unwrap_or(if ax == 2 { "+x" } else { "+z" }))?;
             let up_ax = towards.abs().max_position();
-            ensure!(up_ax != ax, "error[BA302]: bend 'towards' direction must be perpendicular to bend 'axis'");
+            ensure!(up_ax != ax, diag::Diagnostic::new("BA302", "bend 'towards' direction must be perpendicular to bend 'axis'"));
             let sign = towards[up_ax].signum();
             let rad = angle_deg.to_radians();
             let radius = o.get("radius").map(|v| positive(v, "radius")).transpose()?.unwrap_or(span / rad.abs());
@@ -132,7 +132,7 @@ pub fn deform(g: &Geometry, a: &[Value], o: &Value) -> Result<Geometry> {
         }
         "taper" => {
             let factor = o.get("factor").map(|v| num(v, "factor")).transpose()?.unwrap_or(1.);
-            ensure!(factor > 0., "error[BA302]: taper factor must be positive");
+            ensure!(factor > 0., diag::Diagnostic::new("BA302", format!("taper factor is {factor} | fix: pass a positive factor")));
             let (u, v) = ((ax + 1) % 3, (ax + 2) % 3);
             let cu = (lo[u] + hi[u]) * 0.5;
             let cv = (lo[v] + hi[v]) * 0.5;
@@ -342,7 +342,7 @@ pub fn detail(g: &Geometry, kind: &str, a: &[Value], o: &Value) -> Result<Geomet
             cur = boolean::combine(&cur, &all_slots, "cut")?;
             Ok(cur)
         }
-        _ => anyhow::bail!("error[BA301]: unknown detail op '{kind}'"),
+        _ => anyhow::bail!(diag::Diagnostic::new("BA301", format!("detail \"{kind}\" does not exist"))),
     }
 }
 
@@ -364,8 +364,10 @@ pub fn apply(g: &Geometry, kind: &str, a: &[Value], o: &Value) -> Result<Geometr
     if kind == "shell" {
         ensure!(
             thickness * 2. < extent.x.min(extent.y).max(1e-5) * 1.001,
-            "error[BA302]: shell thickness ({thickness}) is too large for extent ({:.4} x {:.4} x {:.4})",
-            extent.x, extent.y, extent.z
+            diag::Diagnostic::new("BA302", format!(
+                "shell thickness ({thickness}) is too large for extent ({:.4} x {:.4} x {:.4}) | fix: use a smaller thickness",
+                extent.x, extent.y, extent.z
+            ))
         );
     }
     let ax = open_dir.abs().max_position();
@@ -380,7 +382,7 @@ pub fn apply(g: &Geometry, kind: &str, a: &[Value], o: &Value) -> Result<Geometr
     for &face in &g.indices {
         let [pa, pb, pc] = face.map(|i| Vec3::from_array(g.positions[i as usize]).as_dvec3());
         let Some(n) = (pb - pa).cross(pc - pa).try_normalize() else {
-            anyhow::bail!("error[BA305]: remove degenerate triangles before thickening")
+            anyhow::bail!(diag::Diagnostic::new("BA305", "the surface has triangles with no area, so it has no direction to thicken in | fix: remove them first"))
         };
         if open
             && (if planar {
@@ -397,13 +399,13 @@ pub fn apply(g: &Geometry, kind: &str, a: &[Value], o: &Value) -> Result<Geometr
             let (x, y) = (face[j], face[(j + 1) % 3]);
             let entry = edges.entry((x.min(y), x.max(y))).or_insert((x, y, 0));
             entry.2 += 1;
-            ensure!(entry.2 <= 2, "error[BA305]: use a manifold surface for thickening");
+            ensure!(entry.2 <= 2, diag::Diagnostic::new("BA305", "an edge joins more than two faces, so the surface has no single side to thicken | fix: split the mesh there first"));
             let (lhs, rhs) = &mut planes[x as usize];
             *lhs += DMat3::from_cols(n * n.x, n * n.y, n * n.z);
             *rhs += n;
         }
     }
-    ensure!(!faces.is_empty(), "error[BA302]: use solidify(t) for a flat surface");
+    ensure!(!faces.is_empty(), diag::Diagnostic::new("BA302", "the surface is flat, so shelling leaves nothing | fix: call .solidify(...) on it"));
     let boundary = edges.values().filter(|e| e.2 == 1).count();
     let layer = planes.iter().filter(|(m, _)| *m != DMat3::ZERO).count();
     check_size(layer * 2, faces.len() * 2 + boundary * 2)?;
@@ -416,7 +418,7 @@ pub fn apply(g: &Geometry, kind: &str, a: &[Value], o: &Value) -> Result<Geometr
         }
         remap[idx] = i as u32;
         let shift = (lhs + DMat3::IDENTITY * 1e-8).inverse() * rhs;
-        ensure!(shift.is_finite() && shift.length() <= 50., "error[BA305]: round sharp folds before thickening");
+        ensure!(shift.is_finite() && shift.length() <= 50., diag::Diagnostic::new("BA305", "a fold in the surface is too sharp to thicken | fix: bevel that fold first"));
         let p = Vec3::from_array(g.positions[idx]).as_dvec3();
         positions[i] = g.positions[idx];
         positions[i + layer] = (p - shift * f64::from(thickness)).as_vec3().to_array();

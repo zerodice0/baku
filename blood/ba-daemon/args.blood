@@ -89,6 +89,9 @@ pub fn parse_bool(raw: str) -> bool {
     low == "1" || low == "true" || low == "yes" || low == "on"
 }
 
+pub const FARM_SANDBOX_EXEC_FLAG: str = "--farm-sandbox-exec"
+pub const FARM_SANDBOX_PROXY_FLAG: str = "--farm-sandbox-cycles-proxy"
+
 /// Whether `arg` selects one of the farm/child entry points handled before daemon startup.
 pub fn is_farm_flag(arg: str) -> bool {
     arg == "--farm-home"

@@ -123,6 +123,14 @@ fn scene_open_warnings(engine: &NativeEngine) -> Vec<String> {
             }
         }
     }
+    let document = engine.document();
+    let unresolved: BTreeSet<_> = document.linked_ids()
+        .filter(|id| document.get(id.old).is_some_and(|value| value.ty() == "ID"))
+        .map(|id| id.library)
+        .collect();
+    for library in document.libraries().filter(|library| unresolved.contains(&library.old)) {
+        warnings.push(format!("Unresolved linked datablocks in '{}'", library.path));
+    }
     for warning in scene_python_script_warnings(engine) {
         if !warnings.iter().any(|seen| seen == &warning) {
             warnings.push(warning);
@@ -279,7 +287,7 @@ fn open_with(
     let load_ui = bool_param(params, "load_ui", true);
     let startup_empty = bool_param(params, "startup_empty", false);
     let recover = bool_param(params,"recover",false);
-    let objects = if recover {
+    let mut open_document = || if recover {
         ctx.engine.file_recover(&file, |path| {
             let path = source::absolute(path).map_err(|e|ba_core::dom::ShimError::value(e.message))?;
             #[cfg(feature="script")]
@@ -292,7 +300,32 @@ fn open_with(
         ctx.engine.file_open_with_layout(&file, load_ui, startup_empty)
     } else {
         ctx.engine.file_open_reclaiming_evaluation(&file)
-    }.map_err(shim)?;
+    };
+    #[cfg(feature = "script")]
+    let opened = match crate::native_script_ops::active_jail()
+        .filter(|jail| jail.root.is_some() || !jail.modules.is_empty())
+    {
+        Some(jail) => ba_core::blend_bridge::with_external_read_resolver(
+            std::sync::Arc::new(move |path| {
+                jail.resolve("read", &path.to_string_lossy(), false)
+                    .map_err(|err| std::io::Error::new(std::io::ErrorKind::PermissionDenied, err))
+            }),
+            open_document,
+        ),
+        None => open_document(),
+    };
+    #[cfg(not(feature = "script"))]
+    let opened = open_document();
+    let objects = opened.map_err(|err| {
+        let cmd_err = shim(err);
+        if cmd_err.fix_hint.is_some() {
+            cmd_err
+        } else {
+            cmd_err.with_hint(
+                "Verify that the .blend file and any linked library files exist and are intact, then retry.",
+            )
+        }
+    })?;
     ctx.state.dirty = false;
     let mut result = json!({"path": path, "object_count": objects, "dirty": false});
     if recover { result["filepath"] = json!(ctx.engine.file_path()); }

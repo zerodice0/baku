@@ -101,7 +101,7 @@ impl Sources {
         ensure!(matches!(space, 0..=3 | 5 | 6), "invalid external bone target space {space}");
         if let std::collections::hash_map::Entry::Vacant(entry) = self.rigs.entry(id) {
             // One level only: never recurse through a dependency cycle.
-            let rig = Rig::bind_resolved(object.file(), object.id_name(), &[], resolve, false, None)?;
+            let rig = Rig::bind_resolved(object.file(), object, std::iter::empty(), resolve, false, None)?;
             entry.insert(Source {
                 rig,
                 targets: Vec::new(),

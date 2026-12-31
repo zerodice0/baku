@@ -1,5 +1,31 @@
 //! Structured, self-teaching diagnostics with Damerau-Levenshtein matching.
-use anyhow::{Error, anyhow};
+use anyhow::Error;
+use std::fmt;
+
+/// A shape failure with a stable code independent of its human-readable message.
+#[derive(Debug)]
+pub struct Diagnostic {
+    pub code: Box<str>,
+    message: String,
+}
+
+impl Diagnostic {
+    pub fn new(code: &str, message: impl Into<String>) -> Self {
+        Self { code: code.into(), message: message.into() }
+    }
+
+    pub fn fix_hint(&self) -> Option<&str> {
+        self.message.split_once(" | fix: ").map(|(_, hint)| hint)
+    }
+}
+
+impl fmt::Display for Diagnostic {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for Diagnostic {}
 
 /// Optimal string alignment (restricted Damerau-Levenshtein) distance.
 pub fn edit_distance(a: &str, b: &str) -> usize {
@@ -58,42 +84,35 @@ pub fn nearest<'a>(input: &str, candidates: &[&'a str], limit: usize) -> Vec<&'a
     scored.into_iter().take(limit).map(|(_, s)| s).collect()
 }
 
+/// `message, got X | fix: what to pass, such as an example`.
 pub fn err(code: &str, message: impl AsRef<str>, got: Option<&str>, help: impl AsRef<str>, fix: Option<&str>) -> Error {
-    let mut out = format!("error[{code}]: {}", message.as_ref().replace('\n', " "));
+    let mut out = message.as_ref().replace('\n', " ");
     if let Some(g) = got {
-        out.push_str(&format!(" | got: {g}"));
+        out.push_str(", got ");
+        out.push_str(g);
     }
-    if !help.as_ref().is_empty() {
-        out.push_str(&format!(" | help: {}", help.as_ref().replace('\n', " ")));
+    let help = help.as_ref();
+    if !help.is_empty() {
+        out.push_str(" | fix: ");
+        out.push_str(&help.replace('\n', " "));
     }
-    if let Some(f) = fix {
-        out.push_str(&format!(" | fix: {}", f.replace('\n', " ")));
+    if let Some(example) = fix.filter(|s| !s.is_empty()) {
+        out.push_str(if help.is_empty() { " | fix: " } else { ", " });
+        out.push_str("such as ");
+        out.push_str(&example.replace('\n', " "));
     }
-    anyhow!(out)
+    Diagnostic::new(code, out).into()
 }
 
 pub fn unknown(code: &str, kind: &str, got: &str, valid: &[&str], fix_fmt: impl Fn(&str) -> String) -> Error {
-    let hits = nearest(got, valid, 3);
-    let help = if hits.is_empty() {
-        if valid.len() <= 14 {
-            format!("valid {kind}s: {}", valid.join(", "))
-        } else {
-            format!("{} valid {kind}s; see ba guide shape", valid.len())
-        }
-    } else if valid.len() <= 12 {
-        format!(
-            "did you mean {}? (valid: {})",
-            hits.iter().map(|s| format!("'{s}'")).collect::<Vec<_>>().join(", "),
-            valid.join(", ")
-        )
-    } else {
-        format!(
-            "did you mean {}?",
-            hits.iter().map(|s| format!("'{s}'")).collect::<Vec<_>>().join(", ")
-        )
-    };
-    let fix = hits.first().map(|h| fix_fmt(h));
-    err(code, format!("unknown {kind} '{got}'"), Some(&format!("\"{got}\"")), help, fix.as_deref())
+    let fix = nearest(got, valid, 1).first().map(|h| fix_fmt(h));
+    err(
+        code,
+        format!("{kind} \"{got}\" does not exist"),
+        None,
+        format!("use one of {}", valid.join(", ")),
+        fix.as_deref(),
+    )
 }
 
 #[cfg(test)]

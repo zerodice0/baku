@@ -969,14 +969,6 @@ impl NativeEngine {
             .ok_or_else(|| ShimError::invalid("expected an armature object"))?;
         let name = object.id_name();
         let file = self.document();
-        // The evaluator binds the rig by name.
-        if file
-            .ids("OB")
-            .find(|other| other.id_name() == name)
-            .is_none_or(|first| first.old() != object.old())
-        {
-            return Err(unsolved(name, "another object has its name"));
-        }
         // Give the evaluator an empty pose for an unposed armature, without
         // changing the live document or copying the file.
         let staged = if object.ptr("pose") == 0 {
@@ -988,7 +980,8 @@ impl NativeEngine {
             None
         };
         let posed = staged.as_ref().unwrap_or(file);
-        let rig = Rig::read(posed, name, &[]).map_err(|error| unsolved(name, format!("{error:#}")))?;
+        let rig = Rig::read_objects(posed, object.old(), &[])
+            .map_err(|error| unsolved(name, format!("{error:#}")))?;
         let dir = self.doc.path.parent().unwrap_or_else(|| std::path::Path::new("."));
         let rest = at_rest || data.int("flag") & ARM_RESTPOS != 0;
         Ok(move |frame: f32| {

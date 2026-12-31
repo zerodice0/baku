@@ -1,5 +1,5 @@
 //! The turn-1 cues agents relied on stay in what MCP sends before the first call: the primer
-//! (the server's instructions) and script.run's summary. Each was dropped once, and the
+//! (the server's instructions) and key command schemas. Cues were dropped before, and the
 //! benchmark showed the cost: Node-style fs calls, `new Matrix`, `Array.from(im.pixels)`, raw
 //! `Image.save()`, no reused helper modules, a separate render_frame per round and no
 //! image-based camera refinement.
@@ -24,10 +24,11 @@ fn the_primer_keeps_every_turn_one_cue() {
         "fs.read, fs.write, fs.list,\nfs.exists, fs.stat",
         "No writeFile or appendFile",
         "fs.write(p,(fs.exists(p)?fs.read(p):'')+text)",
-        // One round is one script_run that saves and renders.
+        // One round is one call that edits and can render.
         "One round = one script_run: edit, await ba.session.save, await ba.render.frame;",
-        "program_run: Blood 0.0.26",
         "no separate render_frame",
+        "program_run: Blood 0.0.28",
+        "One round = one program_run against the warm session's NativeEngine",
         // Helper modules reused through root and module_paths.
         "root=dir, module_paths=[dir], fs.write('h.js',src) once, then import {f} from './h.js'",
         // mathutils call form.
@@ -36,9 +37,11 @@ fn the_primer_keeps_every_turn_one_cue() {
         "const px=new Float32Array(im.pixels.length); im.pixels.foreach_get(px)",
         "await ba.image.save({image:im.name,path}), not im.save()",
         // Image-based camera refinement.
+        "camera_fit {reference:target, render:lastPng, apply:true}",
         "await ba.camera.fit({reference:target, render:lastPng, apply:true})",
         "rms_px",
         // Domain-agnostic Turn-1 extension discovery cue.
+        "Native v2 extensions: ba ext native-list / ext.v2.call.",
         r#"Turn 1: Search extensions first; reuse matches. ba_describe {topic:"extensions",query} → ba.extensions.use"#,
     ] {
         assert!(text.contains(cue), "the MCP primer lost {cue:?}:\n{text}");
@@ -59,6 +62,20 @@ fn script_run_names_its_fs_methods_and_its_module_paths() {
         .as_str()
         .expect("module_paths has a title");
     assert!(title.contains("[root]"), "{title}");
+}
+
+#[test]
+fn program_run_describes_code_path_and_plugin() {
+    let registry = SpecRegistry::load_all();
+    assert!(registry.get("script.run_blood").is_none());
+    let spec = registry.get("program.run").expect("program.run");
+    assert!(spec.summary.contains("Blood 0.0.28"), "{}", spec.summary);
+    for key in ["code", "path", "plugin", "render", "views"] {
+        assert!(
+            spec.params_schema["properties"].get(key).is_some(),
+            "program.run missing {key}"
+        );
+    }
 }
 
 #[test]

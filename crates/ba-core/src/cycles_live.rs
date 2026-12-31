@@ -4,7 +4,7 @@
 //! immutable scene store, stages bounded immutable BSG1 snapshot leases and
 //! copies validated shared-memory frames into owned buffers. Stale revisions
 //! are superseded through the worker's single replaceable pending request.
-use crate::{SceneStore, Subscription, viewport::Viewport};
+use crate::{SceneStore, Subscription, shader_limits, viewport::Viewport};
 use anyhow::{Context, Result, anyhow, bail};
 use ba_scene_graph::Snapshot;
 use serde_json::Value;
@@ -12,7 +12,7 @@ use std::{
     collections::{BTreeMap, HashMap, VecDeque},
     ffi::OsString,
     fs::{self, File},
-    io::{self, BufRead, BufReader, Read, Write},
+    io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     process::{Child, ChildStdout, Command, Stdio},
     sync::{
@@ -525,7 +525,7 @@ pub fn discover_binary(requested: &Path) -> Result<PathBuf> {
 
 fn validate_shape(width: u32, height: u32, samples: &[u32]) -> Result<()> {
     if width == 0 || height == 0 || width > MAX_DIMENSION || height > MAX_DIMENSION {
-        bail!("live dimensions must be 1..={MAX_DIMENSION}, got {width}x{height}");
+        bail!("the render size is {width} x {height} pixels | fix: set width and height from 1 to {MAX_DIMENSION}");
     }
     let pixels = u64::from(width) * u64::from(height);
     if pixels > i32::MAX as u64 {
@@ -652,6 +652,7 @@ struct SharedState {
     errors: VecDeque<(u64, String)>,
     commands: VecDeque<SupervisorCmd>,
     closed: Option<String>,
+    shader_limits: shader_limits::Notices,
 }
 
 struct Shared {
@@ -672,6 +673,7 @@ impl Shared {
                 errors: VecDeque::new(),
                 commands: VecDeque::new(),
                 closed: None,
+                shader_limits: shader_limits::Notices::default(),
             }),
             ready: Condvar::new(),
             latest_revision: AtomicU64::new(revision),
@@ -719,6 +721,13 @@ impl Shared {
         self.ready.notify_all();
     }
 
+    fn drain_log(&self, log: &mut WorkerLog) {
+        let found = log.drain();
+        if !found.is_empty() {
+            self.lock().shader_limits.merge(found);
+        }
+    }
+
     fn push_command(&self, command: SupervisorCmd) {
         let mut state = self.lock();
         state.commands.push_back(command);
@@ -762,7 +771,63 @@ struct WorkerProc {
     writer: JoinHandle<()>,
     rx: Receiver<Output>,
     reader: JoinHandle<()>,
+    log: WorkerLog,
     scratch: tempfile::TempDir,
+}
+
+/// The worker's stderr, in a file of its scratch directory. An inherited fd 2 would stay on
+/// whatever file render_console had put there when the worker started, so later renders lost
+/// their Cycles messages. A line is in the file before the worker can send the frame it is about,
+/// which a pipe and its reader thread would not promise.
+struct WorkerLog {
+    file: File,
+    read: u64,
+    partial: Vec<u8>,
+}
+
+impl WorkerLog {
+    /// Forwarded text the file may hold before it is emptied.
+    const KEEP: u64 = if cfg!(test) { 1 << 10 } else { 1 << 20 };
+
+    fn create(dir: &Path) -> io::Result<(Self, File)> {
+        let path = dir.join("stderr.log");
+        let sink = File::options().create(true).append(true).open(&path)?;
+        let file = File::options().read(true).write(true).open(&path)?;
+        Ok((
+            Self {
+                file,
+                read: 0,
+                partial: Vec::new(),
+            },
+            sink,
+        ))
+    }
+
+    /// Forward new text to this process's stderr and return the shader limits it reports.
+    fn drain(&mut self) -> shader_limits::Notices {
+        let mut notices = shader_limits::Notices::default();
+        if self.file.metadata().map_or(0, |m| m.len()) <= self.read {
+            return notices;
+        }
+        let mut text = Vec::new();
+        if self.file.seek(SeekFrom::Start(self.read)).is_err()
+            || self.file.read_to_end(&mut text).is_err()
+        {
+            return notices;
+        }
+        self.read += text.len() as u64;
+        let _ = io::stderr().write_all(&text);
+        self.partial.extend_from_slice(&text);
+        if let Some(end) = self.partial.iter().rposition(|&b| b == b'\n') {
+            notices.read(&String::from_utf8_lossy(&self.partial[..end]));
+            self.partial.drain(..=end);
+        }
+        // The worker appends, so it continues at the new end.
+        if self.read > Self::KEEP && self.file.set_len(0).is_ok() {
+            self.read = 0;
+        }
+        notices
+    }
 }
 
 fn read_bounded_line(reader: &mut impl BufRead, out: &mut Vec<u8>) -> io::Result<bool> {
@@ -865,6 +930,7 @@ impl WorkerProc {
         let scratch = tempfile::Builder::new()
             .prefix("ba-cycles-worker-")
             .tempdir()?;
+        let (log, stderr) = WorkerLog::create(scratch.path())?;
         let mut command = Command::new(&config.binary);
         command
             .arg("--serve")
@@ -887,7 +953,8 @@ impl WorkerProc {
             .env_remove("LD_LIBRARY_PATH")
             .env_remove("DYLD_LIBRARY_PATH")
             .stdin(Stdio::piped())
-            .stdout(Stdio::piped());
+            .stdout(Stdio::piped())
+            .stderr(stderr);
         let mut child = command
             .spawn()
             .with_context(|| format!("spawning Cycles worker {}", config.binary.display()))?;
@@ -943,11 +1010,12 @@ impl WorkerProc {
             writer,
             rx,
             reader,
+            log,
             scratch,
         })
     }
 
-    fn stop(mut self, grace: Duration) {
+    fn stop(mut self, grace: Duration, shared: &Shared) {
         drop(self.requests);
         let deadline = Instant::now() + grace;
         loop {
@@ -982,6 +1050,7 @@ impl WorkerProc {
             }
         }
         let _ = self.reader.join();
+        shared.drain_log(&mut self.log);
     }
 }
 
@@ -1390,14 +1459,14 @@ fn render_view_with_cache<'a>(
     let view = crate::store::retag(scene.build()?, snapshot.revision())?;
     Ok(std::borrow::Cow::Owned(view))
 }
-/// The pass request and output are independent of the progressive-frame wire format.
+/// The pass EXR and worker stderr are independent of the progressive-frame wire format.
 pub(crate) fn render_passes_v1(
     snapshot: &Snapshot,
     config: &LiveConfig,
     request: &Value,
     timeout: Duration,
     mut cancelled: impl FnMut() -> bool,
-) -> Result<Vec<u8>> {
+) -> Result<(Vec<u8>, Vec<u8>)> {
     let staged = StagedInput::create(snapshot)?;
     let request_path = staged._dir.path().join("passes-v1.json");
     let exr = staged._dir.path().join("passes.exr");
@@ -1441,7 +1510,10 @@ pub(crate) fn render_passes_v1(
         }
         bail!("Cycles pass protocol v1 render failed ({status}): {}", message.trim());
     }
-    fs::read(exr).context("reading Cycles pass EXR")
+    Ok((
+        fs::read(exr).context("reading Cycles pass EXR")?,
+        fs::read(diagnostics).context("reading Cycles pass diagnostics")?,
+    ))
 }
 
 pub(crate) struct StagedInput {
@@ -2107,7 +2179,7 @@ impl Supervisor {
 
     fn stop_and_cleanup(&mut self, grace: Duration) {
         if let Some(worker) = self.worker.take() {
-            worker.stop(grace);
+            worker.stop(grace, &self.shared);
         }
         self.shared.worker_pid.store(0, Ordering::Release);
         self.staged.clear();
@@ -2184,7 +2256,14 @@ impl Supervisor {
         self.worker_failed(message);
     }
 
+    fn drain_log(&mut self) {
+        if let Some(worker) = &mut self.worker {
+            self.shared.drain_log(&mut worker.log);
+        }
+    }
+
     fn poll_output(&mut self) {
+        self.drain_log();
         let mut disconnected = false;
         for _ in 0..MAX_OUTPUT_EVENTS_PER_TICK {
             let Some(worker) = &self.worker else { return };
@@ -2192,7 +2271,10 @@ impl Supervisor {
                 return;
             }
             match worker.rx.try_recv() {
-                Ok(Output::Line(line)) => self.handle_line(&line),
+                Ok(Output::Line(line)) => {
+                    self.drain_log();
+                    self.handle_line(&line);
+                }
                 Ok(Output::Failure(message)) => self.report_and_restart(message),
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
@@ -2701,6 +2783,15 @@ impl LiveRenderer {
         }
     }
 
+    pub(crate) fn binary(&self) -> &Path {
+        &self.binary
+    }
+
+    /// Shader limits the worker reported since the last call.
+    pub(crate) fn take_shader_limits(&self) -> shader_limits::Notices {
+        std::mem::take(&mut self.shared.lock().shader_limits)
+    }
+
     pub(crate) fn is_explicit_only(&self) -> bool {
         self.explicit_only
     }
@@ -2959,6 +3050,9 @@ pub struct StudioRenderer {
     current: Option<(SceneStore, LiveRenderer)>,
     animated: Option<(crate::dom::NativeEngine, LiveConfig)>,
     warnings: Vec<String>,
+    material_names: HashMap<ba_scene_graph::Id, String>,
+    shader_limits: shader_limits::Ledger,
+    shader_warnings: Vec<String>,
 }
 
 impl StudioRenderer {
@@ -2977,6 +3071,7 @@ impl StudioRenderer {
         config: LiveConfig,
     ) -> Result<()> {
         self.animated = None;
+        self.shader_warnings.clear();
         if self
             .current
             .as_ref()
@@ -3010,9 +3105,10 @@ impl StudioRenderer {
                 self.current = Some((store, renderer));
             }
             if has_anim {
+                self.material_names.clear();
                 self.animated = Some((engine, config));
             } else {
-                self.animated = None;
+                self.material_names = engine.material_names();
             }
             return Ok(());
         }
@@ -3028,6 +3124,7 @@ impl StudioRenderer {
             loaded
         };
         self.warnings = loaded.sidecar.warnings().to_vec();
+        self.material_names = loaded.sidecar.material_names().collect();
         Ok(())
     }
 
@@ -3072,6 +3169,22 @@ impl StudioRenderer {
         let output = result?;
         if output.revision != revision {
             bail!("stale worker output")
+        }
+        if let Some((store, renderer)) = &self.current {
+            self.shader_limits.observe(renderer, &store.head());
+            for warning in self.shader_limits.take_warnings(|| match &self.animated {
+                Some((engine, _)) => engine.material_names(),
+                None => self.material_names.clone(),
+            }) {
+                if !self.shader_warnings.contains(&warning) {
+                    self.shader_warnings.push(warning);
+                }
+            }
+        }
+        for warning in &self.shader_warnings {
+            if !self.warnings.contains(warning) {
+                self.warnings.push(warning.clone());
+            }
         }
         Ok(output)
     }
@@ -3125,6 +3238,27 @@ def emit(rev, w, h, spp, seq, den):
         "shm_path": path, "meshes": 0, "shaders": 0, "objects": 0, "camera": 0}), flush=True)
     return path
 "#;
+
+    #[test]
+    fn worker_log_keeps_split_lines_and_survives_being_emptied() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut log, mut sink) = WorkerLog::create(dir.path()).unwrap();
+        sink.write_all(b"00:00.01 | WARNING: Maximum number of clos")
+            .unwrap();
+        assert!(log.drain().is_empty());
+        sink.write_all(b"ures exceeded: 96 > 64\n").unwrap();
+        assert!(!log.drain().is_empty());
+        assert!(log.drain().is_empty());
+
+        let mut filler = vec![b' '; WorkerLog::KEEP as usize];
+        filler.push(b'\n');
+        sink.write_all(&filler).unwrap();
+        assert!(log.drain().is_empty());
+        assert_eq!(log.file.metadata().unwrap().len(), 0);
+        sink.write_all(b"Shader graph: out of SVM stack space, shader \"shader\" too big.\n")
+            .unwrap();
+        assert!(!log.drain().is_empty());
+    }
 
     #[test]
     fn discovery_candidates_includes_lib_cycles() {

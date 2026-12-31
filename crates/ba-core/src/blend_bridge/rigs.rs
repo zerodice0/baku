@@ -635,15 +635,10 @@ fn evaluate_pose_impl(
     let needed: Vec<u64> = groups.keys().copied().collect();
     let sampled_bones = frame_data::sample_bones_for(file, &needed, frame);
     let by_old: HashMap<_, _> = objects.iter().map(|o| (o.old, o)).collect();
-    let mut names = HashMap::new();
-    for o in objects {
-        *names.entry(&o.name).or_insert(0) += 1;
-    }
-    let unique = |o: &Object| !o.name.is_empty() && names.get(&o.name) == Some(&1);
-    let linked = file
-        .libraries()
-        .next()
-        .and_then(|_| resolve_file_libraries(file, dir));
+    let linked = file.ids("ID").next().and_then(|_| resolve_file_libraries(file, dir));
+    let programs = programs.filter(|_| file.libraries().next().is_none());
+    let unique = |o: &Object| !o.name.is_empty()
+        && objects.iter().filter(|candidate| candidate.name == o.name).count() == 1;
     let engine = Engine::cpu();
     // Rig::read materializes a separate basis and key deltas per skinned
     // object, even for linked users of one cage. Account before binding.
@@ -652,13 +647,10 @@ fn evaluate_pose_impl(
         let Some(&arm) = by_old.get(&id) else {
             continue;
         };
-        if !unique(arm) || arm.ty != ObjectType::Armature {
+        if arm.ty != ObjectType::Armature {
             continue;
         }
         let cost = users.iter().try_fold(0usize, |sum, o| {
-            if !unique(o) {
-                return None;
-            }
             let mut data = file.get(o.data)?;
             if data.ty() == "ID" {
                 let (graph, files) = linked.as_ref()?;
@@ -671,17 +663,24 @@ fn evaluate_pose_impl(
                 usize::try_from(data.follow("key").map_or(0, |key| key.int("totkey"))).ok()?;
             sum.checked_add(corners.max(n.checked_mul(keys.checked_add(1)?)?))
         });
-        let bind = |meshes: &[&str]| match &linked {
-            Some((graph, files)) => Rig::read_linked(graph, files, &arm.name, meshes),
-            None => Rig::read(file, &arm.name, meshes),
+        let bind = |meshes: &[&Object]| {
+            if let Some((graph, files)) = &linked
+                && std::iter::once(arm).chain(meshes.iter().copied())
+                    .any(|o| file.get(o.data).is_some_and(|data| data.ty() == "ID"))
+            {
+                ensure!(unique(arm) && meshes.iter().all(|o| unique(o)), "ambiguous unresolved rig");
+                let names: Vec<_> = meshes.iter().map(|o| o.name.as_str()).collect();
+                Rig::read_linked(graph, files, &arm.name, &names)
+            } else {
+                let addresses: Vec<_> = meshes.iter().map(|o| o.old).collect();
+                Rig::read_objects(file, arm.old, &addresses)
+            }
         };
         // An unsupported skin must not suppress pose evaluation for
         // bone-parented leaf objects.
-        let units = cost.filter(|_| unique(arm));
         let make = || {
-            let skinned = units.and_then(|n| remaining.get().checked_sub(n)).and_then(|left| {
-                let names: Vec<_> = users.iter().map(|o| o.name.as_str()).collect();
-                let rig = bind(&names).ok()?;
+            let skinned = cost.and_then(|n| remaining.get().checked_sub(n)).and_then(|left| {
+                let rig = bind(&users).ok()?;
                 remaining.set(left);
                 Some(rig)
             });
@@ -739,7 +738,7 @@ fn evaluate_pose_impl(
             elapsed("collect skin position rows");
             Ok((described, pose.warnings, points))
         };
-        let result = if let (Some((revision, cache)), None, Some(units)) = (programs, &linked, units) {
+        let result = if let (Some((revision, cache)), Some(units)) = (programs, cost) {
             // Reserve the same budget on hits as on freshly prepared skins.
             if let Some(left) = remaining.get().checked_sub(units) {
                 cache.sample(file, (revision, pose_edits), arm, &users, units, || remaining.set(left), make, run)
@@ -859,7 +858,6 @@ pub(super) fn skin_generated(
     } else {
         nodes.objects.to_vec()
     };
-    let unique = |name: &str| objects.iter().filter(|o| o.name == name).count() == 1;
     let arm = objects
         .iter()
         .find(|o| o.old == target && o.ty == ObjectType::Armature)
@@ -867,10 +865,6 @@ pub(super) fn skin_generated(
     ensure!(
         file.get(arm.old).is_some_and(|v| v.ptr("id.lib") == 0),
         "linked rig"
-    );
-    ensure!(
-        unique(&arm.name) && unique(&object.name),
-        "ambiguous rig names"
     );
     let scene = file
         .ids("GLOB")
@@ -918,8 +912,8 @@ pub(super) fn skin_generated(
         }
     }
 
-    let skinned = [object.name.as_str()];
-    let rig = Rig::read(file, &arm.name, if bind_mesh { &skinned } else { &[] })?;
+    let skinned = [object.old];
+    let rig = Rig::read_objects(file, arm.old, if bind_mesh { &skinned } else { &[] })?;
     let skin = rig.skins().first();
     ensure!(skin.is_some() || !bind_mesh, "missing skin");
     let use_multi = raw.int("multi") != 0

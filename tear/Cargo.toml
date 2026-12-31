@@ -9,6 +9,7 @@ description = "tear tests of Baku: model-based tests of real ba-daemon sessions 
 # Keep Tear's git dependencies out of the production workspace.
 # Run with tear/run.sh (MBT) and tear/check.sh (PBT + a short MBT run).
 [workspace]
+exclude = ["blackbox"]
 
 [[bin]]
 name = "ba-tear"
@@ -18,9 +19,6 @@ path = "src/main.rs"
 ba-protocol = { path = "../crates/ba-protocol" }
 ba-spec = { path = "../crates/ba-spec" }
 ba-supervisor = { path = "../crates/ba-supervisor", features = ["farm"] }
-# The cloud_farm host drives the real broker at its transport boundary.
-# These hooks are confined to this isolated Tear workspace.
-ba-farm = { path = "../crates/ba-farm", features = ["test-hooks"] }
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "io-util", "time", "macros"] }
 ba-imaging = { path = "../crates/ba-imaging" }
 ba-test-support = { path = "../crates/ba-test-support" }
@@ -65,7 +63,6 @@ crc32fast = "1"
 http = "1"
 ba-commands = { path = "../crates/ba-commands", features = ["farm", "script", "test-hooks"] }
 blake3 = "1"
-ba-daemon = { path = "../crates/ba-daemon", features = ["test-hooks"] }
 ba-mcp = { path = "../crates/ba-mcp" }
 psychoscript-std = { version = "=0.8.0", default-features = false, features = ["modules"] }
 ba-cli = { path = "../crates/ba-cli", features = ["test-hooks"] }
@@ -76,8 +73,6 @@ regex-lite = "0.1"
 ufbx-write = { path = "../crates/ufbx-write" }
 ufbx = "0.11.7"
 
-# iroh-blobs with the stale-complete-entry repair fix: see third_party/iroh-blobs-0.105.0/README.baku.md.
 [patch.crates-io]
-iroh-blobs = { path = "../third_party/iroh-blobs-0.105.0" }
 # psychoscript as the product builds it: see third_party/psychoscript-0.10.1/README.baku.md.
 psychoscript = { path = "../third_party/psychoscript-0.10.1" }

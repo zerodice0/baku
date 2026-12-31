@@ -426,6 +426,8 @@ mod sequence_influence;
 #[cfg(feature = "script")]
 #[path = "session_digest.rs"]
 mod session_digest;
+#[path = "shader_limits.rs"]
+mod shader_limits;
 #[cfg(feature = "script")]
 #[path = "shot_digest.rs"]
 mod shot_digest;

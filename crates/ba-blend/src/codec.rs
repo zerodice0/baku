@@ -3008,16 +3008,15 @@ impl<'a> Blend<'a> {
 
     fn owned_data_blocks(&self, owner: u64) -> impl Iterator<Item = &Block> {
         let ov = self.overlay.as_deref().filter(|ov| ov.structural);
-        let live = !ov.is_some_and(|ov| ov.deleted_ids.contains(&owner));
-        let base = live
-            .then(|| self.layout.index.get(&owner))
-            .flatten()
-            .filter(|_| !ov.is_some_and(|ov| ov.added_ids.contains_key(&owner)))
+        let added_owner = ov.is_some_and(|ov| ov.added_ids.contains_key(&owner));
+        // A replacement hides the base ID while its new DATA remains visible.
+        let base_live = !ov.is_some_and(|ov| ov.deleted_ids.contains(&owner)) && !added_owner;
+        let base = base_live.then(|| self.layout.index.get(&owner)).flatten()
             .map_or(&[][..], |&index| &self.layout.blocks[index + 1..]);
         let base = base.iter().take_while(|b| b.code == *b"DATA").filter(move |b| {
             !ov.is_some_and(|ov| ov.deleted_data.contains(&(owner, b.old)))
         });
-        let added = ov.into_iter().filter(move |_| live).flat_map(move |ov| {
+        let added = ov.into_iter().filter(move |_| base_live || added_owner).flat_map(move |ov| {
             ov.added_data_order.get(&owner).into_iter().flat_map(|slots| slots.iter()).filter_map(|&slot| {
                 ov.added.get(slot)?.as_ref().map(|entry| &entry.block)
             })

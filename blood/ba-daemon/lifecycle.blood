@@ -2,7 +2,7 @@ namespace ba_daemon
 
 // Pure-Blood daemon startup, LifeLock ownership, session file watcher, and strict teardown.
 
-priv const LC_WATCH_TICK_MS: u64 = 100
+priv const LC_WATCH_FALLBACK_MS: u64 = 100
 priv const LC_LISTEN_BACKLOG: i32 = 128
 priv const LC_DRAIN_TIMEOUT_MS: u64 = 3000
 priv const LC_UNCLAIMED_DEFAULT_SECS: u64 = 90
@@ -199,10 +199,10 @@ priv fn lc_same_stat(a: Option<(u64, u64)>, b: Option<(u64, u64)>) -> bool {
     ad == bd && ai == bi
 }
 
-pub fn lc_request_actor_stop(ctx: DaemonCtx) needs { Os, ba_bridge.Bridge, std.sys.Stdio } {
+pub fn lc_request_actor_stop(ctx: DaemonCtx, reason: str) needs { Os, ba_bridge.Bridge, std.sys.Stdio, std.sys.Clock } {
     Os.atomic_store(ctx.stop_requested, 1u64)
     Os.atomic_store(ctx.shutdown, 1u64)
-    jobs_cancel_running("Daemon interrupted by signal")
+    jobs_cancel_running(reason)
     ba_bridge.Bridge.eng_cancel_render(1u32)
     ctx_wake_actor(ctx)
 }
@@ -218,7 +218,7 @@ priv fn lc_abort_startup(
     initial_rss: u64,
     lock_fd: i32,
     lock_path: str,
-) needs { Os, ba_bridge.Bridge, std.sys.Stdio } {
+) needs { Os, ba_bridge.Bridge, std.sys.Stdio, std.sys.Clock } {
     renderer_shutdown()
     if eng != 0u64 {
         ba_bridge.Bridge.eng_free(eng)
@@ -236,9 +236,21 @@ priv fn lc_abort_startup(
     diag_perf_flush_shutdown()
 }
 
-/// Watch signals, the session `LifeLock`, and the bound socket's `(dev, ino)`.
-pub fn lifecycle_watcher_thread(native: bool) needs { Os, ba_bridge.Bridge, std.sys.Stdio } {
+/// Watch the session `LifeLock`, socket identity, and configuration file.
+pub fn lifecycle_watcher_thread(arg: u64) needs { Os, ba_bridge.Bridge, std.sys.Stdio, std.sys.Clock } {
+    let raw = os_box_get(arg)
+    Os.box_release(arg)
+    let r = BinReader.new(raw)
+    let .Some(native) = r.read_bool() else { return }
+    let bound_id: Option<(u64, u64)> = .None
+    if r.read_u64() is .Some(dev) && r.read_u64() is .Some(ino) {
+        bound_id = .Some((dev, ino))
+    }
+
     let ctx = ctx_load()
+    // Only startup can own the listener until it commits the restored checkpoint.
+    Os.mutex_lock(ctx.threads_mtx)
+    Os.mutex_unlock(ctx.threads_mtx)
     let meta = ctx_get_meta(ctx)
     let socket_path = meta.socket_path
     let socket_bytes = std.bytes.of_str(socket_path)
@@ -246,10 +258,9 @@ pub fn lifecycle_watcher_thread(native: bool) needs { Os, ba_bridge.Bridge, std.
         .Some(p) => p,
         .None => "",
     }
-    let bound_id = os_stat_pair(socket_path)
     let retry = false
     let first = true
-    loop {
+    while Os.atomic_load(ctx.watcher_stop) == 0u64 && !ctx_is_shutdown(ctx) {
         if native {
             if !first {
                 let checked: Vec<u8> = [2u8, if retry { 0u8 } else { 1u8 }]
@@ -261,7 +272,7 @@ pub fn lifecycle_watcher_thread(native: bool) needs { Os, ba_bridge.Bridge, std.
                 break
             }
         } else {
-            Os.sleep_ms(LC_WATCH_TICK_MS)
+            os_sleep_ms(LC_WATCH_FALLBACK_MS)
         }
         retry = false
 
@@ -303,6 +314,7 @@ pub fn lifecycle_watcher_thread(native: bool) needs { Os, ba_bridge.Bridge, std.
             continue
         }
 
+        let new_id = os_stat_pair(socket_path)
         if !server_install_accept(ctx, new_fd) {
             std.sys.Stdio.eprintln("ba-daemon: failed to spawn accept thread for rebound socket")
             Os.close_fd(new_fd)
@@ -310,7 +322,8 @@ pub fn lifecycle_watcher_thread(native: bool) needs { Os, ba_bridge.Bridge, std.
             retry = true
             continue
         }
-        bound_id = os_stat_pair(socket_path)
+        bound_id = new_id
+        retry = !bound_id.is_some()
         std.sys.Stdio.eprintln(
             "ba-daemon: the socket file ${socket_path} was removed or replaced; bound it again"
         )
@@ -318,7 +331,7 @@ pub fn lifecycle_watcher_thread(native: bool) needs { Os, ba_bridge.Bridge, std.
 }
 
 /// Run the full `ba-daemon` lifecycle on the main OS thread.
-pub fn lifecycle_serve(opts: DaemonOptions) -> i32 needs { Os, ba_bridge.Bridge, std.sys.Env, std.sys.Stdio } {
+pub fn lifecycle_serve(opts: DaemonOptions) -> i32 needs { Os, ba_bridge.Bridge, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Random } {
     let root = opts.runtime_root.clone()
     let session = opts.session_id.clone()
     let socket_path = opts.socket_path.clone()
@@ -371,7 +384,7 @@ pub fn lifecycle_serve(opts: DaemonOptions) -> i32 needs { Os, ba_bridge.Bridge,
             if Os.signal_received() != 0i32 {
                 return 0
             }
-            Os.sleep_ms(25u64)
+            os_sleep_ms(25u64)
             continue
         }
         if Os.signal_received() != 0i32 {
@@ -382,7 +395,7 @@ pub fn lifecycle_serve(opts: DaemonOptions) -> i32 needs { Os, ba_bridge.Bridge,
         return 1
     }
 
-    let pid = Os.getpid()
+    let pid = os_getpid()
     let pid_bytes = ba_bridge.u32_le_bytes(pid)
     if ba_bridge.Bridge.eng_runtime(ba_bridge.RT_LIFE_LOCK_RECORD, pid_bytes) != 0 {
         let err = lc_err_or("failed to build session lock record")
@@ -486,6 +499,8 @@ pub fn lifecycle_serve(opts: DaemonOptions) -> i32 needs { Os, ba_bridge.Bridge,
         return 1
     }
 
+    let bound_id = os_stat_pair(socket_path)
+
     // 7. Parse optional eager-start unclaimed lease.
     let unclaimed_lease_ns: u64 = match std.sys.Env.var("BAKU_UNCLAIMED") {
         .Some(raw) => {
@@ -541,15 +556,31 @@ pub fn lifecycle_serve(opts: DaemonOptions) -> i32 needs { Os, ba_bridge.Bridge,
     Os.mutex_lock(ctx.threads_mtx)
     let accepts = server_install_accept(ctx, listen_fd)
     if !accepts { Os.close_fd(listen_fd) }
-    // Use the Rust daemon's native file watcher on supported platforms.
-    // A network runtime directory, unavailable inotify, or a failed rebind uses its retry timer.
+    // Prefer native file notifications. The monitor retries failed binds and polls
+    // only when notifications are unavailable or the runtime directory is remote.
     let setup = BinWriter.new()
     setup.write_u8(0u8)
     setup.write_lp_str(root)
     setup.write_lp_str(lock_path)
     setup.write_lp_str(socket_path)
     let native_watch = ba_bridge.Bridge.eng_runtime(ba_bridge.RT_SESSION_FILE_WATCH, BinWriter.into_vec(move setup)) == 0
-    let watcher_h = Os.thread_spawn(THREAD_WATCHER, if native_watch { 1u64 } else { 0u64 }, 0i32)
+    // Pass the identity captured by the binder, not a later stat by the watcher.
+    let watcher_h = 0u64
+    let watch_args = Os.box_new()
+    if watch_args != 0u64 {
+        let w = BinWriter.with_capacity(17u64)
+        w.write_bool(native_watch)
+        if bound_id is .Some((dev, ino)) {
+            w.write_u64(dev)
+            w.write_u64(ino)
+        }
+        if Os.box_set(watch_args, BinWriter.into_vec(move w)) == 0 {
+            watcher_h = Os.thread_spawn(THREAD_WATCHER, watch_args, 0i32)
+        }
+        if watcher_h == 0u64 {
+            Os.box_release(watch_args)
+        }
+    }
 
     let diag_h = Os.thread_spawn(THREAD_DIAG, 0u64, 0i32)
     let startup_err = ""
@@ -575,8 +606,7 @@ pub fn lifecycle_serve(opts: DaemonOptions) -> i32 needs { Os, ba_bridge.Bridge,
     }
 
     // 10. Signal readiness and run the single-owner actor loop on the MAIN OS THREAD.
-    // On startup failure, fall through to teardown with `ok: false` so both threads
-    // are stopped/joined and the parked checkpoint is preserved (no `CKPT_CLOSE`).
+    // On startup failure, join the helper threads without closing the parked checkpoint.
     let result = if !startup_err.is_empty() {
         Os.atomic_store(ctx.stop_requested, 1u64)
         Os.atomic_store(ctx.shutdown, 1u64)
@@ -596,7 +626,8 @@ pub fn lifecycle_serve(opts: DaemonOptions) -> i32 needs { Os, ba_bridge.Bridge,
         actor_run(ctx, eng, opts, init_dirty, config_path)
     }
 
-    // --- Strict teardown order (matches crates/ba-daemon/src/lib.rs:1015-1064) ---
+    // Stop admission before joining helpers; none may publish new work during teardown.
+    Os.atomic_store(ctx.shutdown, 1u64)
 
     // (1) Stop & join THREAD_DIAG; if lock ownership was lost, exit immediately
     // before `eng_free` so `OwnedDir` drop never deletes recovery snapshots.
@@ -634,9 +665,8 @@ pub fn lifecycle_serve(opts: DaemonOptions) -> i32 needs { Os, ba_bridge.Bridge,
         let _ = Os.thread_join(watcher_h)
     }
 
-    // (4) Mark shutdown, wake and join accept, then shut down and drain all
-    // streams (including any accepted immediately before shutdown).
-    Os.atomic_store(ctx.shutdown, 1u64)
+    // (4) Wake and join accept before draining all streams, including any
+    // accepted immediately before shutdown.
     server_stop_accept(ctx)
     ctx_shutdown_all_streams(ctx)
     let all_drained = ctx_wait_threads(ctx, LC_DRAIN_TIMEOUT_MS)

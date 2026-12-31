@@ -9,6 +9,39 @@ const VERSION: &str = concat!(
 // The CLI still needs to interpret these arguments locally.
 const NOT_HANDLED: i32 = -2;
 
+struct IrohSymbol {
+    _address: *const (),
+}
+
+// SAFETY: the table holds immutable function addresses; it never dereferences them.
+unsafe impl Sync for IrohSymbol {}
+
+macro_rules! retain_iroh_abi {
+    ($($symbol:ident),+ $(,)?) => {
+        // Keep archive relocations for the C ABI that Blood references directly.
+        #[used]
+        static IROH_ABI: &[IrohSymbol] = &[
+            $(IrohSymbol { _address: ba_iroh::$symbol as *const () }),+
+        ];
+    };
+}
+
+retain_iroh_abi!(
+    ba_iroh_bind,
+    ba_iroh_peer_id,
+    ba_iroh_addr,
+    ba_iroh_connect,
+    ba_iroh_accept,
+    ba_iroh_conn_info,
+    ba_iroh_open_stream,
+    ba_iroh_accept_stream,
+    ba_iroh_read,
+    ba_iroh_write,
+    ba_iroh_close,
+    ba_iroh_shutdown,
+    ba_iroh_last_error,
+);
+
 #[unsafe(no_mangle)]
 pub extern "C" fn ba_cli_bootstrap() -> i32 {
     // Blood already ignores SIGPIPE. Rust's stdout also treats a broken pipe as success.
@@ -92,7 +125,6 @@ engine_abi! {
     fn ba_eng_proto(op: u32, payload: *const u8, len: usize) -> i32;
     fn ba_eng_runtime(op: u32, payload: *const u8, len: usize) -> i32;
     fn ba_eng_render_worker() -> i32;
-    fn ba_farm_run(argv: *const u8, len: usize) -> i32;
     fn ba_cli_dispatch(op: u32, globals: *const u8, globals_len: usize, args: *const u8, args_len: usize) -> i32;
 }
 

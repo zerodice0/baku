@@ -1,4 +1,4 @@
-//! Blood 0.0.26 hot-load compiler, ergonomic script trampoline, and BLAKE3 artifact cache.
+//! Blood 0.0.28 hot-load compiler, ergonomic script trampoline, and BLAKE3 artifact cache.
 //!
 //! Compiles zero-boilerplate `.blood` scripts (`pub fn run(s: baku.Scene) ...`) into
 //! compact C-ABI shared libraries (`<runtime>/blood-cache/<blake3>.<dll>`) exporting
@@ -50,7 +50,7 @@ const BAKU_PACKAGE_MANIFEST: &str = "Package {\n\
             \"ba_light_*\", \"ba_anim_*\", \"ba_material_*\", \"ba_collection_*\",\n\
             \"ba_image_*\", \"ba_texture_*\", \"ba_camera_*\", \"ba_spatial_*\", \"ba_visual_diff*\",\n\
             \"ba_ext_*\", \"ba_actor_*\", \"ba_curves_*\", \"ba_armature_*\", \"ba_cloth_*\", \"ba_hair_*\",\n\
-            \"ba_last_error\", \"ba_set_last_error\", \"ba_bytes_free\", \"ba_farm_*\",\n\
+            \"ba_last_error\", \"ba_set_last_error\", \"ba_bytes_free\",\n\
             \"ba_geonodes_eval\", \"ba_anim_eval_frame\", \"ba_fluid_create\", \"ba_snow_*\", \"ba_garment_*\", \"ba_links_*\",\n\
             \"ba_fluid_step_ns\", \"ba_fluid_read_mask\", \"ba_fluid_free\",\n\
             \"ba_render_bsg1\", \"ba_render_bsg1_with_options\"\n\
@@ -70,7 +70,7 @@ const SCRIPT_PACKAGE_MANIFEST: &str = "Package {\n\
     } }\n\
 }\n";
 
-pub const EXPECTED_BLOOD_VERSION: &str = "0.0.26";
+pub const EXPECTED_BLOOD_VERSION: &str = "0.0.28";
 pub const BLOOD_COMPILE_CACHE_SUBDIR: &str = "blood-compile-cache";
 
 /// Create (if needed) and return a mode-`0700` compiler cache directory under
@@ -100,7 +100,7 @@ pub fn ensure_private_blood_cache_dir(runtime_root: &Path) -> Option<PathBuf> {
 
 const MISSING_EXT_FIX_HINT: &str = "Install the missing extension into ~/.local/share/baku/extensions/ or <project>/.baku/extensions/, or set BA_EXTENSIONS_DIR to its directory. Run `ba ext native-list` to list installed native extensions or `ba guide --list` for available guides.";
 
-/// Produce a concise, actionable `fix_hint` for a Blood 0.0.26 compile diagnostic.
+/// Produce a concise, actionable `fix_hint` for a Blood 0.0.28 compile diagnostic.
 pub fn compile_error_fix_hint(diagnostics: &str) -> String {
     let lower = diagnostics.to_ascii_lowercase();
     if lower.contains("is not installed") && lower.contains("extension") {
@@ -152,7 +152,7 @@ pub fn compile_error_fix_hint(diagnostics: &str) -> String {
     {
         return "Type mismatch: Blood requires explicit numeric suffixes (`0u32`, `1.0`) and conversions (`.to_f32()`, `.to_u32()`) with no implicit int/float coercion. See `ba guide blood` or the `blood` skill.".to_string();
     }
-    "Fix the Blood compile error at the reported line and column; run `ba guide blood` or consult the `blood` skill for Blood 0.0.26 syntax and SDK signatures.".to_string()
+    "Fix the Blood compile error at the reported line and column; run `ba guide blood` or consult the `blood` skill for Blood 0.0.28 syntax and SDK signatures.".to_string()
 }
 
 #[derive(Debug)]
@@ -989,9 +989,9 @@ pub fn compile_or_cached(
 pub fn parse_script_kv(raw: &str) -> Result<(String, String)> {
     let (k, v) = raw
         .split_once('=')
-        .with_context(|| format!("error[BA404]: expected key=value argument, got '{raw}'"))?;
+        .with_context(|| format!("the script argument is '{raw}' | fix: write it as name=value"))?;
     let key = k.trim();
-    ensure!(!key.is_empty(), "error[BA404]: argument key cannot be empty");
+    ensure!(!key.is_empty(), "the script argument '{raw}' has no name before the = | fix: write it as name=value");
     Ok((key.to_owned(), v.to_owned()))
 }
 
@@ -1002,10 +1002,10 @@ pub fn parse_trailing_script_args(tokens: &[String], out: &mut Vec<(String, Stri
         let tok = tokens[i].as_str();
         if let Some(rest) = tok.strip_prefix("--") {
             if let Some((k, v)) = rest.split_once('=') {
-                ensure!(!k.is_empty(), "error[BA404]: argument key cannot be empty");
+                ensure!(!k.is_empty(), "the script argument '{tok}' has no name before the = | fix: write it as name=value");
                 out.push((k.to_owned(), v.to_owned()));
             } else {
-                ensure!(!rest.is_empty(), "error[BA404]: empty '--' script argument");
+                ensure!(!rest.is_empty(), "there is a second -- among the script arguments | fix: keep one -- and write each argument as name=value");
                 let next_is_val = tokens.get(i + 1).is_some_and(|n| !n.starts_with("--"));
                 if next_is_val {
                     i += 1;
@@ -1060,7 +1060,7 @@ pub fn prepare_and_hash_artifact(
     let entry_source = generate_entry_trampoline(&ns);
 
     let mut hasher = blake3::Hasher::new();
-    hasher.update(b"baku-blood-artifact/v1\0");
+    hasher.update(b"baku-blood-artifact/v2\0");
     hasher.update(combined_sdk_hex.as_bytes());
     hasher.update(&bin_size.to_le_bytes());
     hasher.update(&bin_mtime.to_le_bytes());
@@ -1231,7 +1231,11 @@ fn compile_or_cached_with_bin_and_modules(
 
     let mut cmd = Command::new(blood_bin);
     cmd.current_dir(&ws_dir)
-        .args(["--no-color", "build", "ba_script", "--dev", "--emit", "cdylib"])
+        // A caller's BLOOD_DB is bound to a single workspace path; unset it so
+        // this staged workspace keeps its own store under BLOOD_CACHE_DIR.
+        .env_remove("BLOOD_DB")
+        // Line tables let a failed run name the script line.
+        .args(["--no-color", "build", "ba_script", "--dev", "--symbols", "--emit", "cdylib"])
         .arg("--emit-header")
         .arg(&tmp_hdr)
         .arg("-o")
@@ -1387,13 +1391,13 @@ mod tests {
         let te = err
             .downcast_ref::<BloodToolchainError>()
             .expect("should return structured BloodToolchainError");
-        assert!(te.message.contains("0.0.26"), "{}", te.message);
+        assert!(te.message.contains("0.0.28"), "{}", te.message);
         assert!(te.message.contains("blood 0.0.21"), "{}", te.message);
         assert!(te.fix_hint.contains("BLOOD"), "{}", te.fix_hint);
         assert!(te.fix_hint.contains("BA_BLOOD_BIN"), "{}", te.fix_hint);
         assert!(te.fix_hint.contains("PATH"), "{}", te.fix_hint);
         assert!(
-            te.fix_hint.contains("blood-0.0.26"),
+            te.fix_hint.contains("blood-0.0.28"),
             "{}",
             te.fix_hint
         );

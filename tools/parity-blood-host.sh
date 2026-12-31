@@ -2,6 +2,8 @@
 # Head-to-head parity harness: pure-Blood (ba + ba-daemon + libba_ffi) vs Rust (ba + ba-daemon).
 # Pure bash + pure Blood (zero Python, zero JS, zero new JSON).
 # Supports Linux x86-64 and macOS arm64 (including bash 3.2).
+# Set RUST_BA and RUST_DAEMON to executables from an older Rust installation.
+# Build the Blood host with tools/build-blood-host.sh; set BA_TEAR_BIN_DIR if not using dist/blood-host/bin.
 
 set -u
 set -o pipefail
@@ -22,30 +24,42 @@ case "$OS" in
         ;;
 esac
 
-RUST_BA="${RUST_BA:-$ROOT/target/release/ba}"
-RUST_DAEMON="${RUST_DAEMON:-$ROOT/target/release/ba-daemon}"
-BLOOD_BA="${BLOOD_BA:-$ROOT/dist/blood-host/bin/ba}"
-BLOOD_DAEMON="${BLOOD_DAEMON:-$ROOT/dist/blood-host/bin/ba-daemon}"
-BLOOD_LIB="${BLOOD_LIB:-$ROOT/dist/blood-host/lib/libba_ffi.$LIB_EXT}"
+absolute_path() {
+    case "$1" in
+        /*) printf '%s\n' "$1" ;;
+        *) printf '%s/%s\n' "$PWD" "$1" ;;
+    esac
+}
+
+if [ -z "${RUST_BA:-}" ] || [ -z "${RUST_DAEMON:-}" ]; then
+    echo "ERROR: set RUST_BA and RUST_DAEMON to executables from an older Rust installation" >&2
+    exit 2
+fi
+RUST_BA=$(absolute_path "$RUST_BA")
+RUST_DAEMON=$(absolute_path "$RUST_DAEMON")
+HOST_BIN_DIR="${BA_TEAR_BIN_DIR:-$ROOT/dist/blood-host/bin}"
+BLOOD_BA=$(absolute_path "${BLOOD_BA:-$HOST_BIN_DIR/ba}")
+BLOOD_DAEMON=$(absolute_path "${BLOOD_DAEMON:-$HOST_BIN_DIR/ba-daemon}")
+BLOOD_LIB=$(absolute_path "${BLOOD_LIB:-$HOST_BIN_DIR/../lib/libba_ffi.$LIB_EXT}")
 BASE_COMMIT="${BASE_COMMIT:-13eff2ad}"
 WARM_COMPILE_MAX_MS="${WARM_COMPILE_MAX_MS:-0.5}"
 KEEP_TMP="${KEEP_TMP:-0}"
 
 detect_blood_bin() {
     if [ -n "${BLOOD_BIN:-}" ]; then
-        printf '%s\n' "$BLOOD_BIN"
+        absolute_path "$BLOOD_BIN"
         return 0
     fi
-    if [ "$OS" = "Linux" ] && [ -x "/home/kmdr/.local/share/blood-0.0.26/blood" ]; then
-        printf '%s\n' "/home/kmdr/.local/share/blood-0.0.26/blood"
+    if [ "$OS" = "Linux" ] && [ -x "/home/kmdr/.local/share/blood-0.0.28/blood" ]; then
+        printf '%s\n' "/home/kmdr/.local/share/blood-0.0.28/blood"
         return 0
     fi
-    if [ "$OS" = "Darwin" ] && [ -x "/Users/kmdr/.local/share/blood-0.0.26/blood" ]; then
-        printf '%s\n' "/Users/kmdr/.local/share/blood-0.0.26/blood"
+    if [ "$OS" = "Darwin" ] && [ -x "/Users/kmdr/.local/share/blood-0.0.28/blood" ]; then
+        printf '%s\n' "/Users/kmdr/.local/share/blood-0.0.28/blood"
         return 0
     fi
-    if [ -n "${HOME:-}" ] && [ -x "$HOME/.local/share/blood-0.0.26/blood" ]; then
-        printf '%s\n' "$HOME/.local/share/blood-0.0.26/blood"
+    if [ -n "${HOME:-}" ] && [ -x "$HOME/.local/share/blood-0.0.28/blood" ]; then
+        printf '%s\n' "$HOME/.local/share/blood-0.0.28/blood"
         return 0
     fi
     command -v blood 2>/dev/null || true
@@ -475,7 +489,6 @@ for sym in \
     ba_eng_proto \
     ba_eng_runtime \
     ba_eng_render_worker \
-    ba_farm_run \
     ba_cli_dispatch
 do
     if has_exported_sym "$BLOOD_LIB" "$sym"; then

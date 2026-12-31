@@ -15,6 +15,21 @@ use glam::Vec3;
 use serde_json::{Value, json};
 use std::{collections::HashMap, io::Read, sync::{LazyLock, Mutex}};
 
+pub use diag::Diagnostic as ShapeDiagnostic;
+
+/// Internal host throw payload; the JS adapter turns it into a TypeError.
+pub fn shape_exception(code: &str, message: String, fix_hint: Option<&str>) -> psychoscript::HostValue {
+    let mut fields = vec![
+        ("__baku_shape_error".into(), psychoscript::HostValue::Bool(true)),
+        ("code".into(), code.into()),
+        ("message".into(), message.into()),
+    ];
+    if let Some(hint) = fix_hint {
+        fields.push(("fix_hint".into(), hint.into()));
+    }
+    psychoscript::HostValue::Object(fields)
+}
+
 /// A mesh explicitly borrowed from the document for a shape operation.
 pub struct ShapeInput {
     pub name: String,
@@ -115,31 +130,31 @@ pub(crate) fn uv(g: &Mesh) -> Vec<[f32; 2]> {
 }
 
 fn png_size(root: Option<&std::path::Path>, rel: &str) -> Result<Value> {
-    let base = root.context("error[BA105]: pass --root DIR when loading decal/image textures")?;
+    let base = root.ok_or_else(|| diag::Diagnostic::new("BA105", "decal/image textures need a root directory | fix: pass --root DIR"))?;
     let path = if std::path::Path::new(rel).is_absolute() {
         std::path::PathBuf::from(rel)
     } else {
         base.join(rel)
     };
     let canon = path.canonicalize().with_context(|| {
-        format!("error[BA105]: image file not found: '{rel}' | help: verify the path is inside --root DIR")
+        diag::Diagnostic::new("BA105", format!("image file not found: '{rel}' | fix: verify the path is inside --root DIR"))
     })?;
     let base_canon = base.canonicalize()?;
     ensure!(
         canon.starts_with(&base_canon),
-        "error[BA105]: image path '{rel}' escapes --root directory"
+        diag::Diagnostic::new("BA105", format!("image path '{rel}' escapes --root directory | fix: use an image under that directory"))
     );
     let mut buf = [0u8; 24];
     std::fs::File::open(&canon)?
         .read_exact(&mut buf)
-        .with_context(|| format!("error[BA105]: '{rel}' is truncated or not a valid PNG image"))?;
+        .with_context(|| diag::Diagnostic::new("BA105", format!("'{rel}' is truncated or not a valid PNG image")))?;
     ensure!(
         &buf[..8] == b"\x89PNG\r\n\x1a\n" && &buf[12..16] == b"IHDR",
-        "error[BA105]: '{rel}' must be a standard PNG image with an IHDR header"
+        diag::Diagnostic::new("BA105", format!("'{rel}' must be a standard PNG image with an IHDR header"))
     );
     let w = u32::from_be_bytes([buf[16], buf[17], buf[18], buf[19]]);
     let h = u32::from_be_bytes([buf[20], buf[21], buf[22], buf[23]]);
-    ensure!(w > 0 && h > 0, "error[BA105]: '{rel}' has zero dimensions");
+    ensure!(w > 0 && h > 0, diag::Diagnostic::new("BA105", format!("'{rel}' has zero dimensions")));
     Ok(json!({"width": w, "height": h}))
 }
 
@@ -260,7 +275,7 @@ impl Arena {
     fn get(&self, id: &Value) -> Result<&Object> {
         id.as_u64()
             .and_then(|n| self.meshes.get(n as usize))
-            .context("error[BA301]: pass a Shape created in this script")
+            .with_context(|| diag::Diagnostic::new("BA301", "the shape is not available | fix: pass a Shape created in this script"))
     }
 
     fn push(&mut self, geometry: Mesh) -> Value {
@@ -364,7 +379,7 @@ impl Arena {
 
     pub(crate) fn call(&mut self, draft: &mut Draft, p: &Value) -> Result<Value> {
         self.used = true;
-        let kind = p["kind"].as_str().context("error[BA301]: missing shape op kind")?;
+        let kind = p["kind"].as_str().ok_or_else(|| diag::Diagnostic::new("BA301", "missing shape operation kind"))?;
         match kind {
             "bounds" => {
                 let mut lo = Vec3::splat(f32::INFINITY);
@@ -445,7 +460,7 @@ impl Arena {
                 return Ok(json!({"origin": origin.to_array(), "u": u.to_array(), "v": v.to_array(), "n": n.to_array(), "w": fw, "h": fh}));
             }
             "png_size" => {
-                let rel = p["path"].as_str().context("error[BA105]: decal path must be a string")?;
+                let rel = p["path"].as_str().ok_or_else(|| diag::Diagnostic::new("BA105", "decal path must be a string"))?;
                 return png_size(draft.root.as_deref(), rel);
             }
             "decal_quad" => {
@@ -459,7 +474,7 @@ impl Arena {
             }
             "commit" => {
                 let g = self.get(&p["id"])?.geometry.clone();
-                let name = p["name"].as_str().context("error[BA201]: supply a part name")?;
+                let name = p["name"].as_str().ok_or_else(|| diag::Diagnostic::new("BA201", "the part has no name | fix: supply a part name"))?;
                 let replace = p["replace"].as_bool().unwrap_or(false);
                 if replace
                     && let Some(existing) = draft.doc.meshes.iter_mut().find(|m| m.name == name)
@@ -530,7 +545,7 @@ impl Arena {
             _ => {}
         }
 
-        let a = p["args"].as_array().context("error[BA301]: missing args")?;
+        let a = p["args"].as_array().ok_or_else(|| diag::Diagnostic::new("BA301", "missing shape arguments"))?;
         let o = &p["opts"];
         let id = &p["id"];
 
@@ -571,7 +586,7 @@ impl Arena {
         }
         let result = match kind {
             "add" | "cut" | "intersect" => {
-                let other = target.as_ref().context("error[BA301]: pass another Shape as operand")?;
+                let other = target.as_ref().ok_or_else(|| diag::Diagnostic::new("BA301", "the operation has no other operand | fix: pass another Shape"))?;
                 let placed;
                 let b = if o.as_object().is_some_and(|m| m.is_empty()) {
                     other
@@ -593,7 +608,7 @@ impl Arena {
                 crate::boolean::combine(&base, b, kind)?
             }
             "join" => {
-                let others = a.first().and_then(Value::as_array).filter(|l| !l.is_empty()).context("error[BA301]: pass a nonempty array of shapes")?;
+                let others = a.first().and_then(Value::as_array).filter(|l| !l.is_empty()).ok_or_else(|| diag::Diagnostic::new("BA301", "there are no shapes to join | fix: pass a nonempty array of shapes"))?;
                 let mut owned = Vec::with_capacity(others.len());
                 for other in others {
                     owned.push(self.get(other)?.geometry.clone());
@@ -631,11 +646,14 @@ impl Arena {
                     })?
                 } else {
                     edges::apply_cached(&base, mask, width, segs, || base.local_bounds(), || base.index_topology().as_ref()).map_err(|e| {
-                        let msg = e.to_string().replace('\n', " ");
-                        if msg.contains("no ") || msg.contains("match") {
-                            diag::err("BA306", format!("{kind}('{mask}', {width}): {msg}"), Some(mask), "rbox/sphere/cushion edges are already rounded; adjust rbox() corner radii directly instead of calling bevel/fillet", None)
+                        if e.downcast_ref::<ShapeDiagnostic>().is_some_and(|diagnostic| &*diagnostic.code == "BA306") {
+                            let msg = e.to_string();
+                            let (why, hint) = msg.split_once(" | fix: ").unwrap_or((&msg, ""));
+                            let help = "rbox/sphere/cushion edges are already rounded; adjust rbox() corner radii directly instead of calling bevel/fillet";
+                            let advice = if hint.is_empty() { help.to_owned() } else { format!("{hint}; {help}") };
+                            diag::err("BA306", format!("{kind}('{mask}', {width}): {why}"), None, advice, None)
                         } else {
-                            anyhow::anyhow!(msg)
+                            e
                         }
                     })?
                 }

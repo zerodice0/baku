@@ -1,7 +1,7 @@
 //! Canonical BKU1 0xb0 farm watch payload (version 2).
 //!
 //! Field order and packed encoding match
-//! `crates/ba-farm/src/broker/telemetry.rs` byte for byte. Documentation for
+//! `blood/ba-farm/broker.blood` byte for byte. Documentation for
 //! the complete wire layout lives in `binary.rs`.
 use super::*;
 

@@ -1,0 +1,19 @@
+Package {
+    name: "ba_farm_test_link"
+    ffi: Ffi {
+        linux: Link {
+            libs: ["ba_iroh", "ba_ffi", "pthread", "dl", "m"]
+        }
+        macos: Link {
+            libs: ["ba_iroh", "ba_ffi", "objc", "pthread"]
+            frameworks: ["Security", "CoreFoundation", "SystemConfiguration", "Foundation"]
+            ld_flags: [
+                "-Wl,-rpath,@executable_path/../lib"
+                "-Wl,-rpath,@loader_path/../lib"
+            ]
+        }
+        windows: Link {
+            libs: ["ba_iroh", "ba_ffi.dll", "advapi32", "bcrypt", "crypt32", "iphlpapi", "kernel32", "ntdll", "ole32", "oleaut32", "propsys", "rpcrt4", "user32", "ws2_32", "userenv", "ncrypt", "mswsock", "shell32"]
+        }
+    }
+}

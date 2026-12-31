@@ -2,6 +2,6 @@ Package {
     name: "ba_bridge"
     version: "0.1.0"
     ffi: .Some { value: Ffi {
-        symbols: ["ba_eng_*", "ba_farm_run", "ba_cli_dispatch"]
+        symbols: ["ba_eng_*", "ba_cli_dispatch"]
     } }
 }

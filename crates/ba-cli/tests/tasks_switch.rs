@@ -237,7 +237,10 @@ fn switched_off_nothing_exists_and_nothing_is_written() {
         );
     }
     let names: Vec<&str> = on_tools.iter().filter_map(|t| t["name"].as_str()).collect();
-    assert_eq!(names, ["ba_run", "ba_call", "ba_guide", "ba_status"]);
+    assert_eq!(
+        names,
+        ["ba_run", "ba_call", "ba_guide", "ba_status", "task", "put", "wait", "status"]
+    );
 }
 
 #[test]

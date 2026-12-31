@@ -1,0 +1,19 @@
+Package {
+    name: "ba_farm"
+    version: "0.7.5"
+    caps: [.Fs, .Net, .Process, .Env, .Stdio, .Tty, .Clock, .Random, .Scheduler]
+    test_caps: [.Fs, .Net, .Process, .Env, .Stdio, .Tty, .Clock, .Random, .Scheduler]
+    deps: [
+        Dep { name: "ba_bridge", allow_ffi: true }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep { name: "tls.io", source: .Blood, caps: [.Fs, .Net] }
+    ]
+    test_deps: [Dep { name: "ba_farm_test_link", allow_ffi: true }]
+    ffi: Ffi {
+        symbols: ["ba_iroh_*", "ba_fos_*", "ba_eng_*", "ba_cli_dispatch"]
+        common: Link {
+            c_sources: ["farm_os.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra", "-Werror"]
+        }
+    }
+}

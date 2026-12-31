@@ -240,7 +240,7 @@ pub const WORKER_USAGE: &str = "Usage:
                                      read BAKU_JOIN_TOKEN or one bounded line from a private pipe
   ba [--session NAME] worker invite [--lifetime SECONDS]
                                      write one single-use cloud ticket to a private stdout pipe;
-                                     lifetime 1-86400 seconds (default 3600), redeem within 5 min;
+                                     lifetime seconds (0 = unbounded, default 0), redeem within 5 min;
                                      stderr shows the public id for render.sequence --invite or revoke
   ba [--session NAME] worker host <worker-id>
                                      authorize NAME (default: the selected session) on a worker;
@@ -698,7 +698,7 @@ pub fn parse_with_stdin(argv: &[String], stdin: &mut dyn std::io::Read) -> Resul
 /// The error for `flag`, not a global flag, given before the command name; `after` is the rest of
 /// the command line. A parameter of the command that follows is named as such, with the one place
 /// it goes: after the command name.
-fn misplaced_flag(flag: &str, after: &[String]) -> CliError {
+pub(crate) fn misplaced_flag(flag: &str, after: &[String]) -> CliError {
     let name = flag.trim_start_matches('-');
     let name = name.split_once('=').map_or(name, |(name, _)| name);
     // The command: the first word that names one (flag values, the misplaced one's included,
@@ -916,7 +916,7 @@ pub fn subcommand_help(command: &str, first: Option<&String>) -> Option<&'static
             "Authoring rules (enforced fail-closed with fix_hint):\n",
             "  1) Use ONE clean connected emitter (or a scenario preset) — NEVER stack overlapping spheres.\n",
             "  2) Every emitter must start strictly OUTSIDE solid colliders (never inside a wall).\n",
-            "Defaults: solve blood, 24 frames, 128^3, 200000 particles; bench blood, 100 frames.\n",
+            "Defaults: solve blood, 24 frames, 128^3, 4000000 particles; bench blood, 100 frames.\n",
             "Only solve and bench initialize the GPU; presets and help never touch the GPU.\n"
         ),
         "mcp" => concat!(

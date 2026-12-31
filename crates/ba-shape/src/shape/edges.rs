@@ -58,7 +58,7 @@ pub fn apply_cached<T: std::ops::Deref<Target = Connectivity>>(
             (b - a)
                 .cross(c - a)
                 .try_normalize()
-                .context("remove degenerate faces before rounding")?,
+                .context("the mesh has faces with no area, so its edges cannot be rounded | fix: remove those faces first")?,
         );
     }
     // A curved wall can meet either end cap. Detect shallow turns across
@@ -117,7 +117,7 @@ pub fn apply_cached<T: std::ops::Deref<Target = Connectivity>>(
         if choose {
             ensure!(
                 convex,
-                "concave crease: use 'convex', round the vertical profile, or fillet before combining solids"
+                "the mesh has an inward crease that a bevel cannot round | fix: bevel each part before joining them with a boolean"
             );
             selected.push((i, j));
         } else {
@@ -129,11 +129,11 @@ pub fn apply_cached<T: std::ops::Deref<Target = Connectivity>>(
     }
     ensure!(
         !open,
-        "round closed solids; use solidify on open surfaces first"
+        "the mesh is open, so its edges cannot be rounded | fix: call .solidify(...) before .bevel(...)"
     );
     ensure!(
         !selected.is_empty(),
-        "no matching sharp edges; try 'all' or a different mask"
+        super::diag::Diagnostic::new("BA306", "the mesh has no sharp edges to bevel | fix: leave the bevel out, or bevel before smoothing")
     );
     super::check_size(
         points.len() + selected.len() * (segs * 2 + 2),
@@ -172,13 +172,14 @@ pub fn apply_cached<T: std::ops::Deref<Target = Connectivity>>(
         selected
             .iter()
             .any(|&(i, j)| id(i) != id(next(j)) || id(next(i)) != id(j)),
-        "no separable edge fan; select a continuous rim or round the profile before extrusion"
+        super::diag::Diagnostic::new("BA306", "edges meet at a corner this bevel cannot round | fix: bevel the simpler part before combining it with others")
     );
     let initial_indices = out.indices.clone();
     if let Err(err) = retessellate(&mut out, &normals) {
         let safe = max_safe_bevel_width(&base_and_dir, &initial_indices, &normals, w);
         return Err(anyhow::anyhow!(
-            "{err} (requested width {width}, max safe width {safe})"
+            "{} (requested width {width}, max safe width {safe}) | fix: pass at most {safe}",
+            err.to_string().split(" | fix: ").next().unwrap_or_default()
         ));
     }
     let mut arcs = BTreeMap::new();
@@ -308,7 +309,7 @@ pub(super) fn retessellate(g: &mut Geometry, normals: &[DVec3]) -> Result<()> {
         });
         ensure!(
             bad.len() < before,
-            "reduce width to avoid crossing a neighboring edge"
+            "the bevel is so wide that it crosses a neighbouring edge | fix: use a smaller width"
         );
     }
     Ok(())
@@ -436,14 +437,14 @@ mod tests {
         let slab = unit_box(2.0, 2.0, 0.2);
         let err = apply(&slab, "all", 0.25, 2).unwrap_err().to_string();
         assert!(
-            err.contains("reduce width to avoid crossing a neighboring edge"),
+            err.contains("the bevel is so wide that it crosses a neighbouring edge"),
             "{err}"
         );
         assert!(err.contains("requested width 0.25"), "{err}");
         let marker = "max safe width ";
         let idx = err.find(marker).expect("missing max safe width");
         let rest = &err[idx + marker.len()..];
-        let num_str = rest.trim_end_matches(')');
+        let num_str = rest.split(')').next().expect("closing parenthesis");
         let safe: f32 = num_str.parse().expect("parseable max safe width");
         assert!(safe > 0.09 && safe < 0.1, "unexpected safe width {safe} in {err}");
         // Pasting the reported max safe width must succeed with zero clamping.

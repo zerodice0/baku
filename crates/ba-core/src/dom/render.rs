@@ -24,10 +24,12 @@ pub fn active_render_view(scene: Option<ba_blend::Value<'_>>) -> Option<&str> {
 }
 
 use crate::{
+    blend_bridge::BlendSidecar,
     bmesh::{Corner, Face, Mesh},
     cycles_live::{LiveConfig, LiveFrame, LiveRenderer},
     preview_raster::{self, Camera, Projection},
     schema_oracle,
+    shader_limits::Ledger,
 };
 pub mod freestyle;
 mod operator_state;
@@ -47,6 +49,27 @@ use std::{
     },
     time::{Duration, Instant},
 };
+
+#[derive(Default)]
+pub(super) struct ShaderLimits {
+    ledger: Ledger,
+    warnings: Vec<String>,
+}
+
+impl ShaderLimits {
+    fn record(
+        &mut self,
+        names: impl FnOnce() -> HashMap<ba_scene_graph::Id, String>,
+        observe: impl FnOnce(&mut Ledger),
+    ) {
+        observe(&mut self.ledger);
+        for warning in self.ledger.take_warnings(names) {
+            if !self.warnings.contains(&warning) {
+                self.warnings.push(warning);
+            }
+        }
+    }
+}
 
 /// A Blender flag and the pass it registers with Cycles.
 pub struct LayerPass {
@@ -1313,7 +1336,7 @@ impl NativeEngine {
     #[allow(clippy::too_many_arguments)]
     fn render_cycles_inner<F, P, O>(
         &mut self,
-        snapshot: Arc<Snapshot>,
+        snapshot: &Arc<Snapshot>,
         config: LiveConfig,
         timeout: Duration,
         started: Instant,
@@ -1324,7 +1347,7 @@ impl NativeEngine {
     where
         F: FnMut() -> bool,
         P: FnMut(&LiveFrame),
-        O: FnOnce(&mut Self) -> Result<()>,
+        O: FnOnce(&mut Self) -> Result<Option<Arc<BlendSidecar>>>,
     {
         if !self.gpu && !config.device.eq_ignore_ascii_case("CPU") {
             return Err(ShimError::invalid(
@@ -1343,14 +1366,14 @@ impl NativeEngine {
             self.renderer = Some(LiveRenderer::start_idle(&self.store, config.clone())?);
         }
         let request_id = self.renderer.as_ref().unwrap().submit_render_with_linear(
-            snapshot,
+            Arc::clone(snapshot),
             config.width,
             config.height,
             config.samples.clone(),
             config.denoise,
             config.need_linear,
         )?;
-        while_rendering(self)?;
+        let rendered_names = while_rendering(self)?;
         let cancel = self.cancel_token();
         let start = cancel.counter();
         let observer = WORKER_OBSERVER.get();
@@ -1387,7 +1410,18 @@ impl NativeEngine {
             }
         };
         match result {
-            Ok(frame) => Ok(frame),
+            Ok(frame) => {
+                if let Some(live) = &self.renderer {
+                    self.shader_limits().record(
+                        || match rendered_names {
+                            Some(source) => source.material_names().collect(),
+                            None => self.material_names(),
+                        },
+                        |ledger| ledger.observe(live, snapshot),
+                    );
+                }
+                Ok(frame)
+            }
             Err(error) => {
                 let cancelled_error = error.message == "The render was cancelled";
                 if self.renderer.as_ref().is_some_and(LiveRenderer::is_closed) || !cancelled_error {
@@ -1406,7 +1440,7 @@ impl NativeEngine {
     ) -> Result<LiveFrame> {
         let started = Instant::now();
         let snapshot = self.snapshot();
-        self.render_cycles_inner(snapshot, config, timeout, started, || false, progress, |_| Ok(()))
+        self.render_cycles_inner(&snapshot, config, timeout, started, || false, progress, |_| Ok(None))
     }
     /// Convenience wrapper around [`NativeEngine::render_cycles`] returning
     /// encoded output metadata and pixels.
@@ -1483,7 +1517,7 @@ impl NativeEngine {
         let world = self.value(self.active_scene()?)?.follow("world");
         let world_lightgroup = world.and_then(|v| v.follow("lightgroup")).map_or("", |v| v.string("name"));
         let mist = world.map(|v| [v.float("miststa"), v.float("mistdist"), v.int("mistype") as f32]);
-        let exr = crate::cycles_live::render_passes_v1(
+        let (exr, stderr) = crate::cycles_live::render_passes_v1(
             &built,
             config,
             &json!({
@@ -1502,10 +1536,42 @@ impl NativeEngine {
                 move || start != token.counter() || cancelled()
             },
         )?;
+        self.shader_limits().record(
+            || self.material_names(),
+            |ledger| ledger.observe_stderr(&stderr, &built, &config.binary),
+        );
         Ok(CyclesPassFrame {
             exr, frame: snapshot.root_record().frame, revision: snapshot.revision(),
             samples, elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
         })
+    }
+
+    fn shader_limits(&self) -> std::sync::MutexGuard<'_, ShaderLimits> {
+        self.shader_limits.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Warnings for materials over a fixed Cycles shader limit in the renders since the last
+    /// call (see [`crate::shader_limits`]).
+    pub fn take_shader_limit_warnings(&self) -> Vec<String> {
+        std::mem::take(&mut self.shader_limits().warnings)
+    }
+
+    /// The same for the current scene when another machine renders it.
+    pub fn remote_shader_limit_warnings(&self, worker: &Path) -> Vec<String> {
+        let snapshot = self.snapshot();
+        let mut limits = self.shader_limits();
+        limits.record(|| self.material_names(), |ledger| ledger.check(&snapshot, worker));
+        std::mem::take(&mut limits.warnings)
+    }
+
+    fn material_name_sidecar(&self) -> &Arc<BlendSidecar> {
+        let doc = self.doc.evaluation().unwrap_or(&self.doc);
+        doc.evaluated.as_ref().unwrap_or(&doc.file)
+    }
+
+    /// Material names by their ID in [`Self::snapshot`].
+    pub fn material_names(&self) -> HashMap<ba_scene_graph::Id, String> {
+        self.material_name_sidecar().material_names().collect()
     }
 
     /// Like [`Self::render_cycles_output`], also polling `cancelled` on each wait slice.
@@ -1519,13 +1585,13 @@ impl NativeEngine {
         let started = Instant::now();
         let snapshot = self.snapshot();
         let frame = self.render_cycles_inner(
-            Arc::clone(&snapshot),
+            &snapshot,
             config,
             timeout,
             started,
             cancelled,
             progress,
-            |_| Ok(()),
+            |_| Ok(None),
         )?;
         let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
         Ok(RenderOutput::from_live(frame, &snapshot, elapsed_ms))
@@ -1545,13 +1611,18 @@ impl NativeEngine {
     ) -> Result<RenderOutput> {
         let started = Instant::now();
         let frame = self.render_cycles_inner(
-            Arc::clone(&snapshot),
+            &snapshot,
             config,
             timeout,
             started,
             cancelled,
             progress,
-            while_rendering,
+            |engine| {
+                // The next frame may change which material a name refers to.
+                let names = Arc::clone(engine.material_name_sidecar());
+                while_rendering(engine)?;
+                Ok(Some(names))
+            },
         )?;
         let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
         Ok(RenderOutput::from_live(frame, &snapshot, elapsed_ms))

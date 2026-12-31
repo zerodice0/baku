@@ -617,6 +617,16 @@ impl Rig {
         Self::read_resolved(file, name, meshes, Ok)
     }
 
+    /// Bind specific materialized objects. A library reference and its local override can
+    /// share a name; modifier and parenting links identify their operands by address.
+    pub fn read_objects(file: &Blend<'_>, armature: u64, meshes: &[u64]) -> Result<Self> {
+        let object = |old| {
+            file.get(old).filter(|value| value.ty() == "Object")
+                .with_context(|| format!("missing object {old:#x}"))
+        };
+        Self::bind_resolved(file, object(armature)?, meshes.iter().copied().map(object), &Ok, true, None)
+    }
+
     /// Resolve a root object's file and follow its data links. `files` must be
     /// indexed by the graph's `FileId`s. A local override owns the pose and
     /// animation; its linked armature can live in a different library.
@@ -698,7 +708,8 @@ impl Rig {
         meshes: &[&str],
         resolve: impl Fn(Value<'a>) -> Result<Value<'a>>,
     ) -> Result<Self> {
-        Self::bind_resolved(file, name, meshes, &resolve, true, None)
+        let lookup = |name| Self::named_object(file, name).and_then(&resolve);
+        Self::bind_resolved(file, lookup(name)?, meshes.iter().copied().map(lookup), &resolve, true, None)
     }
 
     /// Refresh authored transforms when only pose channels changed since this binding.
@@ -714,33 +725,34 @@ impl Rig {
     /// Call only after checking that the armature data, the mesh data and everything
     /// but the transform of the mesh objects are unchanged.
     pub fn refresh_pose_binding(&mut self, file: &Blend<'_>, name: &str, meshes: &[&str]) -> Result<()> {
-        let next = Self::bind_resolved(file, name, meshes, &Ok, true, Some(self))?;
+        let lookup = |name| Self::named_object(file, name);
+        let next = Self::bind_resolved(
+            file, lookup(name)?, meshes.iter().copied().map(lookup), &Ok, true, Some(self),
+        )?;
         *self = next;
         Ok(())
     }
 
+    fn named_object<'a>(file: &'a Blend<'a>, name: &str) -> Result<Value<'a>> {
+        file.ids("OB")
+            .find(|o| o.id_name() == name)
+            .or_else(|| {
+                file.linked_ids()
+                    .find(|id| id.code == "OB" && id.name == name)
+                    .and_then(|id| file.get(id.old))
+            })
+            .with_context(|| format!("missing object {name}"))
+    }
+
     fn bind_resolved<'a>(
         file: &'a Blend<'a>,
-        name: &str,
-        meshes: &[&str],
+        owner: Value<'a>,
+        meshes: impl ExactSizeIterator<Item = Result<Value<'a>>>,
         resolve: &impl Fn(Value<'a>) -> Result<Value<'a>>,
         allow_external: bool,
         previous: Option<&mut Self>,
     ) -> Result<Self> {
-        let lookup = |name: &str| {
-            let raw = file
-                .ids("OB")
-                .find(|o| o.id_name() == name)
-                .or_else(|| {
-                    file.linked_ids()
-                        .find(|id| id.code == "OB" && id.name == name)
-                        .and_then(|id| file.get(id.old))
-                })
-                .with_context(|| format!("missing object {name}"))?;
-            resolve(raw)
-        };
         let mut scope = Scope::default();
-        let owner = lookup(name)?;
         let id = scope.id(owner);
         let data = resolve(owner.follow("data").context("missing armature ID")?)?;
         let armature = data
@@ -917,17 +929,18 @@ impl Rig {
         if let Some(old) = &previous {
             ensure!(old.skins.len() == meshes.len(), "changed skin count");
         }
-        for (i, &mesh) in meshes.iter().enumerate() {
-            let obj = lookup(mesh)?;
+        for (i, obj) in meshes.enumerate() {
+            let obj = obj?;
+            let name = obj.id_name();
             required.push(obj);
             if let Some(old) = &previous {
-                ensure!(old.skins[i].name == mesh && obj.follow("data").is_some_and(|m| m.ptr("key") == 0),
+                ensure!(old.skins[i].name == name && obj.follow("data").is_some_and(|m| m.ptr("key") == 0),
                     "changed or animated shape-key binding");
                 retained.push(scope.id(obj));
             } else {
                 skins.push(
                     Skin::read(obj, &mut scope, id, &pose, resolve)
-                        .with_context(|| format!("binding {mesh}"))?,
+                        .with_context(|| format!("binding {name}"))?,
                 );
             }
         }

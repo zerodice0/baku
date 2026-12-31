@@ -294,5 +294,5 @@ Run the full-scale acceptance fixtures in release on a real GPU:
 ```sh
 cargo test --locked --release -p ba-fluid-gpu --test v3 -- --include-ignored --test-threads=1 --nocapture
 cargo test --locked --manifest-path tear/Cargo.toml --test mbt_fluid_gpu --test pbt_fluid_gpu
-cargo test --locked -p ba-daemon --test fluid_sequence -- --ignored --test-threads=1
+cargo test --locked -p ba-cli --test fluid_sequence -- --ignored --test-threads=1
 ```

@@ -23,7 +23,7 @@ pub const TOOL_GUIDE: &str = "ba_guide";
 pub const TOOL_STATUS: &str = "ba_status";
 pub const TOOL_NAMES: [&str; 4] = [TOOL_RUN, TOOL_CALL, TOOL_GUIDE, TOOL_STATUS];
 
-pub const COMPACT_INSTRUCTIONS: &str = "Baku 3D MCP (4 tools, native ba-core). Start with ba_guide({topic:'shape'|'shaders'|'rig'|'scene'|'qa'}). Use ba_run({code,in,render,views:'four_angles'|'orbit'|'ortho3',device:'GPU'}) to import (.blend/.glb/.obj/.stl), build, run native GPU cloth/fluid/rigid, QA, and render (attaches PNG). Use ba_call({command,params,args}) for QA/diff/lint (render.contact_sheet, image.diff, image.stats, scene.lint, scene.overlaps, scene.validate, scene.inspect, spatial.clearance, spatial.section, mesh.compare, mesh.inspect, snapshot.save/diff/restore, camera.fit/project) plus asset/fluid/cloth/rigid/softbody/bake/texture/edit/farm/ext/session. Use ba_status for status/sessions/gpu/jobs/wait/cancel/image/ls/read.";
+pub const COMPACT_INSTRUCTIONS: &str = "Baku 3D MCP (4 tools, native ba-core). Start with ba_guide({topic:'shape'|'shaders'|'rig'|'scene'|'lookdev'|'qa'}). Use ba_run({code,in,render,views:'four_angles'|'orbit'|'ortho3',device:'GPU'}) to import (.blend/.glb/.obj/.stl), build, run native GPU cloth/fluid/rigid, QA, and render (attaches PNG). Use ba_call({command,params,args}) for QA/diff/lint (render.contact_sheet, image.diff, image.stats, scene.lint, scene.overlaps, scene.validate, scene.inspect, spatial.clearance, spatial.section, mesh.compare, mesh.inspect, snapshot.save/diff/restore, camera.fit/project) plus asset/fluid/cloth/rigid/softbody/bake/texture/edit/farm/ext/session. Use ba_status for status/sessions/gpu/jobs/wait/cancel/image/ls/read.";
 
 #[derive(Debug, Clone)]
 pub struct CliOutput {
@@ -190,7 +190,7 @@ pub fn definitions() -> Vec<Value> {
     vec![
         json!({
             "name": TOOL_RUN,
-            "description": "Run native JS (ba.shape) or Blood 0.0.26 (code or path); inline QA and optional PNG.",
+            "description": "Run native JS (ba.shape) or Blood 0.0.28 (code or path); inline QA JSON and optional attached PNG.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -238,7 +238,7 @@ pub fn definitions() -> Vec<Value> {
         }),
         json!({
             "name": TOOL_GUIDE,
-            "description": "Tiered docs and command discovery (shape, materials, scene, qa, run, commands, errors, search, describe).",
+            "description": "Tiered docs and command discovery (shape, materials, scene, lookdev, qa, run, commands, errors, search, describe).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -261,7 +261,7 @@ pub fn definitions() -> Vec<Value> {
                     "job_id": {"type": "string"},
                     "path": {"type": "string"},
                     "root": {"type": "string"},
-                    "timeout_ms": {"type": "integer", "minimum": 1}
+                    "timeout_ms": {"type": "integer", "minimum": 0}
                 }
             }
         }),
@@ -788,7 +788,7 @@ fn handle_guide(args: &Value, exec: &CliExec) -> Value {
             let hits: Vec<&str> = g.stdout.lines().filter(|l| l.to_ascii_lowercase().contains(&ql)).take(32).collect();
             if !hits.is_empty() {
                 out_text.push_str("
---- ba.shape guide matches (call ba_guide with topic: shape|materials|shaders|rig|scene|qa|run) ---
+--- ba.shape guide matches (call ba_guide with topic: shape|materials|shaders|rig|scene|lookdev|qa|run) ---
 ");
                 out_text.push_str(&hits.join("
 "));
@@ -914,9 +914,9 @@ fn handle_status(
                     cli.push(if action == "wait" { "job.wait" } else { "job.cancel" }.into());
                     let mut p = json!({"job_id": jid});
                     if action == "wait"
-                        && let Some(ms) = args.get("timeout_ms").and_then(Value::as_u64)
+                        && let Some(ms) = args.get("timeout_ms").filter(|v| !v.is_null())
                     {
-                        p["timeout_s"] = json!(ms as f64 / 1000.0);
+                        p["timeout_ms"] = ms.clone();
                     }
                     cli.push("--json".into());
                     cli.push(p.to_string());

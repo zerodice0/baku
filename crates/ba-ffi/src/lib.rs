@@ -12,7 +12,7 @@ mod dynamics;
 mod engine;
 mod eval;
 pub mod ext;
-pub mod farm;
+mod failure_site;
 mod film;
 mod garment;
 mod fluid;
@@ -53,7 +53,7 @@ pub use cloth_raw::*;
 pub use dynamics::*;
 pub use engine::*;
 pub use ext::*;
-pub use farm::*;
+pub use failure_site::{FailureSite, last_failure_site};
 pub use film::*;
 pub use garment::*;
 pub use fluid::*;
@@ -95,7 +95,7 @@ use std::{
     fs,
     panic::{AssertUnwindSafe, catch_unwind},
     process::Command,
-    ptr::NonNull,
+    ptr::{self, NonNull},
     sync::{
         Arc, LazyLock, Mutex,
         atomic::{AtomicU64, Ordering},
@@ -123,7 +123,73 @@ fn engine(e: impl std::fmt::Display) -> Failure {
     (BaStatus::Engine, format!("{e:#}"))
 }
 fn io(e: std::io::Error) -> Failure {
-    (BaStatus::Io, e.to_string())
+    (BaStatus::Io, io_text(&e))
+}
+/// The reason without the platform's error number.
+fn io_text(e: &std::io::Error) -> String {
+    let text = e.to_string();
+    match text.rfind(" (os error ") {
+        Some(end) => text[..end].to_owned(),
+        None => text,
+    }
+}
+/// An I/O failure on `path`, naming the file that was tried.
+pub(crate) fn io_at(path: impl AsRef<std::path::Path>) -> impl FnOnce(std::io::Error) -> Failure {
+    move |e| {
+        let path = path.as_ref().display();
+        if e.kind() != std::io::ErrorKind::NotFound {
+            return (BaStatus::Io, format!("cannot use '{path}': {}", io_text(&e)));
+        }
+        let base = BASE_DIR
+            .try_with(|dir| dir.borrow().as_ref().map(|dir| dir.display().to_string()))
+            .ok()
+            .flatten();
+        let start = base.map_or_else(|| "the working directory".to_owned(), |dir| format!("'{dir}'"));
+        (
+            BaStatus::Io,
+            format!("'{path}' does not exist | fix: pass an existing file; relative paths start at {start}"),
+        )
+    }
+}
+/// A lookup by name that found nothing: the closest names that exist, or all of a short list.
+pub(crate) fn unknown_name(kind: &str, name: &str, names: &[String]) -> Failure {
+    if names.is_empty() {
+        return invalid(&format!("no {kind} is named \"{name}\"; the scene has no {kind} yet | fix: create it before this call, or load the file that has it first (`ba run --in FILE` or `session.open`)"));
+    }
+    let all: Vec<&str> = names.iter().map(String::as_str).collect();
+    let close = ba_shape::shape::diag::nearest(name, &all, 3);
+    let quoted = |names: &[&str]| {
+        names.iter().map(|name| format!("\"{name}\"")).collect::<Vec<_>>().join(", ")
+    };
+    if !close.is_empty() {
+        return invalid(&format!(
+            "no {kind} is named \"{name}\"; similar names: {} | fix: use the exact name, or create \"{name}\" before this call",
+            quoted(&close)
+        ));
+    }
+    let rest = if all.len() > 12 { format!(" and {} more", all.len() - 12) } else { String::new() };
+    invalid(&format!(
+        "no {kind} is named \"{name}\"; the scene has {}{rest} | fix: use one of these names, or create \"{name}\" before this call",
+        quoted(&all[..all.len().min(12)])
+    ))
+}
+/// Reject `value` unless it lies in `low..=high`.
+pub(crate) fn within(what: &str, value: f32, low: f32, high: f32) -> Result {
+    if (low..=high).contains(&value) {
+        return Ok(());
+    }
+    Err(invalid(&if high == f32::MAX {
+        format!("{what} is {value} | fix: pass {low} or more")
+    } else {
+        format!("{what} is {value} | fix: pass {low} to {high}")
+    }))
+}
+/// Reject `value` unless it is above 0.
+pub(crate) fn above_zero(what: &str, value: f32) -> Result {
+    if value.is_finite() && value > 0. {
+        return Ok(());
+    }
+    Err(invalid(&format!("{what} is {value} | fix: pass a number above 0")))
 }
 
 thread_local! {
@@ -174,7 +240,7 @@ pub(crate) fn parse_preview_device(raw: &str) -> Result<ba_core::preview_raster:
         }
         "GPU" | "OPTIX" | "METAL" | "CUDA" | "HIP" | "ONEAPI" => Ok(Device::Gpu),
         _ => Err(invalid(&format!(
-            "invalid device {raw:?} (expected CPU, AUTO, GPU, OPTIX, METAL, CUDA, HIP, or ONEAPI)"
+            "device {raw:?} does not exist | fix: pass \"CPU\", \"GPU\", \"AUTO\", \"OPTIX\", \"CUDA\", \"HIP\", \"METAL\" or \"ONEAPI\""
         ))),
     }
 }
@@ -238,8 +304,23 @@ pub(crate) fn preview_rgba_to_linear(rgba: &[u8]) -> Vec<[f32; 4]> {
 }
 
 pub(crate) fn set_thread_error(msg: &str) {
+    if !msg.is_empty() {
+        failure_site::record(msg);
+    }
+    store_error_text(msg);
+}
+
+fn store_error_text(msg: &str) {
     let text = CString::new(msg.replace('\0', "\\0")).unwrap_or_default();
     let _ = ERROR.try_with(|e| e.replace(text));
+}
+
+pub(crate) fn panic_text(payload: &(dyn std::any::Any + Send)) -> &str {
+    payload
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| payload.downcast_ref::<&str>().copied())
+        .unwrap_or("no message")
 }
 
 pub(crate) fn boundary(f: impl FnOnce() -> Result) -> BaStatus {
@@ -256,7 +337,7 @@ pub(crate) fn boundary(f: impl FnOnce() -> Result) -> BaStatus {
         Err(payload) => {
             // A user-supplied panic payload can itself panic on drop.
             if let Err(nested) = catch_unwind(AssertUnwindSafe(|| {
-                let _ = ERROR.try_with(|e| e.replace(c"engine panic".to_owned()));
+                set_thread_error(&format!("engine panic: {}", panic_text(payload.as_ref())));
                 drop(payload);
             })) {
                 std::mem::forget(nested);
@@ -299,7 +380,8 @@ pub unsafe extern "C" fn ba_set_last_error(msg: *const u8, len: usize) {
             .collect();
         let trimmed = cleaned.trim();
         if !trimmed.is_empty() {
-            set_thread_error(trimmed);
+            failure_site::record_raised(trimmed);
+            store_error_text(trimmed);
         }
     });
 }
@@ -342,6 +424,54 @@ fn remove<T>(table: &Table<T>, id: u64) -> Result {
     Ok(())
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct BaBytes {
+    pub data: *mut u8,
+    pub len: usize,
+    pub capacity: usize,
+}
+
+impl Default for BaBytes {
+    fn default() -> Self {
+        Self {
+            data: ptr::null_mut(),
+            len: 0,
+            capacity: 0,
+        }
+    }
+}
+
+/// # Safety
+/// `bytes` must point to a writable, aligned `BaBytes` initialized to zero or returned by Baku.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ba_bytes_free(bytes: *mut BaBytes) -> BaStatus {
+    boundary(|| {
+        let slot = pointer(bytes)?;
+        let current = unsafe { slot.read() };
+        if current.data.is_null() {
+            if current.len != 0 || current.capacity != 0 {
+                return Err(invalid("corrupt null BaBytes length or capacity"));
+            }
+            return Ok(());
+        }
+        if current.capacity == 0
+            || current.len > current.capacity
+            || current.capacity > isize::MAX as usize
+        {
+            return Err(invalid("invalid BaBytes capacity"));
+        }
+        unsafe {
+            slot.write(BaBytes::default());
+            drop(Box::from_raw(ptr::slice_from_raw_parts_mut(
+                current.data,
+                current.capacity,
+            )));
+        }
+        Ok(())
+    })
+}
+
 fn pointer<T>(p: *mut T) -> Result<NonNull<T>> {
     if !p.is_aligned() {
         return Err(invalid("misaligned pointer"));
@@ -375,7 +505,7 @@ pub(crate) unsafe fn raw_cstr(p: *const c_char) -> Result<String> {
 unsafe fn text(p: *const c_char) -> Result<String> {
     let s = unsafe { raw_cstr(p)? };
     if s.is_empty() {
-        return Err(invalid("empty string"));
+        return Err(invalid("a required text argument is empty | fix: pass a non-empty name or path"));
     }
     Ok(s)
 }
@@ -1134,7 +1264,7 @@ mod tests {
     #[test]
     fn panic_stays_inside_boundary() {
         assert_eq!(boundary(|| panic!("test unwind")), BaStatus::Panic);
-        assert_eq!(unsafe { CStr::from_ptr(ba_last_error()) }, c"engine panic");
+        assert_eq!(unsafe { CStr::from_ptr(ba_last_error()) }, c"engine panic: test unwind");
         assert_eq!(boundary(|| Ok(())), BaStatus::Ok);
         assert_eq!(unsafe { CStr::from_ptr(ba_last_error()) }, c"");
     }

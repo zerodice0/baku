@@ -14,7 +14,13 @@ pub fn resident_override_hierarchy(
     let same_library = |index: usize| id_value(file, &file.blocks()[index])
         .is_some_and(|id| id.ptr("lib") == library && file.blocks()[index].code != *b"ID\0\0");
     plan.source_path = path;
-    plan.collect_from(&[root], library, |block| block.code != *b"LI\0\0")?;
+    let roots = if !standalone && file.blocks()[root].code == *b"OB\0\0" {
+        super::object_hierarchy(file, [reference], |object| object.ptr("id.lib") == library)
+            .into_iter().map(|address| plan.id(address)).collect::<Result<Vec<_>>>()?
+    } else {
+        vec![root]
+    };
+    plan.collect_from(&roots, library, |block| block.code != *b"LI\0\0")?;
     let owners: Vec<_> = plan.owners.keys().copied().filter(|&index| same_library(index)).collect();
     let mut selected = HashSet::from([root]);
     let mut dependents = HashMap::<usize, Vec<usize>>::new();

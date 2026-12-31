@@ -3,9 +3,8 @@
 //! - [`eligible`] / [`eligible_in_root`] / [`preflight_home`]: determine whether
 //!   the live native scene can be exported to farm workers without leaking
 //!   sensitive host paths or relying on unsealed local state.
-//! - [`seal`] / [`seal_detailed`]: take an exact, uncompressed copy of the
-//!   scene (`NativeEngine::file_save_exact`), verify its semantic digest, and
-//!   append any staged linked/external assets mapped into safe relative slots.
+//! - [`seal`] / [`seal_detailed`]: serialize the authored scene, verify its
+//!   semantic digest, and append staged linked/external assets under safe slots.
 #![cfg(feature = "farm")]
 
 use crate::render_inputs::{library_chain, record_path};
@@ -13,6 +12,7 @@ use ba_blend::{Blend, Value as Record};
 use ba_core::dom::drivers::driver_expression_is_simple;
 use ba_core::dom::{Kind, NativeEngine};
 use std::collections::{BTreeSet, HashSet};
+use std::io::{BufWriter, Write};
 use std::path::{Component, Path, PathBuf};
 
 pub mod fluids;
@@ -1164,11 +1164,15 @@ pub fn seal_detailed(
     scratch: &Path,
 ) -> Result<memmap2::Mmap, ExportError> {
     let plan = linked::Plan::capture(engine, &[])?;
-    let bytes = exact(engine, scratch).map_err(ExportError::reason)?;
+    let bytes = exact(engine, scratch, plan.has_libraries()).map_err(ExportError::reason)?;
     plan.seal(bytes, scratch)
 }
 
-fn exact(engine: &NativeEngine, scratch: &Path) -> Result<memmap2::Mmap, &'static str> {
+fn exact(
+    engine: &NativeEngine,
+    scratch: &Path,
+    linked_references: bool,
+) -> Result<memmap2::Mmap, &'static str> {
     if !scratch.is_absolute() || scratch.file_name().is_none() {
         return Err(LOCAL_ONLY);
     }
@@ -1176,9 +1180,19 @@ fn exact(engine: &NativeEngine, scratch: &Path) -> Result<memmap2::Mmap, &'stati
     let dir = tempfile::tempdir_in(scratch).map_err(|_| "export_open_failed")?;
     let path = dir.path().join(SEAL_NAME);
     let staged = (|| {
-        let written = engine
-            .file_save_exact(&path)
-            .map_err(|_| "exact_save_failed")?;
+        let written = if linked_references {
+            // The worker resolves these references from the verified library
+            // entries below. Don't also serialize the loaded library cache.
+            let file = std::fs::File::create(&path).map_err(|_| "export_open_failed")?;
+            let mut out = BufWriter::new(file);
+            let doc = engine.document_for_save().map_err(|_| "exact_save_failed")?;
+            ba_blend::linked::write_library_references(doc, &mut out, ba_blend::Compression::Raw)
+                .map_err(|_| "exact_save_failed")?;
+            out.flush().map_err(|_| "exact_save_failed")?;
+            out.get_ref().metadata().map_err(|_| "export_open_failed")?.len()
+        } else {
+            engine.file_save_exact(&path).map_err(|_| "exact_save_failed")?
+        };
         export_size(written)?;
         let file = std::fs::File::open(&path).map_err(|_| "export_open_failed")?;
         // SAFETY: the actor exclusively owns this private exact save. The

@@ -102,6 +102,24 @@ enum Leaf {
     DataProperty { name: String, rest: Vec<Step> },
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MaterialSlotField {
+    Link,
+    Material,
+}
+
+/// Material slots are RNA proxy records, not ID datablocks; override paths
+/// address their indexed fields rather than fields on the referenced material.
+fn indexed_material_slot_field(path: &str) -> Option<(usize, MaterialSlotField)> {
+    let (index, field) = path.strip_prefix("material_slots[")?.split_once("].")?;
+    let field = match field {
+        "link" => MaterialSlotField::Link,
+        "material" => MaterialSlotField::Material,
+        _ => return None,
+    };
+    Some((index.parse().ok()?, field))
+}
+
 #[derive(Clone, Copy, Debug)]
 enum TargetCheck {
     Kinds(&'static [Kind]),
@@ -1795,6 +1813,11 @@ impl NativeEngine {
     }
 
     pub fn operator_path_get(&self, handle: Handle, path: &str) -> Result<Json> {
+        if let Some((index, MaterialSlotField::Link)) = indexed_material_slot_field(path)
+            && self.kind(handle)? == Kind::Object
+        {
+            return Ok(json!(self.material_slot_link(handle, index)?));
+        }
         match self.operator_leaf(handle, path)? {
             Leaf::Property { handle, steps } => self.paths_get_property_json(handle, &steps),
             _ => Err(ShimError::unsupported(format!("'{path}' is not a scalar or array RNA property"))),
@@ -1802,6 +1825,13 @@ impl NativeEngine {
     }
 
     pub fn operator_path_set(&mut self, handle: Handle, path: &str, value: Json) -> Result<bool> {
+        if let Some((index, MaterialSlotField::Link)) = indexed_material_slot_field(path)
+            && self.kind(handle)? == Kind::Object
+        {
+            let link = value.as_str().ok_or_else(|| ShimError::value("MaterialSlot.link expects an enum string"))?;
+            self.set_material_slot_link(handle, index, link)?;
+            return Ok(true);
+        }
         match self.operator_leaf(handle, path)? {
             Leaf::Property { handle, steps } => {
                 self.paths_set_property_json(handle, &steps, value)?;
@@ -1811,12 +1841,31 @@ impl NativeEngine {
         }
     }
 
+    fn material_pointer_slot(&self, handle: Handle, path: &str) -> Result<Option<usize>> {
+        let index = match (path, indexed_material_slot_field(path)) {
+            ("active_material", _) => None,
+            (_, Some((index, MaterialSlotField::Material))) => Some(index),
+            _ => return Ok(None),
+        };
+        let object = self.value(handle)?;
+        Ok((object.ty() == "Object").then(|| index.unwrap_or_else(|| object.int("actcol").max(1) as usize - 1)))
+    }
+
     pub fn operator_path_pointer(&self, handle: Handle, path: &str) -> Result<Option<Handle>> {
+        if let Some(index) = self.material_pointer_slot(handle, path)? {
+            let slot = self.material_slots(handle)?.get(index).copied();
+            return if path == "active_material" { Ok(slot.flatten()) } else {
+                slot.ok_or_else(|| ShimError::range(format!("material slot index {index} out of range")))
+            };
+        }
         let Leaf::Pointer { handle, key } = self.operator_leaf(handle,path)? else { return Ok(None); };
         self.ptr(handle,&key)
     }
 
     pub(super) fn operator_path_rebind(&mut self, handle: Handle, path: &str, target: Handle) -> Result<()> {
+        if let Some(index) = self.material_pointer_slot(handle, path)? {
+            return self.set_material_slot(handle, index, Some(target));
+        }
         let Leaf::Pointer { handle, key } = self.operator_leaf(handle,path)? else {
             return Err(ShimError::value(format!("'{path}' is not an ID pointer")));
         };
@@ -1826,7 +1875,8 @@ impl NativeEngine {
     }
 
     pub fn operator_path_is_pointer(&self, handle: Handle, path: &str) -> bool {
-        matches!(self.operator_leaf(handle,path),Ok(Leaf::Pointer {..}))
+        self.material_pointer_slot(handle, path).is_ok_and(|index| index.is_some())
+            || matches!(self.operator_leaf(handle,path),Ok(Leaf::Pointer {..}))
     }
 
     pub fn operator_path_set_pointer(&mut self,handle:Handle,path:&str,target:Handle)->Result<()> {
@@ -1838,6 +1888,9 @@ impl NativeEngine {
     }
 
     pub(super) fn outliner_override_rebind(&mut self, handle: Handle, path: &str, target: Option<Handle>) -> Result<()> {
+        if let Some(index) = self.material_pointer_slot(handle, path)? {
+            return self.set_material_slot(handle, index, target);
+        }
         let Leaf::Pointer { handle, key } = self.operator_leaf(handle, path)? else {
             return Err(ShimError::value(format!("'{path}' is not an ID pointer")));
         };
@@ -1845,6 +1898,9 @@ impl NativeEngine {
     }
 
     pub fn operator_path_set_id(&mut self, handle: Handle, path: &str, name: &str) -> Result<()> {
+        if let Some(index) = self.material_pointer_slot(handle, path)? {
+            return self.set_material_slot(handle, index, self.find(Kind::Material, name).ok());
+        }
         let Leaf::Pointer { handle, key } = self.operator_leaf(handle, path)? else {
             return Err(ShimError::value(format!("'{path}' is not an ID pointer")));
         };

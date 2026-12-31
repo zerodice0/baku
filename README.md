@@ -199,7 +199,7 @@ cache is unavailable, editing continues with disk caching disabled.
 
 ### Sharing idle render capacity
 
-Standard builds include [render workers](crates/ba-farm/README.md). To opt
+Standard builds include [render workers](docs/cloud-farm.md). To opt
 in, run `ba worker join` on the render machine, then
 `ba --session film worker host <worker-id>` at home. Paste the short-lived
 ticket into the worker's hidden prompt. A grant shares the **whole scene**

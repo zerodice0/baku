@@ -83,7 +83,7 @@ pub fn point(v: &Value, label: &str) -> Result<Vec3> {
     }
     ensure!(
         v.as_array().is_some_and(|a| a.len() == 3),
-        "error[BA302]: {label} must be [x, y, z] | got: {v}"
+        diag::Diagnostic::new("BA302", format!("{label} must be [x, y, z], got {v}"))
     );
     Ok(Vec3::new(
         num(&v[0], label)?,
@@ -159,7 +159,7 @@ pub fn check_size(verts: usize, tris: usize) -> Result<()> {
                 .checked_mul(3)
                 .and_then(|c| u32::try_from(c).ok())
                 .is_some(),
-        "error[BA302]: mesh buffer index overflow ({verts} verts, {tris} tris)"
+        diag::Diagnostic::new("BA302", format!("the mesh would have {verts} vertices and {tris} triangles, more than a mesh can hold | fix: lower the segment count"))
     );
     Ok(())
 }
@@ -223,7 +223,7 @@ pub fn validate(g: &Geometry) -> Result<Validation> {
         None
     };
     let g = repaired.as_ref().unwrap_or(g);
-    ensure!(!g.indices.is_empty() && !g.positions.is_empty(), "error[BA303]: empty mesh; check dimensions and overlap");
+    ensure!(!g.indices.is_empty() && !g.positions.is_empty(), diag::Diagnostic::new("BA303", "the mesh is empty | fix: check dimensions and overlap"));
     // IEEE-754 f32 precision check: ensure coordinates can be squared in f32 without overflow.
     let mut lo = Vec3::splat(f32::INFINITY);
     let mut hi = Vec3::splat(f32::NEG_INFINITY);
@@ -232,7 +232,7 @@ pub fn validate(g: &Geometry) -> Result<Validation> {
         let p = Vec3::from_array(p);
         ensure!(
             p.is_finite() && (p * p).is_finite(),
-            "error[BA302]: coordinates exceed f32 finite squared precision"
+            diag::Diagnostic::new("BA302", format!("coordinates {p} exceed f32 finite squared precision | fix: use smaller coordinates"))
         );
         exact_identity &= p.to_array().into_iter().all(|v| {
             let bits = v.to_bits();
@@ -244,7 +244,7 @@ pub fn validate(g: &Geometry) -> Result<Validation> {
     let max_dim = (hi - lo).max_element();
     ensure!(
         max_dim > 0. && (max_dim * max_dim) >= f32::MIN_POSITIVE,
-        "error[BA302]: part size underflows normal f32 area precision"
+        diag::Diagnostic::new("BA302", format!("part size {max_dim} underflows normal f32 area precision | fix: use larger dimensions"))
     );
     Ok(Validation {
         repaired,

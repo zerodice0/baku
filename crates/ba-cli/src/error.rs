@@ -19,11 +19,17 @@ pub struct CliError {
 }
 
 impl CliError {
+    /// Text after ` | fix: ` in `message` becomes the hint.
     pub fn new(code: &'static str, message: impl Into<String>) -> Self {
+        let message = message.into();
+        let (message, fix_hint) = match message.split_once(" | fix: ") {
+            Some((what, fix)) => (what.to_owned(), Some(fix.to_owned())),
+            None => (message, None),
+        };
         Self {
             code,
-            message: message.into(),
-            fix_hint: None,
+            message,
+            fix_hint,
             details: None,
             retryable: None,
             exit: ba_mcp::result::exit_code(code),
@@ -108,6 +114,15 @@ pub fn complete_error_body(body: &mut Map<String, Value>) {
         .is_some_and(|v| v["blood_code"] == "BLOOD_COMPILE_ERROR")
     {
         body.insert("code".into(), json!("BLOOD_COMPILE_ERROR"));
+    }
+    if body.get("code").and_then(Value::as_str) == Some("BLOOD_COMPILE_ERROR") {
+        if !body.get("details").is_some_and(Value::is_object) {
+            body.insert("details".into(), json!({}));
+        }
+        if let Some(Value::Object(map)) = body.get_mut("details") {
+            map.entry("blood_code".to_string())
+                .or_insert_with(|| json!("BLOOD_COMPILE_ERROR"));
+        }
     }
     if !body.contains_key("retryable") {
         let code = body.get("code").and_then(Value::as_str).unwrap_or("");

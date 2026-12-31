@@ -238,6 +238,9 @@ pub(crate) fn run_on(draft: &mut Draft, base: &Arc<Document>, p: &Value) -> Resu
             if let Some(f) = e.downcast_ref::<FallbackRequired>() {
                 state.1 = Some(f.reason.clone());
             }
+            if let Some(diagnostic) = e.downcast_ref::<crate::ShapeDiagnostic>() {
+                return crate::shape_exception(&diagnostic.code, e.to_string(), diagnostic.fix_hint());
+            }
             HostValue::from(Failure::new("ScriptError", e.to_string()))
         })
     });

@@ -94,7 +94,7 @@ impl SupervisorError {
             Self::RuntimeDir(_) => ba_protocol::platform::RUNTIME_DIR_HINT,
             Self::Remote(_) => "The daemon rejected the command; inspect the error details.",
             Self::DaemonNotFound { .. } => {
-                "Build the workspace (cargo build -p ba-daemon) or set BAKU_DAEMON_BIN to the ba-daemon binary."
+                "Build the host (tools/build-blood-host.sh) or set BAKU_DAEMON_BIN to the ba-daemon binary."
             }
             Self::DaemonExited {
                 stage, log_tail, ..

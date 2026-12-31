@@ -8,13 +8,13 @@
 use crate::schema::{CommandExample, CommandPlane, CommandSpec};
 use serde_json::{Value, json};
 
-const EXPORT_FORMATS: &[&str] = &["GLB", "GLTF", "GLTF_SEPARATE", "USD", "ALEMBIC", "OBJ", "STL", "FBX"];
+const EXPORT_FORMATS: &[&str] = &["GLB", "GLTF", "GLTF_SEPARATE", "USD", "ALEMBIC", "OBJ", "STL", "PLY", "FBX"];
 
 fn format_description() -> Value {
     json!({
         "type": "string",
         "enum": EXPORT_FORMATS,
-        "description": "Exchange format; omit it and the path's extension sets it: GLB .glb (binary glTF), GLTF .gltf (.gltf + .bin including images), GLTF_SEPARATE .gltf (writes images to their own files in addition to .gltf + .bin), USD .usd/.usda/.usdc/.usdz, ALEMBIC .abc, OBJ .obj, STL .stl, FBX .fbx. A format the extension does not match is rejected."
+        "description": "Exchange format; omit it to infer from the extension: GLB .glb, GLTF .gltf (.gltf + .bin including images), GLTF_SEPARATE .gltf (.gltf + .bin + image files), USD .usd/.usda/.usdc/.usdz, ALEMBIC .abc, OBJ .obj, STL .stl, PLY .ply, FBX .fbx. The format and extension must match."
     })
 }
 
@@ -398,8 +398,8 @@ Like asset.export this may be submitted as a background job: background: true re
         CommandSpec {
             name: "asset.export".into(),
             category: "asset".into(),
-            summary: "Exports objects to glTF/GLB, USD, Alembic, OBJ, STL or FBX for another tool. → session.save: a .blend.".into(),
-            description: "The path's extension sets the format; an explicit format must match it.\nThe native GLB, GLTF and FBX writers carry supported armature skins and shape keys. They write the current pose unless export_animations is true or a frame range is given. OBJ and STL write the current geometry without a skin. Alembic writes the evaluated transforms and geometry over the scene range by default; repeated static data is stored once.\nExporter warnings are surfaced, not dropped.\nasset.import reads exchange files. asset.load reads .blend data-blocks.\nLike asset.import this may be submitted as a background job: background: true returns {job_id} at once and job.wait blocks for the result.".into(),
+            summary: "Exports objects to glTF/GLB, USD, Alembic, OBJ, STL, PLY or FBX. → session.save: a .blend.".into(),
+            description: "The extension sets the format; an explicit format must match.\nGLB, GLTF and FBX keep supported skins and shape keys and animate by default when the scene contains actions. USD and OBJ animate only on request; animated OBJ writes one file per frame. STL and PLY write the current geometry. Alembic writes evaluated transforms and geometry over the scene range by default and stores repeated static data once.\nExporter warnings, including unsupported nodes or missing images, are returned. asset.import reads exchange files; asset.load reads .blend data-blocks.\nWith background: true, use job.wait with the returned job_id.".into(),
             side_effects: "Writes or overwrites the destination file plus sidecars (.bin, textures directory, .mtl). glTF is written in a hidden .ba-export-<stem>-<hex> directory beside it and moved into place; a crash while a multi-file .gltf moves in can leave that directory, whose .ba-previous holds the replaced files under their names to move back.".into(),
             cost_hint: "Grows with geometry, animation length and format.".into(),
             params_schema: json!({
@@ -408,7 +408,7 @@ Like asset.export this may be submitted as a background job: background: true re
                     "path": {
                         "type": "string",
                         "minLength": 1,
-                        "description": "Destination path. The extension sets the format: .glb, .gltf, .usd/.usdc (binary USD), .usda (text USD), .usdz (packaged USD), .abc, .obj, .stl, .ply or .fbx. Missing parent directories are created."
+                        "description": "Destination path; creates missing parent directories. Use .glb, .gltf, .usd/.usdc (binary USD), .usda (ASCII USD), .usdz (packaged USD), .abc, .obj, .stl, .ply or .fbx."
                     },
                     "format": format_description(),
                     "start": {"type":"integer","description":"Alembic: first frame; defaults to the scene's start frame."},
@@ -497,11 +497,11 @@ Like asset.export this may be submitted as a background job: background: true re
                     "apply_modifiers": {
                         "type": "boolean",
                         "default": true,
-                        "description": "Write modifier results instead of base meshes. Native GLB and GLTF keep supported skins and shape keys either way, and reject false when other modifiers are present. USD and Alembic reject false."
+                        "description": "Write modifier results instead of base meshes. Native GLB and GLTF keep supported skins and shape keys either way and reject false when other modifiers are present. USD and Alembic always write modifier results and reject false."
                     },
                     "export_animations": {
                         "type": "boolean",
-                        "description": "Include animation. Defaults to on for GLB, glTF and FBX when the document contains actions. Frame bounds also enable animation; STL does not support it."
+                        "description": "Include animation. Defaults to on for GLB, glTF and FBX when the document contains actions. Frame bounds also enable animation; STL and PLY do not support it."
                     },
                     "add_leaf_bones": {
                         "type": "boolean",
@@ -550,8 +550,8 @@ Like asset.export this may be submitted as a background job: background: true re
                         "minLength": 1,
                         "description": "glTF only: color attribute to export as COLOR_0 when export_vertex_color is NAME."
                     },
-                    "frame_start": {"type": "integer", "description": "First frame of the exported animation; implies export_animations. Defaults to the scene range. Rejected for STL."},
-                    "frame_end": {"type": "integer", "description": "Last frame of the exported animation; implies export_animations. Defaults to the scene range. Rejected for STL."},
+                    "frame_start": {"type": "integer", "description": "First frame of the exported animation; implies export_animations. Defaults to the scene range. Rejected for STL and PLY."},
+                    "frame_end": {"type": "integer", "description": "Last frame of the exported animation; implies export_animations. Defaults to the scene range. Rejected for STL and PLY."},
                     "max_texture_edge": {"type": "integer", "minimum": 1, "maximum": 16384, "description": "glTF only: textures longer than this are scaled down to it, aspect kept (colour in linear light with its alpha, normal maps renormalised; a lossy WebP is re-encoded losslessly and may grow); the scene's images are untouched."},
                     "budget": {
                         "type": "object",
@@ -603,12 +603,20 @@ Like asset.export this may be submitted as a background job: background: true re
                     note: "Export one animated character as binary glTF".into()
                 },
                 CommandExample {
+                    params: json!({"path": "/tmp/export/prop.ply", "format": "PLY", "selected_only": true}),
+                    note: "Export the selection as PLY".into()
+                },
+                CommandExample {
                     params: json!({"path": "/tmp/export/walk.abc", "selected_only": true, "frame_start": 1, "frame_end": 24}),
                     note: "Export the selection's first 24 frames as Alembic".into()
                 },
                 CommandExample {
+                    params: json!({"path": "/tmp/export/set.usda", "objects": ["Floor", "Wall"]}),
+                    note: "Export two objects as ASCII USD".into()
+                },
+                CommandExample {
                     params: json!({"path": "/tmp/export/set.usdc", "objects": ["Floor", "Wall"]}),
-                    note: "Export two objects as USD".into()
+                    note: "Export two objects as binary USD".into()
                 }
             ],
             mutating: false,

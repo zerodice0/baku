@@ -3,6 +3,8 @@ Workspace {
         "bindings/blood",
         "bindings/blood/baku_client",
         "blood/ba_bridge",
+        "blood/ba-farm-test-link",
+        "blood/ba-farm",
         "blood/ba",
         "blood/ba-daemon",
     ]

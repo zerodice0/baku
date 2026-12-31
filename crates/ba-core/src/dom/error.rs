@@ -193,6 +193,7 @@ impl From<ba_blend::Error> for ShimError {
                 RNA_ERROR,
                 format!("invalid blend: {message}"),
             ),
+            error @ ba_blend::Error::LinkedLibrary { .. } => Self::new(BA_ERR_BLENDER, RNA_ERROR, error.to_string()),
             ba_blend::Error::Io(error) => error.into(),
         }
     }

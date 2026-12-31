@@ -4,8 +4,8 @@ members = [
     "crates/ba-alembic",
     "crates/ba-anim",
     "crates/ba-blend",
-    "crates/ba-farm",
     "crates/ba-bl-ops",
+    "crates/ba-iroh-transport",
     "crates/ba-ffi",
     "crates/ba-host-bridge",
     "crates/ba-cli-bootstrap",
@@ -35,7 +35,6 @@ members = [
     "crates/ba-bench/fast/edit",
     "crates/ba-supervisor",
     "crates/ba-commands",
-    "crates/ba-daemon",
     "crates/ba-mcp",
     "crates/ba-cli",
     "crates/ba-bench",
@@ -48,7 +47,6 @@ members = [
     "crates/ba-studio",
     "crates/ba-test-support",
 ]
-exclude = ["third_party"]
 
 # The daemon pulls in the transport. Its standalone tests run in the farm suite.
 default-members = [
@@ -79,7 +77,6 @@ default-members = [
     "crates/ba-bench/fast/edit",
     "crates/ba-supervisor",
     "crates/ba-commands",
-    "crates/ba-daemon",
     "crates/ba-mcp",
     "crates/ba-cli",
     "crates/ba-bench",
@@ -121,18 +118,16 @@ unicode-normalization = "0.1"
 opt-level = "z"
 codegen-units = 1
 
-[profile.release.package.ba-farm]
+[profile.release.package.ba-iroh-transport]
 opt-level = "s"
 codegen-units = 1
 
-[profile.release.package.ba-daemon]
+[profile.release.package.ba-host-bridge]
 codegen-units = 1
 
 [profile.release.package.ba-commands]
 codegen-units = 1
 
-# iroh-blobs with the stale-complete-entry repair fix: see third_party/iroh-blobs-0.105.0/README.baku.md.
 [patch.crates-io]
-iroh-blobs = { path = "third_party/iroh-blobs-0.105.0" }
 # psychoscript with V8's string length limit and a JIT: see third_party/psychoscript-0.10.1/README.baku.md.
 psychoscript = { path = "third_party/psychoscript-0.10.1" }

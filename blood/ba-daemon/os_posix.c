@@ -50,7 +50,8 @@ uint64_t ba_os_monotonic_ns(void) {
     return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
 }
 
-uint64_t ba_os_realtime_ns(void) {
+#if !defined(__APPLE__)
+static uint64_t os_realtime_ns_local(void) {
     struct timespec ts;
     if (clock_gettime(CLOCK_REALTIME, &ts) != 0) {
         return 0;
@@ -60,8 +61,9 @@ uint64_t ba_os_realtime_ns(void) {
     }
     return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
 }
+#endif
 
-uint64_t ba_os_random_u64(void) {
+uint64_t os_platform_random_u64(void) {
     uint64_t v = 0;
 #if defined(__APPLE__)
     arc4random_buf(&v, sizeof(v));
@@ -91,7 +93,7 @@ uint64_t ba_os_random_u64(void) {
     }
     static _Atomic uint64_t fallback_ctr = 0x9e3779b97f4a7c15ULL;
     uint64_t c = atomic_fetch_add_explicit(&fallback_ctr, 0x9e3779b97f4a7c15ULL, memory_order_relaxed);
-    v = ba_os_monotonic_ns() ^ ba_os_realtime_ns() ^ ((uint64_t)getpid() << 32) ^ c;
+    v = ba_os_monotonic_ns() ^ os_realtime_ns_local() ^ ((uint64_t)getpid() << 32) ^ c;
     v ^= v >> 30;
     v *= 0xbf58476d1ce4e5b9ULL;
     v ^= v >> 27;
@@ -198,31 +200,13 @@ int32_t ba_os_thread_join(uint64_t handle) {
     return 0;
 }
 
-void ba_os_sleep_ms(uint64_t ms) {
-    if (ms == 0) {
-        return;
-    }
-    struct timespec req;
-    req.tv_sec = (time_t)(ms / 1000ULL);
-    req.tv_nsec = (long)((ms % 1000ULL) * 1000000ULL);
-    struct timespec rem;
-    while (nanosleep(&req, &rem) != 0) {
-        if (errno != EINTR) {
-            break;
-        }
-        req = rem;
-    }
-}
-
-uint32_t ba_os_getpid(void) {
-    return (uint32_t)getpid();
-}
-
 /* =========================================================================
  * 11. Signals & fd helpers
  * ========================================================================= */
 
-static volatile sig_atomic_t g_stop_sig = 0;
+/* The handler and the thread that reads the signal may run on different threads. */
+_Static_assert(ATOMIC_INT_LOCK_FREE == 2, "signal flag must be lock-free");
+static _Atomic int g_stop_sig = 0;
 /* Set up before registering the handlers; these CLOEXEC fds live until exit. */
 static int g_control_pipe[2] = {-1, -1};
 
@@ -244,20 +228,25 @@ int32_t ba_os_control_wait(void) {
         ba_os_set_errno(errno);
         return -1;
     }
+    if ((pfd.revents & POLLIN) == 0) {
+        ba_os_set_errno(EIO);
+        return -1;
+    }
     uint8_t buf[64];
     while (read(pfd.fd, buf, sizeof(buf)) > 0) {}
     return 0;
 }
 
 static void os_handle_stop(int sig) {
-    if (g_stop_sig == 0) {
-        g_stop_sig = (sig_atomic_t)sig;
-    }
+    int expected = 0;
+    (void)atomic_compare_exchange_strong_explicit(
+        &g_stop_sig, &expected, sig, memory_order_release, memory_order_relaxed
+    );
     ba_os_control_wake();
 }
 
 int32_t ba_os_install_signals(void) {
-    g_stop_sig = 0;
+    atomic_store_explicit(&g_stop_sig, 0, memory_order_relaxed);
     if (pipe(g_control_pipe) < 0) {
         ba_os_set_errno(errno);
         return -1;
@@ -301,7 +290,7 @@ int32_t ba_os_install_signals(void) {
 }
 
 int32_t ba_os_signal_received(void) {
-    return (int32_t)g_stop_sig;
+    return (int32_t)atomic_load_explicit(&g_stop_sig, memory_order_acquire);
 }
 
 int32_t ba_os_set_cloexec(int32_t fd, int32_t on) {

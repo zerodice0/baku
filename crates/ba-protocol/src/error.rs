@@ -34,8 +34,7 @@ pub const EXIT_NOT_FOUND: i32 = 3;
 pub const EXIT_STATE: i32 = 5;
 pub const EXIT_CHECK_FAILED: i32 = 6;
 
-/// Every exit status with its meaning, the one definition `ba guide` and
-/// `ba describe --errors` both print.
+/// Exit statuses and their meanings for the error catalog.
 pub const EXIT_CODES: [(i32, &str); 6] = [
     (0, "ok"),
     (EXIT_FAILURE, "failure"),
@@ -168,7 +167,7 @@ impl ErrorCode {
                 "Increase timeout_ms, or split the work into smaller frame ranges or batches."
             }
             Self::ScriptError => {
-                "Fix the program at the reported line and column; details carry its logs and calls."
+                "Correct the call named in the message and run again; a failed run leaves the scene as it was."
             }
             Self::InternalError => {
                 "Retry once; if it persists, report the command name and daemon log excerpt."

@@ -55,7 +55,7 @@ pub fn server_stop_accept(ctx: DaemonCtx) needs { Os } {
 }
 
 /// Accept until shutdown or listener replacement signals this thread's stop fd.
-pub fn server_accept_thread(arg: u64) needs { Os, ba_bridge.Bridge, std.sys.Stdio } {
+pub fn server_accept_thread(arg: u64) needs { Os, ba_bridge.Bridge, std.sys.Stdio, std.sys.Clock } {
     let raw = os_box_get(arg)
     Os.box_release(arg)
     let listen_fd = std.bytes.load_i32_le(raw, 0u64)
@@ -77,13 +77,17 @@ pub fn server_accept_thread(arg: u64) needs { Os, ba_bridge.Bridge, std.sys.Stdi
         if ctx_is_shutdown(ctx) || ctx_get_listen_fd(ctx) != listen_fd || ready[0] != 0i16 {
             break
         }
-        if prc < 0 || ready[1] == OS_POLLERR {
-            std.sys.Stdio.eprintln("ba-daemon: accept wait failed (errno ${Os.last_errno()})")
-            Os.atomic_store(ctx.shutdown, 1u64)
-            ctx_wake_actor(ctx)
+        if prc < 0 || (ready[1] & OS_POLLIN) == 0i16 && (ready[1] & OS_POLLERR) != 0i16 {
+            let err = if prc < 0 {
+                "accept wait failed (errno ${Os.last_errno()})"
+            } else {
+                "listening socket failed"
+            }
+            std.sys.Stdio.eprintln("ba-daemon: ${err}")
+            lc_request_actor_stop(ctx, err)
             break
         }
-        if prc == 0 {
+        if (ready[1] & OS_POLLIN) == 0i16 {
             continue
         }
 
@@ -99,7 +103,8 @@ pub fn server_accept_thread(arg: u64) needs { Os, ba_bridge.Bridge, std.sys.Stdi
                 if ctx_is_shutdown(ctx) || ctx_get_listen_fd(ctx) != listen_fd {
                     break
                 }
-                Os.sleep_ms(5u64)
+                // A ready listener can still fail under resource pressure.
+                os_sleep_ms(5u64)
                 break
             }
             if ctx_is_shutdown(ctx) || ctx_get_listen_fd(ctx) != listen_fd {
@@ -151,7 +156,7 @@ pub fn server_accept_thread(arg: u64) needs { Os, ba_bridge.Bridge, std.sys.Stdi
 /// `arg` is a `box` handle storing `(fd: i32 LE, conn_id: u64 LE)`.
 /// Releases `arg`, routes by 4-byte preface (BKU1 / BKU2 / BAKU+ver / legacy v6),
 /// and always unregisters/closes `fd` and decrements `connections` & `active_threads`.
-pub fn server_conn_thread(arg: u64) needs { Os, ba_bridge.Bridge, std.sys.Stdio } {
+pub fn server_conn_thread(arg: u64) needs { Os, ba_bridge.Bridge, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Process } {
     let ctx = ctx_load()
     let raw = os_box_get(arg)
     Os.box_release(arg)
@@ -183,7 +188,7 @@ pub fn server_conn_thread(arg: u64) needs { Os, ba_bridge.Bridge, std.sys.Stdio 
     ctx_thread_leave(ctx)
 }
 
-priv fn server_dispatch_conn(ctx: DaemonCtx, fd: i32) needs { Os, ba_bridge.Bridge, std.sys.Stdio } {
+priv fn server_dispatch_conn(ctx: DaemonCtx, fd: i32) needs { Os, ba_bridge.Bridge, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Process } {
     let meta = ctx_get_meta(ctx)
     let pre = match proto_read_exact(ctx, fd, BKU1_PREFACE_LEN) {
         .Ok { data } => move data,

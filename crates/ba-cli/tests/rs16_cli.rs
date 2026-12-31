@@ -521,9 +521,18 @@ fn describe_search_and_unknown_command() {
     let none = stdout_json(&none);
     assert_eq!(none["count"], 0);
     assert!(!none["nearest"].as_array().unwrap().is_empty());
+}
 
-    // Exit codes are documented with the error codes.
-    let errors = stdout_json(&ba(runtime.path(), &["describe", "--errors", "--json"]));
+#[test]
+fn describe_and_guide_list_error_codes() {
+    let runtime = TempDir::new("error-catalog");
+    let describe = ba(runtime.path(), &["describe", "--errors", "--json"]);
+    assert_eq!(describe.status.code(), Some(0));
+    let errors = stdout_json(&describe);
+    let guide = ba(runtime.path(), &["guide", "--errors", "--json"]);
+    assert_eq!(guide.status.code(), Some(0));
+    assert_eq!(stdout_json(&guide), errors);
+
     let exit_of = |code: &str| {
         errors["errors"]
             .as_array()
@@ -538,6 +547,16 @@ fn describe_search_and_unknown_command() {
     assert_eq!(exit_of("INVALID_STATE"), 5);
     assert_eq!(exit_of("BLENDER_ERROR"), 1);
     assert_eq!(exit_of("SESSION_CAPACITY"), 1);
+
+    let describe = ba(runtime.path(), &["describe", "--errors"]);
+    let guide = ba(runtime.path(), &["guide", "--errors"]);
+    assert_eq!(describe.status.code(), Some(0));
+    assert_eq!(guide.status.code(), Some(0));
+    assert_eq!(describe.stdout, guide.stdout);
+    let text = stdout_text(&guide);
+    assert!(text.contains("TIMEOUT (exit 1, retryable)"));
+    assert!(text.contains("VALIDATION_ERROR (exit 2)\n"));
+    assert!(text.contains("Fix: Run 'ba describe <command>'"));
 }
 
 // ---------------------------------------------------------------------------

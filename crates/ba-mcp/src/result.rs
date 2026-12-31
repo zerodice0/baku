@@ -495,23 +495,9 @@ fn error_line(error: &Value) -> String {
     line.replace('\n', " ")
 }
 
-/// Every error code an agent can see, daemon and MCP client codes alike: `{code, meaning,
-/// fix, retryable}` each (`ba describe --errors`, `ba_describe {"errors": true}`). Errors
-/// carry a `fix_hint` more specific than `fix`.
+/// The daemon and MCP client error codes, with their meaning, fix, retryability and CLI status.
 pub fn error_catalog() -> Value {
-    let mut codes: Vec<Value> = ErrorCode::ALL
-        .iter()
-        .map(|code| {
-            json!({
-                "code": code.as_str(),
-                "meaning": code.meaning(),
-                "fix": code.fix_hint(),
-                "retryable": code.is_retryable(),
-                "exit": exit_code(code.as_str()),
-            })
-        })
-        .collect();
-    for (code, meaning, fix) in [
+    let client_codes = [
         (
             CODE_CONNECTION_ERROR,
             "The client cannot reach the session's daemon, or the daemon closed the connection.",
@@ -547,13 +533,37 @@ pub fn error_catalog() -> Value {
             "MCP: the daemon answered with a malformed response.",
             "Report it with the command; client and daemon versions may differ.",
         ),
-    ] {
-        codes.push(
-            json!({"code": code, "meaning": meaning, "fix": fix, "retryable": retryable(code), "exit": exit_code(code)}),
-        );
-    }
+    ];
+    let errors: Vec<_> = ErrorCode::ALL
+        .into_iter()
+        .map(|code| {
+            let fix = match code {
+                // The catalog retains the fork's text; live errors use the current hint.
+                ErrorCode::ScriptError => {
+                    "Fix the program at the reported line and column; details carry its logs and calls."
+                }
+                _ => code.fix_hint(),
+            };
+            json!({
+                "code": code.as_str(),
+                "meaning": code.meaning(),
+                "fix": fix,
+                "retryable": code.is_retryable(),
+                "exit": code.exit_code(),
+            })
+        })
+        .chain(client_codes.into_iter().map(|(code, meaning, fix)| {
+            json!({
+                "code": code,
+                "meaning": meaning,
+                "fix": fix,
+                "retryable": retryable(code),
+                "exit": exit_code(code),
+            })
+        }))
+        .collect();
     json!({
-        "errors": codes,
+        "errors": errors,
         "exit_codes": ba_protocol::error::EXIT_CODES
             .iter()
             .map(|(code, meaning)| (code.to_string(), json!(meaning)))
@@ -561,7 +571,7 @@ pub fn error_catalog() -> Value {
     })
 }
 
-/// The ba CLI's exit status for an error code (`ba describe --errors`): the daemon's codes
+/// The ba CLI's exit status for an error code: the daemon's codes
 /// map themselves ([`ErrorCode::exit_code`]); of the client's own, SESSION_LIMIT is a state
 /// and the rest (connection, daemon start, protocol, client timeout) are failures.
 pub fn exit_code(code: &str) -> i32 {

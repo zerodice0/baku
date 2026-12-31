@@ -44,7 +44,7 @@ pub use ba_shape::{CUBE_QUADS, primitives};
 
 /// Public stage namespace names extracted from the prelude during the build.
 pub const API_NAMES: &str = include_str!(concat!(env!("OUT_DIR"), "/api-names.json"));
-pub use shape::{PublishedMesh, ShapeArena, ShapeInput, blender_mesh, import_into, placed_bounds, publish_mesh};
+pub use shape::{PublishedMesh, ShapeArena, ShapeDiagnostic, ShapeInput, blender_mesh, import_into, placed_bounds, publish_mesh, shape_exception};
 use ba_shape::{MeshRef, boolean, fallback, text};
 
 /// An owned, indexed Blender checkpoint before compression.

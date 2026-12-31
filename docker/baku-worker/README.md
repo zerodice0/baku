@@ -77,5 +77,4 @@ lives. Destroy that storage with the lease, including after a crash.
 Each child gets private job scratch for `HOME` and `XDG_CACHE_HOME` (a bounded `/jobs` tmpfs under bubblewrap). Driver and shader
 caches there vanish with the child. `BAKU_CACHE_DIR` and external CUDA or
 OptiX cache paths are not forwarded. A warm worker can save transfers but
-does not guarantee warm shaders. See [render workers](../../crates/ba-farm/README.md)
-in [docs/cloud-farm.md](../../docs/cloud-farm.md).
+does not guarantee warm shaders. See [render workers](../../docs/cloud-farm.md).

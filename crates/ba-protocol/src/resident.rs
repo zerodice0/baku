@@ -203,6 +203,20 @@ fn forwards(command: &str, argv: &[String]) -> bool {
     }
 }
 
+fn farm_flag(command: &str, arg: &str) -> bool {
+    let flag = arg.split_once('=').map_or(arg, |(name, _)| name);
+    match flag {
+        "--provider" | "--invite" | "--cloud-image" | "--cloud-only" | "--force-cloud"
+        | "--cloud-region" | "--cloud-volume" => {
+            matches!(command, "render.frame" | "render.sequence" | "run" | "script")
+        }
+        "--region" | "--volume-id" | "--volume-mount" | "--keep-warm" | "--max-usd" | "--dry-run"
+        | "--count" | "--worker" | "--remote-run" | "--pull-scene" | "--ext-source"
+        | "--bake-actors" => matches!(command, "run" | "script"),
+        _ => false,
+    }
+}
+
 // This is only a conservative transport filter, never CLI validation. Preserve
 // the global parser's payload pairing and -- boundary without reading stdin.
 fn select(argv: &[String]) -> Option<Selection<'_>> {
@@ -222,12 +236,28 @@ fn select_args(argv: &[String]) -> Option<Selection<'_>> {
     let mut native = env::var("BA_NATIVE").as_deref() == Ok("1");
     while let Some(arg) = tokens.next() {
         if arg == "--" {
-            if command.is_none() {
+            if let Some(cmd) = command {
+                has_args = true;
+                if matches!(cmd, "render.frame" | "render.sequence")
+                    && tokens.any(|arg| farm_flag(cmd, arg))
+                {
+                    return None;
+                }
+            } else {
                 command = tokens.next();
                 subcommand = tokens.next();
                 has_args = subcommand.is_some();
-            } else {
-                has_args = true;
+                if let Some(cmd) = command
+                    && subcommand
+                        .into_iter()
+                        .chain(tokens.by_ref())
+                        .take_while(|arg| {
+                            *arg != "--" || matches!(cmd, "render.frame" | "render.sequence")
+                        })
+                        .any(|arg| farm_flag(cmd, arg))
+                {
+                    return None;
+                }
             }
             break;
         }
@@ -243,6 +273,9 @@ fn select_args(argv: &[String]) -> Option<Selection<'_>> {
             _ if command.is_none() && !arg.starts_with('-') => command = Some(arg),
             _ if command.is_none() => return None,
             _ => {
+                if command.is_some_and(|cmd| farm_flag(cmd, flag)) {
+                    return None;
+                }
                 has_args = true;
                 subcommand.get_or_insert(arg);
                 if inline.is_none() && matches!(flag, "--json" | "--params" | "--file" | "-f") {
@@ -253,12 +286,7 @@ fn select_args(argv: &[String]) -> Option<Selection<'_>> {
     }
     let command = command?;
     let daemon = !native && command != "run";
-    if command == "spatial.visual_diff"
-        || command == "render.sequence" && argv.iter().any(|arg| {
-            matches!(arg.split('=').next(), Some("--provider" | "--invite" | "--cloud-only"
-                | "--force-cloud" | "--cloud-region" | "--cloud-volume"))
-        })
-    {
+    if command == "spatial.visual_diff" {
         return None;
     }
     if daemon {
@@ -759,6 +787,28 @@ mod tests {
         assert!(selection.explicit);
         let daemon = ["--daemon", "--session", "shape", "asset.export"].map(str::to_owned);
         assert!(select_args(&daemon).is_none());
+    }
+
+    #[test]
+    fn farm_commands_bypass_the_resident() {
+        for (cmd, local_args, flag) in [
+            ("render.frame", &["--path=frame.png"][..], "--provider=studio"),
+            ("render.sequence", &["--out_dir=frames"][..], "--cloud-image=image"),
+            ("run", &["scene.blood"][..], "--remote-run"),
+            ("script", &["scene.blood"][..], "--worker=linux"),
+        ] {
+            let mut argv: Vec<_> = ["--native", cmd]
+                .into_iter()
+                .chain(local_args.iter().copied())
+                .map(str::to_owned)
+                .collect();
+            assert!(select_args(&argv).is_some(), "{cmd} should use the resident locally");
+            argv.push(flag.to_owned());
+            assert!(select_args(&argv).is_none(), "{cmd} {flag} must use the farm CLI");
+        }
+
+        let argv = ["run", "scene.blood", "--", "--worker=linux"].map(str::to_owned);
+        assert!(select_args(&argv).is_some());
     }
 }
 

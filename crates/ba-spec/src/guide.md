@@ -10,7 +10,7 @@ Model
   Preview render.contact_sheet {path:"check.png",frames:[1,18,36],preset:"workbench"}.
   One warm native engine per daemon session, compatible with Blender 5.3 .blend files.
   Open a .blend once, edit the live scene, save, render, and look at the images.
-  Blood 0.0.26: ba run scene.blood or program.run. Pass code or path defining
+  Blood 0.0.28: ba run scene.blood or program.run. Pass code or path defining
   pub fn run(s: baku.Scene); edits execute atomically in place with rollback on failure.
   Optional rendered previews attach automatically. See ba describe program.run --full.
   JavaScript: ba script or script.run (D = bpy.data, C = bpy.context; no Python).
@@ -94,7 +94,7 @@ The loop
      includes kitbashing and parent attachments. --crops DIR highlights visible ambiguous cases.
      --allowlist pairs accept * and ? in either order (give a reason). Measured clipping up to
      0.5 mm warns as seam; flush faces appear in seams (info). Collapse/stretch skip solid materials and uniform direct-UV swatches.
-     See ba lint --help. Only explicit --fail-on error|warning makes findings exit 6.
+     See ba lint --help. Only explicit --fail-on error|warning fails the command on findings.
   3. Keep Blood programs or JavaScript ES modules as source. Use snapshot.save before risky edits, snapshot.diff
      and snapshot.restore {name} or {steps:-1}. Keep hero assets separate from per-shot .blends
      (session.save {path}) so retakes only need changed shots or frame ranges.
@@ -597,7 +597,6 @@ return out;
   to a new path. Include engine, device and options in SPEC and every input file in --from.
   On hit:false build the file in that session, then repeat with --record KEY from that reply.
   Keep its scene and inputs fixed during production. The named session must already be running.
-  Exit statuses: {exit_codes}
   ba mcp --no-output-schema drops result schemas from tools/list; keep them for
   code mode. Key signatures:
 {signatures}
@@ -624,10 +623,12 @@ shape
   o.attr_set_colors("COLOR_1", .Corner, rgba), o.attr_read_colors("COLOR_1"), o.attribute(name, domain, width, values).
   Inventory: s.scene_objects(), s.object_remove(obj), s.purge_orphans(), s.object(name), s.objects(pattern).
   Bake quick reference: o.uv_unwrap("Lightmap", "angle", 0.02)?.uv_lightmap_pack(0.02)? then o.bake(baku.BakeOptions { kind: .Diffuse, uv_layer: "Lightmap", width: 2048, height: 2048, samples: 192, device: "GPU", image_name: "HeroDiffuse", margin: 6, format: .Auto })?; s.bake_selected_to_active(low, [high], opts)?.
-  Materials, baking, assets & snow: ba guide materials | shaders | bake | assets | snow | fluid | rig | scene | qa.
+  Materials, baking, assets & snow: ba guide materials | shaders | bake | assets | snow | fluid | rig | scene | lookdev.
+  ba guide qa opens the same lookdev checks.
 
 JavaScript shapes
   Native JS. Z up, metres, degrees. Shapes are centered; chains return new shapes. Use .commit(name) or .put(name) to add to the scene.
+  Shape errors expose their code and any fix_hint on the caught TypeError.
   ba --native-strict --session demo script - <<'JS'
 ba.session.reset({width:960,height:960}); const s=ba.shape;
 const base=s.box(1.6,1,.08,{z0:0}).fillet("all",.025).mat("walnut").commit("Base");
@@ -659,7 +660,7 @@ JS
 MCP primer
   Baku: one live scene/session. Run independent shots concurrently in separate pooled sessions. Open once; never reset or reopen to inspect.
   Start: scene_inspect {} (type_filter, name_prefix, limit); scene_object_inspect for one.
-  program_run: Blood 0.0.26 (pub fn run(s: baku.Scene)), code or path with optional render/views/size/spp/device.
+  program_run: Blood 0.0.28 (pub fn run(s: baku.Scene)), code or path with optional render/views/size/spp/device.
   One round = one program_run against the warm session's NativeEngine, with atomic rollback on failure and automatic preview attachment.
   In script_run: await ba.scene.inspect({}).
   MCP: typed JSON, underscored names. Code Mode: await tools.baku.<tool>(args).
@@ -676,11 +677,10 @@ MCP primer
   Compare post.preview.reference.guide (inline: result.reference.guide), stats.mean_luma,
   stats.clipped_pct and detail8 [render,target]. Check samples vs texture.
   Trials: await ba.render.frame({reference:params.target,attach:"none"}); attach:"full" shows the diff.
-
   Before Cycles, check geometry/motion with preset:"workbench" or render_contact_sheet; render_sequence for animation.
   Cuts/audio/MP4: ba edit; GPU pool: ba worker (topics edit, farm).
-  Pose: camera_fit points. Refine a close view before edits:
-  await ba.camera.fit({reference:target, render:lastPng, apply:true}); verify the render, not just rms_px.
+  Pose: camera_fit points, then camera_fit {reference:target, render:lastPng, apply:true}
+  (JS: await ba.camera.fit({reference:target, render:lastPng, apply:true})); verify the render, not just rms_px.
   Reuse: root=dir, module_paths=[dir], fs.write('h.js',src) once, then import {f} from './h.js'.
   Errors: {code,fix_hint,retryable,details}. Check details.rolled_back; apply details.fix. Retry only if retryable.
   background:true is refused inside script_run; submit outside, job_wait with job_id.

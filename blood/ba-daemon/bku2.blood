@@ -4,8 +4,7 @@ namespace ba_daemon
 // SCM_RIGHTS (RegionFd / PoolSlot) + live subscription push + coalescing
 // action worker.
 //
-// Matches crates/ba-daemon/src/server/bku2_session.rs (lines 3220..4830) and
-// crates/ba-ui-rpc/src/bku2.rs.
+// Wire layouts are defined in crates/ba-ui-rpc/src/bku2.rs.
 //
 // ALL engine-touching BKU2 / ExtV2 / GetBlob ops are forwarded through
 // `ctx.actor_chan` (`MSG_BKU2`) to the main-thread Blood actor. This file
@@ -33,6 +32,8 @@ priv const BKU2_POOL_SLOTS: u64 = 3
 // Per-slot packed layout: in_use:u8 + generation:u32 + wfd:i32 + rfd:i32 + capacity:u64.
 priv const BKU2_POOL_SLOT_BYTES: u64 = 21
 priv const BKU2_IDEM_MAX: u64 = 128
+priv const BKU2_REGION_CACHE_COUNT: u64 = 32
+priv const BKU2_REGION_CACHE_BYTES: u64 = 67108864
 
 // --- Global ExtState subscriber registry (GSLOT_BKU2_HANDLE) ---
 
@@ -116,10 +117,10 @@ pub fn bku2_broadcast_ext_state(payload: [u8]) needs { Os } {
     Os.mutex_unlock(g.mtx)
 }
 
-priv fn bku2_alloc_uid() -> u64 needs { Os } {
+priv fn bku2_alloc_uid() -> u64 needs { Os, std.sys.Random } {
     match bku2_global_load() {
         .Some(g) => Os.atomic_add(g.next_uid, 1u64),
-        .None => Os.random_u64(),
+        .None => os_random_u64(),
     }
 }
 
@@ -164,7 +165,7 @@ priv struct Bku2Sess {
     root_box: u64,
 }
 
-priv fn bku2_sess_new(fd: i32, peer_caps: u32, peer_inline_limit: u32, runtime_root: str) -> Bku2Sess needs { Os } {
+priv fn bku2_sess_new(fd: i32, peer_caps: u32, peer_inline_limit: u32, runtime_root: str) -> Bku2Sess needs { Os, std.sys.Random } {
     let capped = if peer_inline_limit < BKU2_DEFAULT_INLINE_LIMIT {
         peer_inline_limit
     } else {
@@ -685,7 +686,7 @@ pub fn bku2_serve_conn(
     ctx: DaemonCtx,
     fd: i32,
     meta: DaemonMeta,
-) needs { Os, ba_bridge.Bridge, std.sys.Stdio } {
+) needs { Os, ba_bridge.Bridge, std.sys.Stdio, std.sys.Random } {
     let asm = bku2_asm_new()
     let .Some((fk0, p0)) = bku2_read_next_frame(ctx, fd, mut asm) else { return }
     if fk0 != BKU2_FK_HELLO {
@@ -757,6 +758,11 @@ pub fn bku2_serve_conn(
         Os.box_release(sess_box)
     }
 
+    let regions = Bku2BlobRegions {
+        revision: 0u64,
+        bytes: 0u64,
+        entries: Vec.new<Bku2BlobRegion>(),
+    }
     if th_writer != 0u64 && th_sub != 0u64 && th_action != 0u64 {
         while !ctx_is_stopping(ctx) && !ctx_is_shutdown(ctx) && !bku2_sess_is_closed(s) {
             let .Some((fk, payload)) = bku2_read_next_frame(ctx, fd, mut asm) else {
@@ -778,7 +784,7 @@ pub fn bku2_serve_conn(
                 bku2_handle_control(ctx, s, dec)
             } else if fk == BKU2_FK_GET_BLOBS {
                 proto_mark_work(ctx)
-                bku2_handle_get_blobs(ctx, s, dec)
+                bku2_handle_get_blobs(ctx, s, dec, mut regions)
             } else if fk == BKU2_FK_ACTION {
                 proto_mark_work(ctx)
                 bku2_register_media(s, dec)
@@ -795,6 +801,7 @@ pub fn bku2_serve_conn(
         }
     }
 
+    bku2_clear_blob_regions(mut regions)
     // Make active media and gestures stop before waiting for the action worker.
     let _ = bku2_connection_state(3u8, s.uid)
     // Cleanly stop and join all 3 child threads BEFORE closing fd / freeing session.
@@ -902,13 +909,82 @@ priv fn bku2_is_cancelled(s: Bku2Sess, req_id: u64) -> bool needs { Os } {
     Os.kv_get(s.cancelled_kv, k) == 0
 }
 
-priv fn bku2_handle_get_blobs(ctx: DaemonCtx, s: Bku2Sess, dec: [u8]) needs { Os } {
+priv struct Bku2BlobRegion {
+    hash: Vec<u8>,
+    fd: i32,
+    size: u64,
+}
+
+priv struct Bku2BlobRegions {
+    revision: u64,
+    bytes: u64,
+    entries: Vec<Bku2BlobRegion>,
+}
+
+priv fn bku2_clear_blob_regions(mut regions: Bku2BlobRegions) needs { Os } {
+    let j = 0u64
+    while j < regions.entries.len() {
+        Os.close_fd(regions.entries[j].fd)
+        j = j + 1u64
+    }
+    regions.entries.clear()
+    regions.bytes = 0u64
+}
+
+priv fn bku2_send_region(
+    s: Bku2Sess, req_id: u64, hash: [u8], offset: u64, size: u64, length: u64, fd: i32,
+) needs { Os } {
+    let payload = bku2_encode_blob_region_fd_payload(req_id, hash, offset, size, size, offset, length)
+    // The writer owns this descriptor, independently of eviction or disconnect.
+    let _ = bku2_enqueue_frame(
+        s, BKU2_FK_BLOB_DATA, BKU2_PRIO_INTERACTIVE, true, req_id, fd, true, payload,
+    )
+}
+
+priv fn bku2_requested_blob_len(offset: u64, size: u64, requested: u64) -> u64 {
+    let remaining = size - offset
+    if requested == 0u64 || requested > remaining { remaining } else { requested }
+}
+
+priv fn bku2_reuse_region(
+    s: Bku2Sess, req_id: u64, hash: [u8], offset: u64, requested: u64, regions: view Bku2BlobRegions,
+) -> bool needs { Os } {
+    let j = 0u64
+    while j < regions.entries.len() {
+        if std.crypto.ct_eq(hash, regions.entries[j].hash) {
+            let size = regions.entries[j].size
+            if offset > size {
+                let miss = bku2_encode_blob_missing_payload(req_id, hash, offset, size)
+                let _ = bku2_enqueue_frame(s, BKU2_FK_BLOB_DATA, BKU2_PRIO_INTERACTIVE, true, req_id, -1i32, false, miss)
+                return true
+            }
+            let length = bku2_requested_blob_len(offset, size, requested)
+            if length <= s.inline_limit.to_u64() { return false }
+            let fd = Os.dup_cloexec(regions.entries[j].fd)
+            if fd < 0 { return false }
+            bku2_send_region(s, req_id, hash, offset, size, length, fd)
+            return true
+        }
+        j = j + 1u64
+    }
+    false
+}
+
+priv fn bku2_handle_get_blobs(ctx: DaemonCtx, s: Bku2Sess, dec: [u8], mut regions: Bku2BlobRegions) needs { Os } {
     let r = BinReader.new(dec)
     let .Some(_fk) = r.read_u8() else { return }
     let .Some(req_id) = r.read_u64() else { return }
     let .Some(prio_raw) = r.read_u8() else { return }
     let .Some(cnt) = r.read_u32() else { return }
     let delivery_prio = if prio_raw == 0u8 { BKU2_PRIO_BULK } else { prio_raw }
+    let region_fd = (s.peer_caps & BKU2_CAP_REGION_FD) != 0u32
+    if region_fd {
+        let revision = ctx_scene_rev(ctx)
+        if regions.revision != revision {
+            bku2_clear_blob_regions(mut regions)
+            regions.revision = revision
+        }
+    }
 
     let i: u64 = 0u64
     let n = cnt.to_u64()
@@ -924,6 +1000,10 @@ priv fn bku2_handle_get_blobs(ctx: DaemonCtx, s: Bku2Sess, dec: [u8]) needs { Os
         if Os.kv_get(s.auth_refs_kv, hash) != 0 {
             let miss = bku2_encode_blob_missing_payload(req_id, hash, offset, 0u64)
             let _ = bku2_enqueue_frame(s, BKU2_FK_BLOB_DATA, BKU2_PRIO_INTERACTIVE, true, req_id, -1i32, false, miss)
+            continue
+        }
+
+        if region_fd && bku2_reuse_region(s, req_id, hash, offset, want_len, regions) {
             continue
         }
 
@@ -944,22 +1024,25 @@ priv fn bku2_handle_get_blobs(ctx: DaemonCtx, s: Bku2Sess, dec: [u8]) needs { Os
             let _ = bku2_enqueue_frame(s, BKU2_FK_BLOB_DATA, BKU2_PRIO_INTERACTIVE, true, req_id, -1i32, false, miss)
             continue
         }
-        let rem = total_len - offset
-        let slice_len = if want_len == 0u64 { rem } else if want_len < rem { want_len } else { rem }
+        let slice_len = bku2_requested_blob_len(offset, total_len, want_len)
 
         // Deliver via SCM_RIGHTS RegionFd when negotiated and above inline_limit.
-        if (s.peer_caps & BKU2_CAP_REGION_FD) != 0u32
-            && slice_len > s.inline_limit.to_u64()
-            && total_len > 0u64
-        {
+        if region_fd && slice_len > s.inline_limit.to_u64() {
             let shm_fd = Os.shm_create_sealed(blob)
             if shm_fd >= 0 {
-                let rfd_payload = bku2_encode_blob_region_fd_payload(
-                    req_id, hash, offset, total_len, total_len, offset, slice_len,
-                )
-                let _ = bku2_enqueue_frame(
-                    s, BKU2_FK_BLOB_DATA, BKU2_PRIO_INTERACTIVE, true, req_id, shm_fd, true, rfd_payload,
-                )
+                let cache_fd = if total_len <= BKU2_REGION_CACHE_BYTES { Os.dup_cloexec(shm_fd) } else { -1i32 }
+                bku2_send_region(s, req_id, hash, offset, total_len, slice_len, shm_fd)
+                if cache_fd >= 0 {
+                    while regions.entries.len() >= BKU2_REGION_CACHE_COUNT
+                        || regions.bytes + total_len > BKU2_REGION_CACHE_BYTES
+                    {
+                        let .Ok(old) = try regions.entries.remove(0u64) else { break }
+                        Os.close_fd(old.fd)
+                        regions.bytes = regions.bytes - old.size
+                    }
+                    regions.entries.push(Bku2BlobRegion { hash: move hash, fd: cache_fd, size: total_len })
+                    regions.bytes = regions.bytes + total_len
+                }
                 continue
             }
         }
@@ -1717,9 +1800,9 @@ priv fn bku2_action_is_coalescible(a: Bku2Action) -> bool {
 }
 
 priv fn bku2_action_requires_control(tag: u8) -> bool {
-    // Matches ActionOp::requires_control in crates/ba-ui-rpc/src/bku2.rs:
-    // 1=SetFrame, 5=ExtInvoke, 6=DragHandle, 7=ClipSelect, 9=AnimKeysEdit, 15=ExtStateSet, 16=ExtOpCall, 254=ExtInvoke(clip_select)
-    tag == 1u8 || tag == 5u8 || tag == 6u8 || tag == 7u8 || tag == 9u8 || tag == 15u8 || tag == 16u8 || tag == 254u8
+    // Packed tags for ActionOp::requires_control, including native transforms and the clip fast path.
+    tag == 1u8 || tag == 5u8 || tag == 6u8 || tag == 7u8 || tag == 9u8
+        || tag == 15u8 || tag == 16u8 || tag == 22u8 || tag == 254u8
 }
 
 priv fn bku2_send_reply(s: Bku2Sess, seq: u64, trace_id: u64, rep: Bku2Reply) -> bool needs { Os } {
@@ -2054,9 +2137,12 @@ priv fn bku2_exec_action_inner(
 
     if tag == 4u8 {
         // ExtOverlay: lp(ext_id) + lp(selection_bsl)
-        let .Some(_ext_id) = r.read_lp_str() else { return bku2_rep_err(cur_rev, "INVALID_ARGS", "bad ext_id") }
+        let .Some(ext_id) = r.read_lp_str() else { return bku2_rep_err(cur_rev, "INVALID_ARGS", "bad ext_id") }
         let .Some(sel_bsl) = r.read_lp() else { return bku2_rep_err(cur_rev, "INVALID_ARGS", "bad selection") }
-        let .Some((ok, rev, rest)) = bku2_call_actor_req(ctx, s, 6u8, sel_bsl) else {
+        let aw = BinWriter.with_capacity(4u64 + sel_bsl.len() + ext_id.len())
+        aw.write_bytes(sel_bsl)
+        aw.write_lp_str(ext_id)
+        let .Some((ok, rev, rest)) = bku2_call_actor_req(ctx, s, 6u8, BinWriter.into_vec(move aw)) else {
             return bku2_rep_err(cur_rev, "SESSION_STOPPING", "actor stopped")
         }
         if !ok { return bku2_rep_from_actor_err(cur_rev, rest, "EXT_OVERLAY_ERROR") }
@@ -2064,8 +2150,19 @@ priv fn bku2_exec_action_inner(
     }
 
     if tag == 5u8 {
-        // ExtInvoke (v1 removed in favor of ExtV2 OpCall)
-        return bku2_rep_err(cur_rev, "EXT_INVOKE_ERROR", "v1 extension invoke is removed; use ExtOpCall (BEV2)")
+        // ExtInvoke already passed the control gate in bku2_exec_action.
+        let .Some(ext_id) = r.read_lp_str() else { return bku2_rep_err(cur_rev, "INVALID_ARGS", "bad ext_id") }
+        let .Some(operation) = r.read_lp_str() else { return bku2_rep_err(cur_rev, "INVALID_ARGS", "bad operation") }
+        let .Some(input) = r.read_lp() else { return bku2_rep_err(cur_rev, "INVALID_ARGS", "bad input") }
+        let aw = BinWriter.with_capacity(12u64 + ext_id.len() + operation.len() + input.len())
+        aw.write_lp_str(ext_id)
+        aw.write_lp_str(operation)
+        aw.write_lp(input)
+        let .Some((ok, rev, rest)) = bku2_call_actor_req(ctx, s, 14u8, BinWriter.into_vec(move aw)) else {
+            return bku2_rep_err(cur_rev, "SESSION_STOPPING", "actor stopped")
+        }
+        if !ok { return bku2_rep_from_actor_err(cur_rev, rest, "EXT_INVOKE_ERROR") }
+        return bku2_rep_ok_val(rev, move rest)
     }
 
     if tag == 6u8 {

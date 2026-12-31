@@ -7,6 +7,7 @@
 # tear's Stock step too); the check holds no slot of its own. Stock Blender of the lib's version (BA_STOCK_BLENDER, else
 # ~/opt/blender/blender) is the parity reference: without it the parity checks (the test that
 # needs stock Blender, tear's Stock and Dither steps) are left out, and the check says so.
+# Both steps use the same Blood host; set BA_TEAR_BIN_DIR to reuse an installation.
 # Both steps run; the check fails when either does.
 set -eu
 cd "$(dirname "$0")/.."
@@ -42,8 +43,21 @@ gpu_tests() {
   done < <(git grep -n -A6 -E '^[[:space:]]*#\[ignore = "needs (the )?GPU' -- 'crates/*.rs')
 }
 
+bin_dir="${BA_TEAR_BIN_DIR:-}"
+if [ -z "$bin_dir" ]; then
+  host_out="${CARGO_TARGET_DIR:-$PWD/target}/blood-host"
+  CARGO_LOCKED=true ./tools/build-blood-host.sh --out "$host_out"
+  bin_dir="$host_out/bin"
+fi
+if [ ! -x "$bin_dir/ba" ] || [ ! -x "$bin_dir/ba-daemon" ]; then
+  echo "tools/gpu-check.sh: expected executable ba and ba-daemon in $bin_dir" >&2
+  exit 2
+fi
+export BA_TEAR_BIN_DIR="$(cd "$bin_dir" && pwd)"
+export PATH="$BA_TEAR_BIN_DIR:$PATH"
+export BAKU_DAEMON_BIN="$BA_TEAR_BIN_DIR/ba-daemon"
+
 status=0
-# The CLI tests run the ba built next to ba-daemon.
 cargo build --release -q --workspace
 cargo test --release -q --workspace --no-run
 passed=0 failed=0 left_out=0
@@ -74,6 +88,5 @@ echo "tools/gpu-check.sh: GPU tests: $passed passed, $failed failed, $left_out l
 
 weights=()
 [ -n "$stock" ] || weights=(--weight stock=0 --weight dither=0)
-# This check already holds a slot: tear runs without a second wrapper.
-BA_TEAR_GPU_WRAP= tear/run.sh --gpu --test render_gpu --runs "$runs" ${weights[@]+"${weights[@]}"} || status=1
+tear/run.sh --gpu --test render_gpu --runs "$runs" ${weights[@]+"${weights[@]}"} || status=1
 exit $status

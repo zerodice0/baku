@@ -32,6 +32,7 @@ pub mod route;
 pub mod scene;
 pub mod schema_oracle;
 pub mod session;
+pub mod shader_limits;
 mod store;
 pub mod studio;
 mod tandem;

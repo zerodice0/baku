@@ -48,12 +48,10 @@ fn find_bin(name: &str, env_keys: &[&str]) -> Option<PathBuf> {
     let root = repo_root();
     let mut dirs = Vec::new();
     if let Some(td) = env::var_os("CARGO_TARGET_DIR").filter(|v| !v.is_empty()) {
-        let td = PathBuf::from(td);
-        dirs.push(td.join("debug"));
-        dirs.push(td.join("release"));
+        dirs.push(PathBuf::from(td).join("blood-host/bin"));
     }
-    dirs.push(root.join("target/debug"));
-    dirs.push(root.join("target/release"));
+    dirs.push(root.join("target/blood-host/bin"));
+    dirs.push(root.join("dist/blood-host/bin"));
     for dir in dirs {
         let cand = dir.join(&exe);
         if cand.is_file() {
@@ -1415,9 +1413,15 @@ pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
         runtime_err["error"]["details"]["rolled_back"], true,
         "{label}: runtime failure did not report atomic rollback: {runtime_err}"
     );
-    assert_eq!(
-        runtime_err["error"]["details"]["trapped"], false,
+    assert!(
+        runtime_err["error"]["details"].get("trapped").is_none(),
         "{label}: failed operation should not be a trap: {runtime_err}"
+    );
+    assert!(
+        runtime_err["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("Missing_Trigger_Object_42") && m.contains("\"AnchorBox\"")),
+        "{label}: failure must name the missing object and those that exist: {runtime_err}"
     );
     check_unchanged(&detail0, "runtime failed op");
 

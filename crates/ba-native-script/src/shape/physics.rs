@@ -121,7 +121,7 @@ pub(super) fn cloth(draft: &mut Draft, p: &Value, cancelled: &dyn Fn() -> bool) 
     let (rest, tris, _m) = world_mesh(draft, &target)?;
     ensure!(
         !rest.is_empty() && !tris.is_empty(),
-        "error[BA303]: cloth target '{target}' has empty geometry"
+        diag::Diagnostic::new("BA303", format!("cloth target '{target}' has empty geometry | fix: pass a part with faces"))
     );
 
     let preset_name = p["preset"].as_str().or_else(|| p["fabric"].as_str()).unwrap_or("linen");
@@ -210,7 +210,7 @@ pub(super) fn cloth(draft: &mut Draft, p: &Value, cancelled: &dyn Fn() -> bool) 
             Err(_) => continue,
         };
         let base = u32::try_from(body_pts.len()).map_err(|_| diag::err("BA303", "cloth collider vertices exceed u32", None, "", None))?;
-        ensure!(body_pts.len().checked_add(cp.len()).is_some_and(|n| u32::try_from(n).is_ok()), "error[BA303]: cloth collider vertices exceed u32");
+        ensure!(body_pts.len().checked_add(cp.len()).is_some_and(|n| u32::try_from(n).is_ok()), diag::Diagnostic::new("BA303", "cloth collider vertices exceed u32 | fix: use fewer or simpler collider meshes"));
         let n_cp = cp.len();
         body_pts.extend_from_slice(&cp);
         for &f in &ct {

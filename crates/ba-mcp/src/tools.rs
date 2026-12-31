@@ -507,7 +507,14 @@ pub fn input_schema(spec: &CommandSpec) -> Value {
         let advanced: &[&str] = match spec.name.as_str() {
             "scene.validate" => &["profile", "suppress"],
             "image.save" => &["raw", "bit_depth"],
-            "render.frame" => &["view", "strict_warnings", "bloom", "isolate", "auto_bake"],
+            "render.frame" => &[
+                "view",
+                "strict_warnings",
+                "bloom",
+                "isolate",
+                "auto_bake",
+                "denoise",
+            ],
             "render.contact_sheet" => {
                 &["views", "targets", "stats_overlay", "isolate", "auto_bake"]
             }
@@ -517,6 +524,7 @@ pub fn input_schema(spec: &CommandSpec) -> Value {
                 "worker",
                 "bloom",
                 "auto_bake",
+                "denoise",
             ],
             "session.open" => &[
                 "read_only",
@@ -1064,9 +1072,9 @@ pub(crate) fn check_session_name(name: &str) -> Result<(), crate::client::Client
     })
 }
 
-/// The keys of the short form and of [`describe_value`] (`full: true`) a script reads (the spec's other fields pass through), or
-/// `errors`, the error catalog `{"errors": true}` returns instead. `more` is a pointer to further help, or in an extension
-/// search whether matches were left out.
+/// The short and full describe keys (other spec fields pass through) and the catalog
+/// returned by `{"errors": true}`. `more` is a pointer to further help or a search flag
+/// indicating that matches were left out.
 pub fn describe_output_schema() -> Value {
     json!({
         "type": "object",
@@ -1092,11 +1100,13 @@ pub fn describe_output_schema() -> Value {
                         "code": {"type": "string"},
                         "meaning": {"type": "string"},
                         "fix": {"type": "string"},
-                        "retryable": {"type": "boolean"}
+                        "retryable": {"type": "boolean"},
+                        "exit": {"type": "integer"}
                     },
-                    "required": ["code", "meaning", "fix", "retryable"]
+                    "required": ["code", "meaning", "fix", "retryable", "exit"]
                 }
-            }
+            },
+            "exit_codes": {"type": "object", "additionalProperties": {"type": "string"}}
         }
     })
 }

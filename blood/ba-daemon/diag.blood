@@ -55,21 +55,23 @@ pub fn diag_stop_thread(ctx: DaemonCtx) needs { Os } {
     Os.control_wake()
 }
 
-/// Wait for either the signal handler's wake or an activity sample requested by the actor.
-pub fn diag_heartbeat_thread() needs { Os, ba_bridge.Bridge, std.sys.Stdio } {
+/// Wait for a signal, an activity sample requested by the actor, or teardown.
+pub fn diag_heartbeat_thread() needs { Os, ba_bridge.Bridge, std.sys.Stdio, std.sys.Clock, std.sys.Process } {
     let ctx = ctx_load()
     let meta = ctx_get_meta(ctx)
-    let pid = Os.getpid()
+    let pid = os_getpid()
     loop {
         if Os.control_wait() != 0 {
-            lc_request_actor_stop(ctx)
+            let err = "control wait failed (errno ${Os.last_errno()})"
+            std.sys.Stdio.eprintln("ba-daemon: ${err}")
+            lc_request_actor_stop(ctx, err)
             break
         }
         if Os.atomic_load(ctx.diag_state) == DIAG_STOP {
             break
         }
         if Os.signal_received() != 0i32 {
-            lc_request_actor_stop(ctx)
+            lc_request_actor_stop(ctx, "Daemon interrupted by signal")
             break
         }
         if Os.atomic_cas(ctx.diag_state, DIAG_SAMPLE, DIAG_IDLE) == 1 {

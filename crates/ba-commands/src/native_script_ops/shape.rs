@@ -2,7 +2,7 @@
 //! only its target Mesh in the live DOM, never a second stage or a temporary blend.
 use super::{host, rna, scope::{Run, with_run}};
 use ba_core::dom::{Handle, Kind, MeshPublish, NativeEngine, WrittenMesh, mesh::MeshGeometry};
-use ba_native_script::{Geometry, ShapeInput, Transform};
+use ba_native_script::{Geometry, ShapeDiagnostic, ShapeInput, Transform, shape_exception};
 use ba_protocol::{CommandError, ErrorCode};
 use psychoscript::{CompiledModule, HostValue};
 use serde_json::{Value, json};
@@ -97,6 +97,17 @@ pub(super) fn factory() -> HostValue {
 
 fn invalid(message: impl Into<String>) -> CommandError {
     CommandError::new(ErrorCode::ValidationError, message)
+}
+
+fn shape_error(error: anyhow::Error) -> CommandError {
+    let mut result = invalid(format!("{error:#}"));
+    if let Some(diagnostic) = error.downcast_ref::<ShapeDiagnostic>() {
+        result = result.with_details(json!({"code": &*diagnostic.code}));
+        if let Some(hint) = diagnostic.fix_hint() {
+            result = result.with_fix_hint(hint);
+        }
+    }
+    result
 }
 
 /// The matrix a part is read at: a pose sampled but not flushed, else the
@@ -296,7 +307,9 @@ fn native_primitive(run: &mut Run<'_>, params: &Value) -> Result<Value, CommandE
 }
 
 fn commit(run: &mut Run<'_>, params: &Value) -> Result<Value, CommandError> {
-    let name = params["name"].as_str().ok_or_else(|| invalid("error[BA201]: supply a part name"))?;
+    let name = params["name"].as_str().ok_or_else(|| {
+        shape_error(ShapeDiagnostic::new("BA201", "the part has no name | fix: supply a part name").into())
+    })?;
     let (mesh, uv) = run.shapes.mesh(&params["id"], true).map_err(|e| invalid(e.to_string()))?;
     let geom = ba_native_script::blender_mesh(mesh.positions.clone(),&mesh.indices,uv.to_vec());
     let replace = params["replace"] == true;
@@ -470,7 +483,7 @@ fn simulate(run: &mut Run<'_>, kind: &str, params: &Value) -> Result<Value, Comm
     if run.cancelled() {
         return Err(CommandError::new(ErrorCode::JobCancelled,"shape simulation cancelled"));
     }
-    let (mut result, meshes) = simulated.map_err(|error| invalid(error.to_string()))?;
+    let (mut result, meshes) = simulated.map_err(shape_error)?;
     if meshes.is_empty() {
         return Ok(result);
     }
@@ -570,7 +583,7 @@ fn kernel(run: &mut Run<'_>, params: &Value) -> Result<Value, CommandError> {
             options["path"] = json!(path);
             let root = run.policy.root.as_deref().filter(|root| path.starts_with(root)).or_else(|| path.parent());
             let result = ba_native_script::import_into(run.engine,root,&options)
-                .map_err(|error| invalid(format!("{error:#}")))?;
+                .map_err(shape_error)?;
             run.wrote = true;
             run.touched = true;
             return Ok(result);
@@ -623,12 +636,12 @@ fn kernel(run: &mut Run<'_>, params: &Value) -> Result<Value, CommandError> {
         let data = run.jail.read_bytes("read_bytes", path, 0, Some(24), run.max_array_length, run.max_heap_bytes)?;
         let png = data.as_slice();
         if png.len() != 24 || &png[..8] != b"\x89PNG\r\n\x1a\n" || &png[12..16] != b"IHDR" {
-            return Err(invalid(format!("error[BA105]: '{path}' is truncated or not a valid PNG image")));
+            return Err(shape_error(ShapeDiagnostic::new("BA105", format!("'{path}' is truncated or not a valid PNG image")).into()));
         }
         let width = u32::from_be_bytes(png[16..20].try_into().unwrap());
         let height = u32::from_be_bytes(png[20..24].try_into().unwrap());
         if width == 0 || height == 0 {
-            return Err(invalid(format!("error[BA105]: '{path}' has zero dimensions")));
+            return Err(shape_error(ShapeDiagnostic::new("BA105", format!("'{path}' has zero dimensions")).into()));
         }
         return Ok(json!({"width":width,"height":height}));
     }
@@ -643,7 +656,7 @@ fn kernel(run: &mut Run<'_>, params: &Value) -> Result<Value, CommandError> {
     } else {
         Value::Null
     };
-    let result = run.shapes.evaluate(params, inputs, metadata).map_err(|e| invalid(e.to_string()))?;
+    let result = run.shapes.evaluate(params, inputs, metadata).map_err(shape_error)?;
     if kind == "skin" {
         bind_skin(run,params,&result)?;
     }
@@ -663,7 +676,13 @@ pub(super) fn function() -> HostValue {
         }) {
             Some(Ok(value)) => Ok(HostValue::from_json(&value)),
             Some(Err(error)) if error.code == ErrorCode::JobCancelled => Err(HostValue::Interrupt),
-            Some(Err(error)) => Err(psychoscript::Failure::new("TypeError", error.message).into()),
+            Some(Err(error)) => {
+                if let Some(code) = error.details.as_ref().and_then(|details| details["code"].as_str()) {
+                    Err(shape_exception(code, error.message, error.fix_hint.as_deref()))
+                } else {
+                    Err(psychoscript::Failure::new("TypeError", error.message).into())
+                }
+            }
             None => Err(psychoscript::Failure::new("TypeError", "shape has no active document").into()),
         }
     }))

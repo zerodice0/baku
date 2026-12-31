@@ -28,18 +28,18 @@ fn dist_point_segment(p: Vec3, a: Vec3, b: Vec3) -> f32 {
 
 /// Validate bone definitions (unique names, valid parents, acyclic, head != tail) and return topologically ordered bones.
 pub(super) fn validate(p: &Value) -> Result<Value> {
-    let bones = p["bones"].as_array().context("error[BA301]: rig requires bones array")?;
-    ensure!(!bones.is_empty(), "error[BA301]: rig requires at least one bone");
+    let bones = p["bones"].as_array().ok_or_else(|| diag::Diagnostic::new("BA301", "rig requires a bones array"))?;
+    ensure!(!bones.is_empty(), diag::Diagnostic::new("BA301", "rig requires at least one bone"));
     let mut by_name: HashMap<String, usize> = HashMap::new();
     for (i, b) in bones.iter().enumerate() {
-        let name = b["name"].as_str().filter(|s| !s.is_empty()).context("error[BA201]: bone missing name")?;
-        ensure!(name.len() < 64, "error[BA201]: bone name '{name}' exceeds 63 chars");
+        let name = b["name"].as_str().filter(|s| !s.is_empty()).ok_or_else(|| diag::Diagnostic::new("BA201", "bone is missing a name | fix: give every bone a unique name"))?;
+        ensure!(name.len() < 64, diag::Diagnostic::new("BA201", format!("bone name '{name}' exceeds 63 bytes | fix: use a shorter name")));
         if by_name.insert(name.to_owned(), i).is_some() {
-            bail!("error[BA201]: duplicate bone name '{name}'");
+            bail!(diag::Diagnostic::new("BA201", format!("duplicate bone name '{name}' | fix: give every bone a unique name")));
         }
         let h = v3(&b["head"])?;
         let t = v3(&b["tail"])?;
-        ensure!(h.distance(t) > 1e-5, "error[BA303]: bone '{name}' has zero length (head == tail)");
+        ensure!(h.distance(t) > 1e-5, diag::Diagnostic::new("BA303", format!("bone '{name}' has zero length (head == tail) | fix: separate its head and tail")));
     }
     // Check parents exist & no cycle
     let mut state = vec![0u8; bones.len()]; // 0=unvisited, 1=visiting, 2=done
@@ -47,7 +47,7 @@ pub(super) fn validate(p: &Value) -> Result<Value> {
     fn visit(i: usize, bones: &[Value], by_name: &HashMap<String, usize>, state: &mut [u8], order: &mut Vec<usize>) -> Result<()> {
         if state[i] == 2 { return Ok(()); }
         if state[i] == 1 {
-            bail!("error[BA303]: cyclic bone parent chain involving '{}'", bones[i]["name"].as_str().unwrap_or("?"));
+            bail!(diag::Diagnostic::new("BA303", format!("cyclic bone parent chain involving '{}' | fix: remove one parent link in the cycle", bones[i]["name"].as_str().unwrap_or("?"))));
         }
         state[i] = 1;
         if let Some(pn) = bones[i]["parent"].as_str().filter(|s| !s.is_empty()) {
@@ -70,11 +70,11 @@ pub(super) fn validate(p: &Value) -> Result<Value> {
 
 /// Compute normalized per-vertex bone weights (`"auto"`, single bone name, or explicit `{ Bone: mask }`).
 pub(super) fn compute_skin(draft: &Draft, p: &Value) -> Result<Value> {
-    let part = p["part"].as_str().context("error[BA301]: skin requires part name")?;
+    let part = p["part"].as_str().ok_or_else(|| diag::Diagnostic::new("BA301", "skin requires a part name"))?;
     let obj = draft.doc.meshes.iter().find(|m| m.name == part).ok_or_else(|| {
         diag::err("BA202", format!("part '{part}' not found"), Some(part), "commit part with .put() before .skin()", None)
     })?;
-    let bones = p["bones"].as_array().context("error[BA301]: skin requires rig bones")?;
+    let bones = p["bones"].as_array().ok_or_else(|| diag::Diagnostic::new("BA301", "skin requires rig bones"))?;
     let groups: Vec<String> = bones.iter().filter_map(|b| b["name"].as_str().map(str::to_owned)).collect();
     let segs: Vec<(Vec3, Vec3)> = bones
         .iter()
@@ -152,7 +152,7 @@ pub(super) fn compute_skin(draft: &Draft, p: &Value) -> Result<Value> {
             weights_out.push(row);
         }
     } else {
-        bail!("error[BA301]: skin mode must be 'auto', a bone name, or {{ BoneName: mask }}");
+        bail!(diag::Diagnostic::new("BA301", "skin mode must be 'auto', a bone name, or { BoneName: mask }"));
     }
     Ok(json!({ "ok": true, "groups": groups, "vertices": verts.len(), "weights": weights_out }))
 }

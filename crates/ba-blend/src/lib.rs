@@ -49,6 +49,8 @@ pub type Result<T> = std::result::Result<T, Error>;
 pub enum Error {
     #[error("invalid blend: {0}")]
     Invalid(&'static str),
+    #[error("linked library '{path}': {source}")]
+    LinkedLibrary { path: String, source: Box<Error> },
     #[error(transparent)]
     Io(#[from] std::io::Error),
 }
