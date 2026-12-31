@@ -132,24 +132,36 @@ impl Grid {
         (p.is_finite() && p.cmpge(Vec3::ZERO).all() && p.cmplt(Vec3::from_array(self.dims.map(|n| n as f32))).all())
             .then(|| self.index(p.to_array().map(|v| v as usize)))
     }
+    #[inline]
     fn sample_cell(self, p: Vec3, offset: Vec3) -> ([usize; 3], [usize; 3], Vec3) {
-        let q = (p - offset).clamp(Vec3::ZERO, Vec3::from_array(self.dims.map(|n| (n - 1) as f32)));
+        let [nx, ny, nz] = self.dims;
+        let q = (p - offset).clamp(Vec3::ZERO, Vec3::new((nx - 1) as f32, (ny - 1) as f32, (nz - 1) as f32));
         let floor = q.floor();
-        let low = floor.to_array().map(|x| x as usize);
-        let hi = std::array::from_fn(|a| (low[a] + 1).min(self.dims[a] - 1));
-        (low, hi, q - floor)
+        let (x, y, z) = (floor.x as usize, floor.y as usize, floor.z as usize);
+        ([x, y, z], [(x + 1).min(nx - 1), (y + 1).min(ny - 1), (z + 1).min(nz - 1)], q - floor)
     }
+
+    #[inline]
+    fn stencil_indices(self, lo: [usize; 3], hi: [usize; 3]) -> [usize; 8] {
+        let dx = hi[0] - lo[0];
+        let dy = (hi[1] - lo[1]) * self.stride[1];
+        let dz = (hi[2] - lo[2]) * self.stride[2];
+        let base = self.index(lo);
+        let a = base + dy;
+        let b = base + dz;
+        let c = b + dy;
+        [base, base + dx, a, a + dx, b, b + dx, c, c + dx]
+    }
+
+    #[inline]
     fn interpolate_stencil(self, p: Vec3, offset: Vec3) -> ([usize; 8], [f32; 8], [usize; 3], [usize; 3]) {
         let (lo, hi, t) = self.sample_cell(p, offset);
-        let base = self.index(lo);
-        let [dx, dy, dz] = std::array::from_fn(|a| (hi[a] - lo[a]) * self.stride[a]);
-        let offsets = [0, dx, dy, dx + dy, dz, dz + dx, dz + dy, dz + dx + dy];
-        let x = [1. - t.x, t.x];
-        let y = [1. - t.y, t.y];
-        let z = [1. - t.z, t.z];
-        let xy = [x[0] * y[0], x[1] * y[0], x[0] * y[1], x[1] * y[1]];
-        let weights = std::array::from_fn(|j| xy[j & 3] * z[j >> 2]);
-        (offsets.map(|o| base + o), weights, lo, hi)
+        let (x, y, z) = (1. - t.x, 1. - t.y, 1. - t.z);
+        let a = x * y;
+        let b = t.x * y;
+        let c = x * t.y;
+        let d = t.x * t.y;
+        (self.stencil_indices(lo, hi), [a * z, b * z, c * z, d * z, a * t.z, b * t.z, c * t.z, d * t.z], lo, hi)
     }
     pub fn stencil(self, p: Vec3, offset: Vec3) -> ([usize; 8], [f32; 8], [Vec3; 8]) {
         let (ids, weights, lo, hi) = self.interpolate_stencil(p, offset);
@@ -168,9 +180,8 @@ impl Grid {
     }
     pub fn component_gradient(self, data:&[[f32;3]], p:Vec3, axis:usize)->[f32;3] {
         let offset=Vec3::splat(0.5)-0.5*AXIS[axis];
-        let q=(p-offset).clamp(Vec3::ZERO,Vec3::from_array(self.dims.map(|n|(n-1) as f32)));
-        let t=q-q.floor();
-        let (ids,_,_,_)=self.interpolate_stencil(p,offset);
+        let (lo,hi,t)=self.sample_cell(p,offset);
+        let ids=self.stencil_indices(lo,hi);
         std::array::from_fn(|a| {
             let b=(a+1)%3;
             let c=(a+2)%3;
@@ -210,10 +221,13 @@ impl Grid {
     pub fn neighbors(self,i:usize,c:[usize;3])->impl Iterator<Item=usize> {
         (0..3).flat_map(move |a|[true,false].into_iter().filter_map(move |plus|self.adjacent(i,c,a,plus)))
     }
+    #[inline]
     fn clamp_stencil(self, p:Vec3)->[usize;8] {
-        let lo=p.to_array().map(|x|x.max(0.) as usize);
-        let lo:[usize;3]=std::array::from_fn(|a|lo[a].min(self.dims[a].saturating_sub(2)));
-        std::array::from_fn(|j|self.index(std::array::from_fn(|a|(lo[a]+((j>>a)&1)).min(self.dims[a]-1))))
+        let [nx, ny, nz] = self.dims;
+        let x = (p.x.max(0.) as usize).min(nx.saturating_sub(2));
+        let y = (p.y.max(0.) as usize).min(ny.saturating_sub(2));
+        let z = (p.z.max(0.) as usize).min(nz.saturating_sub(2));
+        self.stencil_indices([x, y, z], [(x + 1).min(nx - 1), (y + 1).min(ny - 1), (z + 1).min(nz - 1)])
     }
     pub fn centered_stencil(self,p:Vec3)->CenteredStencil {
         let (indices,weights,_,_)=self.interpolate_stencil(p,Vec3::splat(0.5));
@@ -227,7 +241,7 @@ impl Grid {
     }
 }
 
-pub(crate) fn advect(g: Grid, velocity: &[[f32; 3]], valid: &[u8], dt: f32, field: &mut [f32], first: &mut [f32], result: &mut [f32]) {
+pub(crate) fn advect(g: Grid, velocity: &[[f32; 3]], valid: &[u8], dt: f32, field: &mut Vec<f32>, first: &mut [f32], result: &mut Vec<f32>) {
     fill_cells(g,first,|i,c| {
         if g.boundary(c) {return 0.;}
         let p=Vec3::from_array(c.map(|v|v as f32+0.5));
@@ -246,10 +260,10 @@ pub(crate) fn advect(g: Grid, velocity: &[[f32; 3]], valid: &[u8], dt: f32, fiel
         let corrected=first[i]+0.5*(field[i]-g.scalar(first,pos+Vec3::splat(0.5)+travel));
         if corrected>=low && corrected<=high {corrected}else{first[i]}
     });
-    field.copy_from_slice(result);
+    std::mem::swap(field, result);
 }
 
-pub(crate) fn advect_centered_vec(g:Grid,velocity:&[[f32;3]],valid:&[u8],dt:f32,field:&mut[[f32;3]],first:&mut[[f32;3]],result:&mut[[f32;3]]) {
+pub(crate) fn advect_centered_vec(g:Grid,velocity:&[[f32;3]],valid:&[u8],dt:f32,field:&mut Vec<[f32;3]>,first:&mut[[f32;3]],result:&mut Vec<[f32;3]>) {
     fill_cells(g,first,|i,c|{
         if g.boundary(c){return [0.;3];}
         g.centered_vector(field,Vec3::from_array(c.map(|v|v as f32+0.5))-dt*g.centered(velocity,i,c)).to_array()
@@ -264,12 +278,12 @@ pub(crate) fn advect_centered_vec(g:Grid,velocity:&[[f32;3]],valid:&[u8],dt:f32,
             .map(|j|Vec3::from_array(field[j])).fold((Vec3::splat(f32::INFINITY),Vec3::splat(f32::NEG_INFINITY)),|(lo,hi),x|(lo.min(x),hi.max(x)));
         if v.cmpge(lo).all() && v.cmple(hi).all(){v.to_array()}else{first[i]}
     });
-    field.copy_from_slice(result);
+    std::mem::swap(field, result);
 }
 
 // Liquid uses a zero border for the predictors and corrects only between two
 // liquid cells. The free surface and the surrounding air use the first pass.
-pub(crate) fn advect_liquid_mac(g:Grid,fluid:&[u8],dt:f32,vel:&mut[[f32;3]],first:&mut[[f32;3]],out:&mut[[f32;3]]) {
+pub(crate) fn advect_liquid_mac(g:Grid,fluid:&[u8],dt:f32,vel:&mut Vec<[f32;3]>,first:&mut[[f32;3]],out:&mut Vec<[f32;3]>) {
     let trace=|i:usize,a:usize|{
         let left=i-g.stride[a];
         dt*Vec3::from_array(std::array::from_fn(|b|{
@@ -299,10 +313,10 @@ pub(crate) fn advect_liquid_mac(g:Grid,fluid:&[u8],dt:f32,vel:&mut[[f32;3]],firs
             if v>=lo && v<=hi {v}else{fwd}
         })
     });
-    vel.copy_from_slice(out);
+    std::mem::swap(vel, out);
 }
 
-pub(crate) fn advect_mac(g: Grid, valid: &[u8], dt: f32, velocity: &mut [[f32; 3]], first: &mut [[f32; 3]], result: &mut [[f32; 3]]) {
+pub(crate) fn advect_mac(g: Grid, valid: &[u8], dt: f32, velocity: &mut Vec<[f32; 3]>, first: &mut [[f32; 3]], result: &mut Vec<[f32; 3]>) {
     fill_cells(g, first, |i,c| std::array::from_fn(|a| {
         if valid[i] == 0 { return velocity[i][a]; }
         let p = Vec3::from_array(c.map(|v|v as f32+0.5)) - 0.5 * AXIS[a];
@@ -319,5 +333,58 @@ pub(crate) fn advect_mac(g: Grid, valid: &[u8], dt: f32, velocity: &mut [[f32; 3
         let (low, high) = ids.into_iter().fold((velocity[ids[0]][a], velocity[ids[0]][a]), |(l, h), j| (l.min(velocity[j][a]), h.max(velocity[j][a])));
         if value>=low && value<=high {value}else{first[i][a]}
     }));
-    velocity.copy_from_slice(result);
+    std::mem::swap(velocity, result);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stencil_lanes_match_reference_on_clamped_and_collapsed_axes() {
+        for dims in [[7, 6, 5], [1, 6, 1]] {
+            let grid = Grid::new(dims).unwrap();
+            for p in [
+                Vec3::new(3.75, 2.1, 1.5), Vec3::new(-0.0, 0.125, -0.5),
+                Vec3::new(6.0, 5.75, 4.0), Vec3::splat(10.0),
+            ] {
+                for offset in [Vec3::splat(0.5), Vec3::new(0.5, 0., 0.5)] {
+                    let q = (p - offset).clamp(Vec3::ZERO, Vec3::from_array(dims.map(|n| (n - 1) as f32)));
+                    let floor = q.floor();
+                    let lo = floor.to_array().map(|x| x as usize);
+                    let hi: [usize; 3] = std::array::from_fn(|a| (lo[a] + 1).min(dims[a] - 1));
+                    let t = q - floor;
+                    let ids = std::array::from_fn(|j| grid.index(std::array::from_fn(|a| {
+                        if j & (1 << a) == 0 { lo[a] } else { hi[a] }
+                    })));
+                    let weights = std::array::from_fn(|j| {
+                        let axis = |a: usize| if j & (1 << a) == 0 { 1. - t[a] } else { t[a] };
+                        ((axis(0) * axis(1)) * axis(2)).to_bits()
+                    });
+                    let (actual_ids, actual_weights, _, _) = grid.interpolate_stencil(p, offset);
+                    assert_eq!(actual_ids, ids);
+                    assert_eq!(actual_weights.map(f32::to_bits), weights);
+                }
+                let lo = std::array::from_fn::<_, 3, _>(|a| {
+                    (p[a].max(0.) as usize).min(dims[a].saturating_sub(2))
+                });
+                assert_eq!(grid.clamp_stencil(p), std::array::from_fn(|j| {
+                    grid.index(std::array::from_fn(|a| (lo[a] + ((j >> a) & 1)).min(dims[a] - 1)))
+                }));
+            }
+        }
+    }
+
+    #[test]
+    fn scalar_advection_reuses_output_and_keeps_boundary_predictor() {
+        let g = Grid::new([3, 3, 3]).unwrap();
+        let (mut field, mut first, mut result) = (vec![5.; g.len], vec![1.; g.len], vec![-1.; g.len]);
+        let result_ptr = result.as_ptr();
+        let field_ptr = field.as_ptr();
+        advect(g, &vec![[0.; 3]; g.len], &vec![1; g.len], 0.25, &mut field, &mut first, &mut result);
+        assert_eq!(field[g.index([1; 3])].to_bits(), 5f32.to_bits());
+        assert!(field.iter().enumerate().all(|(i, x)| i == g.index([1; 3]) || x.to_bits() == 0));
+        assert_eq!(field.as_ptr(), result_ptr);
+        assert_eq!(result.as_ptr(), field_ptr);
+    }
 }

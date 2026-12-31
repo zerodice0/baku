@@ -91,8 +91,9 @@ pub(crate) struct DeviceTriangle {
     pub dy: [f32;4],
     pub depth: [f32;4],
     pub normals: [[f32;4];3],
-    pub fixed: [[i32;4];3],
 }
+
+pub(crate) type DeviceEdges = [[i32;4];3];
 
 pub(crate) struct SurfaceRaster {
     triangles: Vec<surface_draw::Triangle>,
@@ -179,16 +180,37 @@ impl SurfaceRaster {
         ]
     }
 
-    pub(crate) fn device_triangles(&self, offset: Vec2, min: [usize;2], max: [usize;2],
-        output: &mut Vec<DeviceTriangle>,
-    ) -> bool {
-        output.clear();
-        output.reserve(self.triangles.len());
-        for (index,t) in self.triangles.iter().enumerate() {
-            let projected = self.projected.get(index).copied();
+    fn device_rows(&self, min: [usize;2], max: [usize;2])
+        -> impl Iterator<Item = (&surface_draw::Triangle, Option<[Vec2;3]>, [usize;2], [usize;2])> + '_
+    {
+        self.triangles.iter().enumerate().filter_map(move |(index,t)| {
             let lo = [0,1].map(|a| t.min[a].saturating_sub(1).max(min[a]));
             let hi = [0,1].map(|a| t.max[a].saturating_add(1).min(max[a]));
-            if lo[0]>=hi[0] || lo[1]>=hi[1] { continue; }
+            (lo[0]<hi[0] && lo[1]<hi[1]).then(|| (t,self.projected.get(index).copied(),lo,hi))
+        })
+    }
+
+    pub(crate) fn device_bounds(&self, min: [usize;2], max: [usize;2])
+        -> impl Iterator<Item = ([usize;2], [usize;2])> + '_
+    {
+        self.device_rows(min,max).map(|(_,_,lo,hi)| (lo,hi))
+    }
+
+    pub(crate) fn device_triangles(&self, min: [usize;2], max: [usize;2]) -> impl Iterator<Item = DeviceTriangle> + '_ {
+        self.device_rows(min,max).map(|(t,projected,lo,hi)| DeviceTriangle {
+            min:lo.map(|n| n as u32),max:hi.map(|n| n as u32),
+            base:t.base.extend(f32::from_bits(t.material)).to_array(),
+            dx:t.dx.extend(if projected.is_some() { 1. } else { 0. }).to_array(),
+            dy:t.dy.extend(0.).to_array(),depth:t.depth.extend(f32::from_bits(u32::from(t.smooth))).to_array(),
+            normals:t.normals.map(|n| n.extend(0.).to_array()),
+        })
+    }
+
+    pub(crate) fn device_edges(&self, offset: Vec2, min: [usize;2], max: [usize;2],
+        output: &mut Vec<DeviceEdges>,
+    ) -> bool {
+        output.clear();
+        for (_,projected,lo,hi) in self.device_rows(min,max) {
             let mut fixed = [[0;4];3];
             if let Some(projected) = projected {
                 for (out,edge) in fixed.iter_mut().zip(fixed_edges(projected,offset)) {
@@ -200,11 +222,7 @@ impl SurfaceRaster {
                     *out = [edge.dx as i32,edge.dy as i32,bias as i32,0];
                 }
             }
-            output.push(DeviceTriangle { min:lo.map(|n| n as u32),max:hi.map(|n| n as u32),
-                base:t.base.extend(f32::from_bits(t.material)).to_array(),
-                dx:t.dx.extend(if projected.is_some() { 1. } else { 0. }).to_array(),
-                dy:t.dy.extend(0.).to_array(),depth:t.depth.extend(f32::from_bits(u32::from(t.smooth))).to_array(),
-                normals:t.normals.map(|n| n.extend(0.).to_array()),fixed });
+            output.push(fixed);
         }
         true
     }

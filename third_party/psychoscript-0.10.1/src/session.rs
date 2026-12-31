@@ -813,21 +813,35 @@ impl<'a> HostCtx<'a> {
         number: f64,
     ) -> Result<Val<'a>, Val<'a>> {
         let key = self.key(property);
+        self.copy_object_template(template, Some((key, number)))
+    }
+
+    /// Clone the shape, own properties and handlers of an ordinary or host-items template.
+    pub fn clone_object_template(&mut self, template: Val<'a>) -> Result<Val<'a>, Val<'a>> {
+        self.copy_object_template(template, None)
+    }
+
+    fn copy_object_template(
+        &mut self, template: Val<'a>, replacement: Option<(crate::strings::Atom, f64)>,
+    ) -> Result<Val<'a>, Val<'a>> {
         if self.vm.heap.marking {
             self.vm.gc_shade_value(template.v);
         }
-        let obj = match template.v {
-            Value::Obj(id) => &self.vm.heap[id as usize],
-            _ => return Err(self.type_error("expected an object template")),
-        };
+        let Value::Obj(id) = template.v else { return Err(self.type_error("expected an object template")); };
+        let obj = &self.vm.heap[id as usize];
         if !matches!(&obj.kind, Kind::Ordinary | Kind::HostItems(_)) {
             return Err(self.type_error("expected an ordinary or host-items template"));
         }
-        let Some(slot) = obj.props.find(key, &self.vm.shapes) else {
-            return Err(self.type_error("missing template property"));
-        };
+        let slot = if let Some((key, number)) = replacement {
+            let Some(slot) = obj.props.find(key, &self.vm.shapes) else {
+                return Err(self.type_error("missing template property"));
+            };
+            Some((slot, number))
+        } else { None };
         let mut obj = obj.clone_boot().expect("ordinary and host-items objects are cloneable");
-        obj.props.set_slot_at(slot, Slot::pack(Value::Num(number)), &self.vm.shapes);
+        if let Some((slot, number)) = slot {
+            obj.props.set_slot_at(slot, Slot::pack(Value::Num(number)), &self.vm.shapes);
+        }
         obj.visit = 0;
         obj.contained = false;
         Ok(Val::of(Value::Obj(self.vm.alloc(obj))))

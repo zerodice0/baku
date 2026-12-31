@@ -83,11 +83,21 @@ fn frame(args: Vec<HostValue>) -> Host {
                 psychoscript::TypedArray::new(psychoscript::TypedKind::F32, bytes).expect("whole particle words"),
             ));
         }
-        let (data, warnings) = if include_hair_keys {
-            run.engine.particle_rna_data(system, None)?
-        } else {
-            run.engine.particle_frame_data(system, None)?
-        };
+        if include_hair_keys {
+            use ba_core::dom::ParticleRnaFrame;
+            let (data, warnings) = run.engine.particle_rna_data(system, None)?;
+            append_warnings(run, warnings);
+            return Ok(match data {
+                ParticleRnaFrame::Rows(rows) => HostValue::from_json(&rows),
+                ParticleRnaFrame::Hair { parents, keys } => {
+                    let words = |bytes| HostValue::TypedArray(
+                        psychoscript::TypedArray::new(psychoscript::TypedKind::F32, bytes).expect("whole hair words"),
+                    );
+                    HostValue::object([("hair_parents", words(parents)), ("hair_keys", words(keys))])
+                }
+            });
+        }
+        let (data, warnings) = run.engine.particle_frame_data(system, None)?;
         append_warnings(run, warnings);
         Ok(HostValue::from_json(&data))
     })

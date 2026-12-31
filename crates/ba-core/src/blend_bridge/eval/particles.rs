@@ -377,6 +377,7 @@ pub struct Simulation<'a> {
     emitter: Option<EmitterMotion>,
     frame_cage: Option<(f32, history::Frame)>,
     seed: i64,
+    birth: BirthSettings,
     particles: Vec<Particle>,
     step_snapshot: Vec<Particle>,
     initial: Vec<Particle>,
@@ -411,18 +412,17 @@ struct EmitterMotion {
     mesh: Mesh,
     reference: Option<Mesh>,
     current: Option<Mesh>,
-    count: usize,
 }
 
 impl EmitterMotion {
-    fn sample(&self, mut root: Root, transform: Mat4, part: Value<'_>, seed: i64) -> Particle {
+    fn sample(&self, mut root: Root, transform: Mat4, settings: &BirthSettings) -> Particle {
         let mesh = self
             .current
             .as_ref()
             .or(self.reference.as_ref())
             .unwrap_or(&self.mesh);
         if let (Some(mesh), Some(reference)) = (&self.current, &self.reference) {
-            if part.int("from") == 0 {
+            if settings.from_vertex {
                 if let Some(p) = mesh.positions.get(root.element) {
                     root.position = *p;
                 }
@@ -447,7 +447,7 @@ impl EmitterMotion {
                 }
             }
         }
-        birth(root, mesh, transform, part, seed, self.count)
+        birth(root, mesh, transform, settings)
     }
 }
 
@@ -553,9 +553,10 @@ impl<'a> Simulation<'a> {
         if part.ptr("adt") != 0 {
             notices.push("animated particle settings are sampled at the current frame".into());
         }
+        let birth_settings = BirthSettings::new(part, seed, count, physics);
         let mut particles = Vec::with_capacity(sample.len());
         sample.retain(|&root| {
-            let mut p = birth(root, mesh, transform, part, seed, count);
+            let mut p = birth(root, mesh, transform, &birth_settings);
             if texture {
                 let normalized_index = root.birth_index as f32 / count as f32;
                 let mut values = [1.; 14];
@@ -591,7 +592,6 @@ impl<'a> Simulation<'a> {
             mesh: source.clone(),
             reference: deform.then(|| mesh.clone()),
             current: None,
-            count,
         });
         let active = scene(file);
         let gravity = active
@@ -766,6 +766,7 @@ impl<'a> Simulation<'a> {
             history,
             frame_cage: None,
             seed,
+            birth: birth_settings,
             particles,
             initial,
             roots: if texture || emitter.is_some() {
@@ -825,6 +826,10 @@ impl<'a> Simulation<'a> {
 
     pub(crate) fn rows(&self) -> &[Particle] {
         &self.particles
+    }
+
+    pub(crate) fn into_rows(self) -> Vec<Particle> {
+        self.particles
     }
 
     pub(crate) fn visit_keyed_emission(
@@ -997,10 +1002,10 @@ impl<'a> Simulation<'a> {
                 .1
                 .world(self.file, em.owner)
         };
-        let mut sample = em.sample(self.roots[i], matrix, self.part, self.seed);
-        if dt > 0. && self.part.int("phystype") != 3 && self.part.float("obfac") != 0. {
+        let mut sample = em.sample(self.roots[i], matrix, &self.birth);
+        if dt > 0. && !self.birth.boid && self.birth.inherit_velocity != 0. {
             sample.velocity +=
-                (sample.position - self.particles[i].position) * (self.part.float("obfac") / dt);
+                (sample.position - self.particles[i].position) * (self.birth.inherit_velocity / dt);
         }
         if let Some((texture, mesh)) = &self.texture {
             let start = self.initial[i];
@@ -1385,25 +1390,69 @@ impl<'a> Simulation<'a> {
     }
 }
 
-fn birth(
-    root: Root,
-    mesh: &Mesh,
-    transform: Mat4,
-    part: Value<'_>,
+struct BirthSettings {
     seed: i64,
-    count: usize,
-) -> Particle {
+    from_vertex: bool,
+    boid: bool,
+    count: f32,
+    frame: f32,
+    span: f32,
+    lifetime: f32,
+    random_lifetime: f32,
+    size: f32,
+    random_size: f32,
+    boid_health: f32,
+    rotation_mode: i64,
+    tangent: f32,
+    tangent_cos: f32,
+    tangent_sin: f32,
+    object_velocity: [f32; 3],
+    inherit_velocity: f32,
+    normal_velocity: f32,
+    random_velocity: f32,
+    random_rotation: f32,
+    phase: f32,
+    random_phase: f32,
+    angular_mode: i64,
+    angular_factor: f32,
+}
+
+impl BirthSettings {
+    fn new(part: Value<'_>, seed: i64, count: usize, physics: i64) -> Self {
+        let frame = part.float("sta");
+        let tangent = part.float("tanfac");
+        let rotation_mode = part.int("rotmode");
+        let boid = physics == 3;
+        let (tangent_cos, tangent_sin) = if !boid && (tangent != 0. || rotation_mode == 9) {
+            let angle = std::f32::consts::PI * part.float("tanphase");
+            (angle.cos(), angle.sin())
+        } else { (0., 0.) };
+        Self {
+            seed, from_vertex: part.int("from") == 0, boid, count: count as f32,
+            frame, span: part.float("end") - frame,
+            lifetime: part.float("lifetime"), random_lifetime: part.float("randlife"),
+            size: part.float("size"), random_size: part.float("randsize"),
+            boid_health: if boid { part.follow("boids").map_or(1., |b| b.float("health")) } else { 0. },
+            rotation_mode, tangent, tangent_cos, tangent_sin, object_velocity: part.floats("ob_vel"),
+            inherit_velocity: part.float("obfac"), normal_velocity: part.float("normfac"),
+            random_velocity: part.float("randfac"), random_rotation: part.float("randrotfac"),
+            phase: part.float("phasefac"), random_phase: part.float("randphasefac"),
+            angular_mode: part.int("avemode"), angular_factor: part.float("avefac"),
+        }
+    }
+}
+
+fn birth(root: Root, mesh: &Mesh, transform: Mat4, settings: &BirthSettings) -> Particle {
     let i = root.birth_index as u32;
-    let frame = part.float("sta");
-    let birth = frame + (part.float("end") - frame) * (i as f32 / count as f32);
-    let death =
-        birth + part.float("lifetime") * (1. - part.float("randlife") * psys_frand(seed, i + 21));
-    let size = part.float("size") * (1. - part.float("randsize") * psys_frand(seed, i + 1));
+    let seed = settings.seed;
+    let birth = settings.frame + settings.span * (i as f32 / settings.count);
+    let death = birth + settings.lifetime * (1. - settings.random_lifetime * psys_frand(seed, i + 21));
+    let size = settings.size * (1. - settings.random_size * psys_frand(seed, i + 1));
     let normal = transform
         .transform_vector3(root.normal.into())
         .normalize_or_zero();
     let position = transform.transform_point3(root.position.into());
-    if part.int("phystype") == 3 {
+    if settings.boid {
         let angular = if normal.z.abs() == 1. {
             (position - transform.w_axis.truncate()).normalize_or_zero()
         } else {
@@ -1425,7 +1474,7 @@ fn birth(
             rotation,
             angular,
             boid_acceleration: Vec3::ZERO,
-            boid_health: part.follow("boids").map_or(1., |b| b.float("health")),
+            boid_health: settings.boid_health,
             boid_mode: 0,
             sph_density: 0.,
             boid_ground: 0,
@@ -1439,27 +1488,25 @@ fn birth(
     }
     let axes = [transform.x_axis, transform.y_axis, transform.z_axis]
         .map(|v| v.truncate().normalize_or_zero());
-    let rot_mode = part.int("rotmode");
+    let rot_mode = settings.rotation_mode;
     let mut tangent = Vec3::ZERO;
-    if (part.float("tanfac") != 0. || rot_mode == 9)
+    if (settings.tangent != 0. || rot_mode == 9)
         && let [Some(a), Some(b), Some(c), _] = root.corners.map(|i| mesh.corner_verts
             .get(i as usize).and_then(|&v| mesh.positions.get(v as usize)).copied())
     {
         let points = [a, b, c].map(Vec3::from);
         let v = (points[1] - points[2]).normalize_or_zero();
         let u = (points[0] - points[1]).normalize_or_zero();
-        let angle = std::f32::consts::PI * part.float("tanphase");
-        tangent = transform.transform_vector3(v * -angle.cos() - u * angle.sin());
+        tangent = transform.transform_vector3(v * -settings.tangent_cos - u * settings.tangent_sin);
         tangent = (tangent - normal * tangent.dot(normal)).normalize_or_zero();
     }
-    let object_velocity = part.floats::<3>("ob_vel");
-    let mut velocity = normal * part.float("normfac") + tangent * part.float("tanfac");
-    for (axis, factor) in axes.into_iter().zip(object_velocity) {
+    let mut velocity = normal * settings.normal_velocity + tangent * settings.tangent;
+    for (axis, factor) in axes.into_iter().zip(settings.object_velocity) {
         velocity += axis * factor;
     }
-    if part.float("randfac") != 0. {
+    if settings.random_velocity != 0. {
         let random = Vec3::from(psys_frand_vec(seed, i + 10)) * 2. - Vec3::ONE;
-        velocity += transform.transform_vector3(random).normalize_or_zero() * part.float("randfac");
+        velocity += transform.transform_vector3(random).normalize_or_zero() * settings.random_velocity;
     }
     let mut rotation = Quat::IDENTITY;
     if rot_mode != 0 {
@@ -1487,7 +1534,7 @@ fn birth(
         } else {
             vec_to_quat(-aligned)
         };
-        let random = part.float("randrotfac");
+        let random = settings.random_rotation;
         if random != 0. {
             let mut q = Quat::from_xyzw(
                 psys_frand(seed, i + 17) * 2. - 1.,
@@ -1506,15 +1553,15 @@ fn birth(
         }
         rotation *= Quat::from_rotation_x(
             std::f32::consts::PI
-                * (part.float("phasefac") + part.float("randphasefac") * psys_frand(seed, i + 20)),
+                * (settings.phase + settings.random_phase * psys_frand(seed, i + 20)),
         );
     }
-    let angular = match part.int("avemode") {
+    let angular = match settings.angular_mode {
         2 => transform
             .transform_vector3(Vec3::from(psys_frand_vec(seed, i + 13)) * 2. - Vec3::ONE)
             .normalize_or_zero(),
         mode => spin_axis(mode, velocity),
-    } * part.float("avefac");
+    } * settings.angular_factor;
     Particle {
         index: i,
         position,

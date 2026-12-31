@@ -439,10 +439,16 @@ impl HandlerRegistry {
             // path and packing edits must not lower the scene after the rename.
             if scope.outermost() && !script && cmd != "session.save"
                 && let Some(before) = &before
-                && let Err(error) = ctx.engine.validate_command_edits(before)
             {
-                set_dirty_override(None);
-                return Err(deferred_edit_error(error));
+                let validated = if cmd == "asset.import" {
+                    ctx.engine.validate_import_edits(before)
+                } else {
+                    ctx.engine.validate_command_edits(before)
+                };
+                if let Err(error) = validated {
+                    set_dirty_override(None);
+                    return Err(deferred_edit_error(error));
+                }
             }
             Ok(value)
         });

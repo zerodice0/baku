@@ -316,15 +316,15 @@ const __AD_EVAL_METHODS = new Set([
 function __adInGraph(graph, fn) {
   const active=__adInGraph.active;
   if(active===graph)return fn();
-  if(active) __host.apidata("graph_leave");
+  if(active) __host.graphLeave();
   __adInGraph.active=undefined;
   let entered=false;
   try {
-    if(graph){__ad("graph_enter",graph.__layer);entered=true;__adInGraph.active=graph;}
+    if(graph){__host.graphEnter(graph.__layer.__h);entered=true;__adInGraph.active=graph;}
     return fn();
   } finally {
-    if(entered)__host.apidata("graph_leave");
-    if(active)__ad("graph_enter",active.__layer);
+    if(entered)__host.graphLeave();
+    if(active)__host.graphEnter(active.__layer.__h);
     __adInGraph.active=active;
   }
 }
@@ -333,7 +333,7 @@ function __adEvalValue(value,graph){
   return value && value.__h!==undefined && __AD_ID_TYPES.has(value.__type)
     ? __adEvaluated(value,graph) : __adEvalView(value,graph);
 }
-function __adEvalView(value, graph, original, readData) {
+function __adEvalView(value, graph, original, readData, evaluatedObject) {
   if(value===null || typeof value!=="object" || value===graph) return value;
   const cache=graph.__views;
   if(original===undefined&&cache.has(value))return cache.get(value);
@@ -342,7 +342,7 @@ function __adEvalView(value, graph, original, readData) {
   if(value instanceof Set)return new Set(value);
   const access=fn=>__adInGraph(graph,fn);
   const proto={};
-  if(typeof value[Symbol.iterator]==="function")__method(proto,Symbol.iterator,function(){
+  if(!evaluatedObject && typeof value[Symbol.iterator]==="function")__method(proto,Symbol.iterator,function(){
     const iter=access(()=>value[Symbol.iterator]());
     return {next(){const n=access(()=>iter.next());return n.done?n:{done:false,value:__adEvalValue(n.value,graph)};}};
   });
@@ -365,16 +365,17 @@ function __adEvalView(value, graph, original, readData) {
       if(k==="preview"||k==="library_weak_reference")return null;
       if(k==="material_slot"&&original.__type==="ParticleSettings")return "Default Material";
     }
-    const socketFlag = __adEvaluatedSocketFlag(value, k, access);
+    const target=evaluatedObject?.() ?? value;
+    const socketFlag = __adEvaluatedSocketFlag(target, k, access);
     if (socketFlag !== undefined) return socketFlag;
-    const evaluatedDefault=__AD_EVAL_DEFAULTS[value.__rnaTypeName??value.__type]?.[k];
+    const evaluatedDefault=__AD_EVAL_DEFAULTS[target.__rnaTypeName??target.__type]?.[k];
     if(evaluatedDefault!==undefined)return evaluatedDefault;
     if(k==="copy"&&isID)return ()=>{
       access(()=>undefined);
       return __adInGraph(undefined,()=>__wrap(__ad("graph_copy_id",original,graph.__layer)));
     };
     const item=access(()=>isID && !computed && __AD_ID_WRITABLE_FLAGS.has(k)
-      ? __ad("idflags",value,k) : value[k]);
+      ? __ad("idflags",target,k) : target[k]);
     if(k==="rna_type"||k==="bl_rna"||String(k).startsWith("__"))return item;
     if(typeof item!=="function")return __adEvalValue(item,graph);
     if(!math && !__AD_EVAL_METHODS.has(k)){
@@ -385,25 +386,25 @@ function __adEvalView(value, graph, original, readData) {
         const fn=args[0];
         args[0]=(...values)=>__adInGraph(undefined,()=>fn(...values.map(item=>__adEvalValue(item,graph))));
       }
-      const result=access(()=>item.apply(value,args));
+      const result=access(()=>item.apply(target,args));
       return k==="to_mesh"||k==="copy" ? result:__adEvalValue(result,graph);
     };
   },(k,v,computed)=>access(()=>{
+    const target=evaluatedObject?.() ?? value;
     if(isID && computed) {
-      __idprop_set(value.__h,k,v);
+      __idprop_set(target.__h,k,v);
       return;
     }
     if(isID && k==="name") {
       throw __err(TypeError,"an evaluated data-block cannot be renamed","RNA_READ_ONLY");
     }
     if(isID && __AD_ID_WRITABLE_FLAGS.has(k)){
-      __ad("idflags",value,k,__adType(v,"boolean",k));
+      __ad("idflags",target,k,__adType(v,"boolean",k));
       return;
     }
-    value[k]=v;
-  }),(k)=>access(()=>{delete value[k];}));
-  if(original===undefined)cache.set(value,proxy);
-  cache.set(proxy,proxy);
+    target[k]=v;
+  }),(k)=>access(()=>{delete (evaluatedObject?.() ?? value)[k];}));
+  if(original===undefined){cache.set(value,proxy);cache.set(proxy,proxy);}
   return proxy;
 }
 function __adEvaluated(o, graph, member=false) {
@@ -413,12 +414,14 @@ function __adEvaluated(o, graph, member=false) {
   const value=__host.cached(graph.__identitySpace,h);
   const entry=value===undefined?undefined:cache.get(value);
   if(!entry || entry.lease!==lease || entry.frame!==frame){
-    if(!member && !__adInGraph(undefined,()=>__ad("graph_contains",graph.__layer,o)))return o;
+    if(!member && !(__adInGraph.active
+      ? __adInGraph(undefined,()=>__host.graphContains(graph.__layer.__h,h))
+      : __host.graphContains(graph.__layer.__h,h)))return o;
     if(entry){entry.lease=lease;entry.frame=frame;}
   }
   if(value!==undefined)return value;
-  const [evaluated, readData]=o.__type==="Object"?__evaluatedObject(o,graph):[o];
-  const result=__adEvalView(evaluated,graph,o,readData);
+  const wrapped=o.__type==="Object"?__evaluatedObject(o,graph):undefined;
+  const result=__adEvalView(o,graph,o,wrapped?.readData,wrapped?.object);
   cache.set(result,{lease,frame});
   return __host.cached(graph.__identitySpace,h,result);
 }

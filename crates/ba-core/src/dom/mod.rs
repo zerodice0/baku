@@ -71,6 +71,7 @@ mod object_mesh_ops;
 pub mod media;
 pub mod mesh;
 mod nested;
+pub use nested::ParticleRnaFrame;
 mod node_edit;
 pub use node_edit::{NodeExecution, NodeProfile};
 pub(crate) use node_edit::{captures_geometry_profile, record_geometry_node};
@@ -1113,7 +1114,8 @@ struct Document {
     id_uids: Arc<std::sync::Mutex<types::IdUids>>,
     driver_state: Arc<drivers::DriverState>,
     frame_bindings: frame_data::FrameBindings,
-    stacks: std::collections::BTreeMap<Key, eval::StackHook>,
+    // Checkpoints share ordered evaluation hooks; changing one does not clone the rest.
+    stacks: im::OrdMap<Key, eval::StackHook>,
     // A raw stream already lives in Blend; keep only the original compressed
     // representation separately, until the first actual edit.
     original: Option<Arc<Vec<u8>>>,
@@ -1178,7 +1180,7 @@ fn scene<'a>(file: &'a Blend<'_>) -> Option<Value<'a>> {
 }
 
 fn next_address(file: &Blend<'_>) -> u64 {
-    let max = file.blocks().iter().map(|b| b.old).max().unwrap_or(0);
+    let max = file.max_block_address();
     let next = max.saturating_add(0x1000).saturating_add(7) & !7;
     next.max(max.saturating_add(8))
 }
@@ -1303,10 +1305,8 @@ impl Document {
         });
         let (file, evaluated, graph, cache_entry) = if defer_evaluation {
             let authored = read_authored()?;
-            let (namespace, document_id) =
-                crate::blend_bridge::derive_identity(&authored, namespace, document_id);
             let graph = empty_snapshot();
-            let file = Arc::new(crate::blend_bridge::BlendSidecar::unlowered(
+            let file = Arc::new(crate::blend_bridge::BlendSidecar::from_open(
                 authored, namespace, document_id, Arc::clone(&graph),
             ));
             driver_state = Arc::new(drivers::DriverState::default());
@@ -1417,7 +1417,9 @@ impl Document {
                 view_data(Some(&cache), Key::data(scene.old(), layer.old()), layer);
             }
         };
-        if blend.mapping().is_some_and(|mapping| mapping.len() >= 4 << 20) {
+        if defer_evaluation {
+            blend.index_object_names();
+        } else if blend.mapping().is_some_and(|mapping| mapping.len() >= 4 << 20) {
             rayon::join(|| blend.index_object_names(), index_view);
         } else {
             blend.index_object_names();
@@ -2436,9 +2438,6 @@ fn read_blend(path: &Path) -> Result<(Blend<'static>, Option<Arc<Vec<u8>>>)> {
     {
         let len = strip_fluid_trailer(&source).len();
         source.truncate(len);
-        // Naming the document hashes every byte.
-        #[cfg(target_os = "macos")]
-        source.read_ahead();
         return Ok((Blend::from_mapped(Arc::new(source))?, None));
     }
     let mut raw = std::fs::read(path)?;
@@ -3460,14 +3459,133 @@ impl NativeEngine {
         }) && armature
     }
 
+    /// An importer authors new IDs, links them into the existing scene, and
+    /// returns authored names, not a render snapshot. Only accept that proof
+    /// for an additive change with no pre-existing procedural consumers.
+    fn can_defer_imported_additions(&self, before: &Document) -> bool {
+        let doc = &self.doc;
+        if self.has_live_observers() || self.renderer.is_some() || !doc.stacks.is_empty()
+            || self.transaction_pending_link.is_some() || doc.pending_frame.is_some() || doc.pending_bind.is_some()
+            || !doc.pending_studio_props.is_empty() || !doc.pending_writes.is_empty()
+            || doc.tracking_result().is_some() || doc.stretch_unmeasured
+        {
+            return false;
+        }
+        let file = doc.blend();
+        let previous = before.blend();
+        // A new collection member can change an existing Geometry Nodes,
+        // particle, instance, or constraint result without editing its ID.
+        if previous.objects_with_any_pointer([
+            "modifiers.first", "particlesystem.first", "instance_collection", "constraints.first",
+            "rigidbody_object",
+        ]).next().is_some() || previous.ids("LI").next().is_some() {
+            return false;
+        }
+        let changed = match file.touched_owners_since(previous) {
+            Some(owners) => owners.collect(),
+            None => {
+                let Some(owners) = file.owner_revision_changes(previous) else { return false };
+                owners
+            }
+        };
+        let mut cages = Vec::new();
+        let mut transforms = Vec::new();
+        let mut meshes = Vec::new();
+        let mut added = false;
+        for old in changed {
+            let Some(id) = file.get_id(old) else { return false };
+            if let Some(prior) = previous.get_id(old) {
+                // Imports can write membership, selection, frame range/FPS,
+                // and user counts for reused materials, but cannot change
+                // which pre-existing world, camera or frame is lowered.
+                let same_pointers = |paths: &[&str]| paths.iter().all(|path| id.ptr(path) == prior.ptr(path));
+                let neutral = match id.ty() {
+                    "Scene" => {
+                        let same_frame = id.int("r.cfra") == prior.int("r.cfra")
+                            && id.float("r.subframe").to_bits() == prior.float("r.subframe").to_bits();
+                        let static_basis = || !before.has_frame_bindings() && prior.ptr("rigidbody_world") == 0
+                            && ["SC", "OB", "ME", "MA", "WO", "LA", "CA", "NT", "AR", "KE"]
+                                .into_iter().flat_map(|code| previous.ids(code))
+                                .all(|value| value.ptr("adt") == 0
+                                    && value.follow("nodetree").is_none_or(|tree| tree.ptr("adt") == 0));
+                        let camera = id.ptr("camera");
+                        (same_frame || static_basis())
+                            && (camera == prior.ptr("camera") || (prior.ptr("camera") == 0
+                                && previous.get(camera).is_none()
+                                && id.follow("camera").is_some_and(|object| object.int("type") == 11)))
+                            && same_pointers(&["world", "rigidbody_world", "adt"])
+                    }
+                    "FileGlobal" => same_pointers(&["curscene"]),
+                    "Collection" | "Material" | "bScreen" | "WorkSpace" | "wmWindowManager" => true,
+                    _ => false,
+                };
+                if !neutral { return false }
+                continue;
+            }
+            added = true;
+            match id.ty() {
+                "Object" => {
+                    let ty = id.int("type");
+                    if id.ptr("instance_collection") != 0 || id.ptr("constraints.first") != 0
+                        || id.ptr("particlesystem.first") != 0 || id.ptr("rigidbody_object") != 0
+                    {
+                        return false;
+                    }
+                    if !matches!(ty, 0 | 1 | 2 | 10 | 11 | 25)
+                        || matches!(ty, 10 | 11) && !crate::blend_bridge::static_import_optics_valid(file, id)
+                    {
+                        return false;
+                    }
+                    let dynamic_cage = if ty == 1 {
+                        let Some(mesh) = id.follow("data").filter(|mesh| mesh.ty() == "Mesh") else { return false };
+                        id.ptr("modifiers.first") != 0 || mesh.ptr("key") != 0 || mesh.ptr("adt") != 0
+                    } else {
+                        if id.ptr("modifiers.first") != 0 { return false }
+                        false
+                    };
+                    if dynamic_cage {
+                        cages.push(old);
+                    } else if crate::blend_bridge::standalone_world_matrix(file, old, || true).is_none() {
+                        transforms.push(old);
+                    }
+                }
+                "Mesh" => meshes.push(old),
+                "Curve" | "Camera" | "Light" | "Collection" | "Material" | "Image"
+                    | "bNodeTree" | "bAction" | "bArmature" | "Key" | "CacheFile" => {}
+                _ => return false,
+            }
+        }
+        use rayon::prelude::*;
+        // The mesh decoder checks layer/index storage. The cage check verifies
+        // topology spans, bounds, UVs and custom/split normals without emitting
+        // triangles or duplicating them into a render snapshot.
+        added && meshes.par_iter().all(|&old| file.mesh_for_edit(old).is_ok_and(|mesh| {
+            crate::blend_bridge::EvalCache::cage_valid_without_lowering(&mesh)
+        })) && self.validate_cages_and_transforms(&mut cages, &transforms)
+    }
+
+    /// Validate imported authored data at the command rollback point. Unknown
+    /// dependency patterns use the same evaluation/error path as ordinary edits.
+    pub fn validate_import_edits(&mut self, checkpoint: &Checkpoint) -> Result<()> {
+        self.validate_command_edits_impl(checkpoint, true)
+    }
+
     /// Validate at the command boundary while its rollback point is still
     /// available. Explicitly deferred interactive edits retain their policy.
     pub fn validate_command_edits(&mut self, checkpoint: &Checkpoint) -> Result<()> {
+        self.validate_command_edits_impl(checkpoint, false)
+    }
+
+    fn validate_command_edits_impl(&mut self, checkpoint: &Checkpoint, imported: bool) -> Result<()> {
         if !self.defer_eval
             && self.defer_eval_depth == 0
             && self.doc.generation == checkpoint.document.generation
             && self.doc.doc_generation != checkpoint.document.doc_generation
+            // Selection and other view-storage edits retain the lazy
+            // candidate; an earlier edit's pending evaluation is not theirs.
+            && !Arc::ptr_eq(&self.doc.lazy, &checkpoint.document.lazy)
             && self.has_deferred_eval()
+            && !(imported && self.can_defer_imported_additions(&checkpoint.document))
             && !self.can_defer_armature_geometry(&checkpoint.document)
             && !self.validate_small_local_topology()?
             && !self.can_defer_mesh_row_evaluation()
@@ -4071,6 +4189,13 @@ impl NativeEngine {
         Ok(Handle { key, generation, row: None })
     }
     pub fn value(&self, h: Handle) -> Result<Value<'_>> {
+        if !h.key.is_data() && h.row.is_none()
+            && let Some(value) = self.document().get_id(h.old())
+        {
+            let generation = self.doc.lifetimes.known_id(h.old())
+                .ok_or_else(|| ShimError::removed("unknown handle"))?;
+            return if generation == h.generation { Ok(value) } else { Err(ShimError::removed("stale handle")) };
+        }
         if self.handle(h.key)?.generation != h.generation {
             return Err(ShimError::removed("stale handle"));
         }
@@ -4425,10 +4550,7 @@ impl NativeEngine {
         self.doc.mesh_topology = None;
         self.doc.plain_mesh_validated = false;
         self.doc.dirty = true;
-        self.doc.file = Arc::new(crate::blend_bridge::BlendSidecar::unlowered(
-            self.doc.file.blend().clone_shared(), self.doc.file.namespace(),
-            self.doc.file.document_id(), empty,
-        ));
+        self.doc.file = Arc::new(self.doc.file.without_evaluation(empty));
         self.store = previous;
 
         let loaded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<_> {

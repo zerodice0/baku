@@ -37,6 +37,7 @@ pub(super) struct Refs {
     list: Vec<RnaRef>,
     records: rustc_hash::FxHashMap<Handle, (u32, u8)>,
     object_layout: Option<(Arc<ba_blend::dna::Dna>, u16, ObjectLayout)>,
+    pub(super) location_x_probe: Option<(f64, u64, usize, f32)>,
     ids: HashMap<Kind, u32>,
     children: HashMap<(Handle, String), u32>,
     pub(super) record_names: HashMap<Handle, Cow<'static, str>>,

@@ -46,17 +46,20 @@ function __apiMeshMembers(p, type) {
   else if (type === "Object") __apiObjectMembers(p);
   else if (type === "Armature" || type === "Bone" || type === "PoseBone") __apiRigMembers(p, type);
 }
+function __apiLoopTriangle([loops, vertices, polygon_index, normal, split_normals, area, material_index, use_smooth, center], index) {
+  return __typedValue({
+    loops: __custom_vec(3, undefined, () => loops),
+    vertices: __custom_vec(3, undefined, () => vertices),
+    edge_keys: __apiFaceEdgeKeys(vertices), polygon_index, normal: __apiVector(normal),
+    split_normals: split_normals.map(__apiVector), center: __apiVector(center),
+    area, material_index, use_smooth, index,
+  }, "MeshLoopTriangle");
+}
 function __apiAuthoredMeshMembers(p) {
   __method(p,"validate_material_indices",function () {return __host.apimeshCurve(this.__h,"validate_material_indices");});
   __method(p, "calc_loop_triangles", function () { __apiMeshCall(this.__h, "triangulate"); });
   __member(p, "loop_triangles", function () {
-    return __apiArray(() => __apiMeshCall(this.__h, "triangles"), ([loops, vertices, polygon_index, normal, split_normals, area, material_index, use_smooth, center], index) => __typedValue({
-      loops: __custom_vec(3, undefined, () => loops),
-      vertices: __custom_vec(3, undefined, () => vertices),
-      edge_keys: __apiFaceEdgeKeys(vertices), polygon_index, normal: __apiVector(normal),
-      split_normals: split_normals.map(__apiVector), center: __apiVector(center),
-      area, material_index, use_smooth, index,
-    }, "MeshLoopTriangle"));
+    return __apiArray(() => __apiMeshCall(this.__h, "triangles"), __apiLoopTriangle);
   });
   __member(p, "loop_triangle_polygons", function () { return __apiArray(() => __apiMeshCall(this.__h, "triangle_polygons"), value => __typedValue({value}, "ReadOnlyInteger")); });
   for (const [name, domain] of [["vertex_normals", "POINT"], ["polygon_normals", "FACE"], ["corner_normals", "CORNER"]]) {

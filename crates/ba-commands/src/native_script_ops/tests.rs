@@ -317,6 +317,51 @@ impl Bench {
 }
 
 #[test]
+fn hair_particle_rna_matches_original_frame_and_key_values() {
+    let mut bench = Bench::new();
+    bench.result(r#"
+        const o=D.objects.get('Cube'); o.select_set(true); C.view_layer.objects.active=o;
+        bpy.ops.object.particle_system_add();
+        const s=o.particle_systems[0].settings; s.type='HAIR'; s.count=3; s.hair_length=0.4;
+        return 1;
+    "#);
+    let value = bench.result(r#"
+        C.scene.frame_set(6);
+        const o=D.objects.get('Cube');
+        const rows=o.evaluated_get(C.evaluated_depsgraph_get()).particle_systems[0].particles;
+        const row=rows[0], key=row.hair_keys[1];
+        return [rows.length,row.location.toArray(),row.hair_keys.length,key.co.toArray(),
+            key.co_local.toArray(),key.time,key.weight,row.is_visible,row.alive_state];
+    "#);
+    assert_eq!(value, json!([3, [0.7644227743148804,0.8473173379898071,1.399999976158142], 6,
+        [0.7644227743148804,0.8473173379898071,1.0800000429153442], [0,0,0.08000000566244125],
+        20,0.800000011920929,true,"DEAD"]));
+}
+
+#[test]
+fn emitter_birth_settings_preserve_tangent_motion_bits() {
+    let mut bench = Bench::new();
+    bench.result(r#"
+        const o=D.objects.get('Cube'); o.select_set(true); C.view_layer.objects.active=o;
+        bpy.ops.object.particle_system_add();
+        const s=o.particle_systems[0].settings;
+        s.count=8; s.frame_end=8; s.lifetime=50; s.normal_factor=1.25; s.tangent_factor=0.4; s.tangent_phase=0.3;
+        return 1;
+    "#);
+    let value = bench.result(r#"
+        C.scene.frame_set(6);
+        const o=D.objects.get('Cube');
+        const rows=o.evaluated_get(C.evaluated_depsgraph_get()).particle_systems[0].particles;
+        const row=rows[0];
+        return [rows.length,row.location.toArray(),row.velocity.toArray(),row.prev_location.toArray(),
+            row.birth_time,row.die_time,row.alive_state];
+    "#);
+    assert_eq!(value, json!([8, [0.8291441798210144,0.8943400382995605,1.0537999868392944],
+        [0.32360681891441345,0.23511408269405365,-0.7120000123977661],
+        [0.8161998987197876,0.8849354982376099,1.0744320154190063], 1,51,"ALIVE"]));
+}
+
+#[test]
 fn studio_records_are_resent_only_when_they_changed() {
     let mut bench = Bench::new();
     let params = json!({"what": "class", "name": "OBJECT_PT_transform"});
@@ -1312,7 +1357,10 @@ fn evaluated_mesh_rows_match_columns_and_isolate_temporary_writes() {
 const o = D.objects.get("Cube"), m = o.data;
 const uv = m.uv_layers.new({name:"Rows",do_init:false});
 uv.data[1].uv = [0.25,0.75];
-const t = o.evaluated_get(C.evaluated_depsgraph_get()).to_mesh();
+const evaluated = o.evaluated_get(C.evaluated_depsgraph_get());
+const read = evaluated.data;
+const sizes = [read.vertices.length, read.edges.length, read.polygons.length, read.loops.length, read.loop_triangles.length];
+const t = evaluated.to_mesh();
 const before = t.vertices[1].co.toArray();
 const small = t.uv_layers.get("Rows").data[1].uv.toArray();
 const offsets = [t.polygons[0].loop_start,t.polygons[0].loop_total,
@@ -1323,8 +1371,10 @@ t.vertices[1].co.z = 6;
 const uvValues = new Float32Array(t.loops.length*2);
 t.uv_layers.get("Rows").data.foreach_get("uv",uvValues);
 return [before.every((x,i)=>x===values[3+i]),small,[uvValues[2],uvValues[3]],offsets,
-  t.vertices[1].co.z,m.vertices[1].co.z===before[2]];
-"#), json!([true, [0.25, 0.75], [0.25, 0.75], [0, 4, true], 6, true]));
+  t.vertices[1].co.z,m.vertices[1].co.z===before[2], sizes,
+  read.vertices[1].co.toArray().every((x,i)=>x===before[i]), read.loop_triangles[0].polygon_index];
+"#), json!([true, [0.25, 0.75], [0.25, 0.75], [0, 4, true], 6, true,
+        [8, 12, 6, 24, 12], true, 0]));
 }
 
 #[test]

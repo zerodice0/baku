@@ -2849,3 +2849,32 @@ impl GpuPreviewState {
         })
     }
 }
+
+#[test]
+fn workbench_orbit_reuses_vertex_buffers() -> Result<()> {
+    if !super::gpu_available() { return Ok(()); }
+    // Use per-renderer counters, so other tests cannot affect this measurement.
+    let mut state = GpuPreviewState::new()?;
+    let scene = PreparedScene::from_mesh(super::unit_octahedron_mesh());
+    let settings = Settings { width: 32, height: 24, ..Default::default() };
+    let render = |state: &mut GpuPreviewState, camera| -> Result<Frame> {
+        let view = View::new(camera, 32, 24)?;
+        let batch = collect_visible(&scene, &view)?;
+        state.render(&RenderRequest {
+            view: &view, settings: &settings, out_w: 32, out_h: 24,
+            sample_w: 32, sample_h: 24, need_depth: false,
+            instances: &batch.instances, draws: &batch.draws, active_meshes: &batch.active_meshes,
+            instance_clouds: &batch.instance_clouds, point_clouds: &batch.point_clouds,
+        })
+    };
+    let camera = super::Camera::default();
+    let first = render(&mut state, camera)?;
+    let before = state.stats;
+    assert_eq!(before.uploads, 1);
+    let orbit = super::Camera { eye: camera.eye + Vec3::X, ..camera };
+    let second = render(&mut state, orbit)?;
+    assert_ne!(first.rgba, second.rgba);
+    assert_eq!(state.stats.uploads, before.uploads);
+    assert_eq!(state.stats.hits, before.hits + 1);
+    Ok(())
+}

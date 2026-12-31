@@ -113,6 +113,7 @@ impl CommandHost for SessionCommands<'_> {
         crate::render_executor::reset();
         self.state.metal_tile_cap = None;
         self.state.digest_cache = Default::default();
+        self.state.save_plan = Default::default();
         self.state.replica_sync = None;
         self.state.blood_scene = None;
         self.state.loaded_source = None;

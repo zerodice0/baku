@@ -520,6 +520,97 @@ fn undeformed_mesh(value: ba_blend::Value<'_>, mesh: ba_blend::Value<'_>) -> boo
     })
 }
 
+pub struct PolygonCounts {
+    pub columns: [usize; 4],
+    pub triangles: Option<usize>,
+}
+
+type PolygonBatchResult = (Option<Arc<ba_blend::mesh::Mesh>>, Vec<String>, Vec<u64>);
+
+/// Script-local speculative cage results. Only the requested result publishes
+/// warnings, material IDs or failures to the caller.
+#[derive(Default)]
+pub struct PolygonReadBatch {
+    version: Option<(u64, i32, u32)>,
+    first: Option<u64>,
+    owners: Option<Vec<Handle>>,
+    seen: HashSet<u64>,
+    ready: HashMap<u64, PolygonBatchResult>,
+}
+
+impl PolygonReadBatch {
+    fn read(
+        &mut self, engine: &NativeEngine, layer: Handle, frame: &blend_bridge::PolygonFrame, object: Handle,
+        independent: bool,
+    ) -> PolygonBatchResult {
+        let old = object.old();
+        let version = (engine.doc_generation(), engine.frame(), engine.subframe().to_bits());
+        if self.version != Some(version) {
+            *self = Self { version: Some(version), ..Self::default() };
+        }
+        let cache = engine.doc.eval_cache.as_ref();
+        let read = |old| {
+            let mut warnings = Vec::new();
+            let mut slots = Vec::new();
+            let mesh = frame.mesh(old, &mut warnings, Some(&mut slots), cache, independent);
+            (mesh, warnings, slots)
+        };
+        if let Some(result) = self.ready.remove(&old) {
+            return result;
+        }
+        let Some(first) = self.first else {
+            self.first = Some(old);
+            return read(old);
+        };
+        if first == old || !self.seen.insert(old) || !self.ready.is_empty() {
+            return read(old);
+        }
+        let owners = self.owners.get_or_insert_with(|| {
+            self.seen.insert(first);
+            let mut owners = engine.apidata_context_objects(layer, "visible_objects").unwrap_or_default();
+            owners.retain(|&handle| {
+                engine.value(handle).is_ok_and(|v| v.int("type") == 1
+                    && v.follow("data").is_some_and(|m| m.ty() == "Mesh" && !undeformed_mesh(v, m))
+                    && (independent || frame.local_for_batch(handle.old())))
+            });
+            owners.sort_unstable_by(|&a, &b| {
+                let name = |h| engine.value(h).map_or("", |v| v.id_name());
+                name(a).cmp(name(b)).then_with(|| a.old().cmp(&b.old()))
+            });
+            owners
+        });
+        // Limit live output and queued work, not the accepted size of a mesh.
+        // Weight by authored topology; outliers always remain readable singly.
+        let mut work = vec![old];
+        let weight = |h| engine.value(h).ok().and_then(|v| v.follow("data"))
+            .map_or(0, |m| m.int("corners_num").max(m.int("totloop")).max(0) as usize);
+        let mut corners = weight(object);
+        let pos = owners.iter().position(|&h| h == object).unwrap_or(0);
+        for &h in owners[pos..].iter().chain(&owners[..pos]) {
+            if self.seen.contains(&h.old()) {
+                continue;
+            }
+            let size = weight(h);
+            if corners.saturating_add(size) > 1_000_000 || work.len() >= 12 {
+                break;
+            }
+            corners += size;
+            work.push(h.old());
+        }
+        if work.len() == 1 {
+            return read(old);
+        }
+        let results = blend_bridge::read_polygon_batch(&work, read);
+        let mut results = work.into_iter().zip(results);
+        let (_, requested) = results.next().expect("batch begins with requested object");
+        for (id, result) in results {
+            self.seen.insert(id);
+            self.ready.insert(id, result);
+        }
+        requested
+    }
+}
+
 impl NativeEngine {
     /// The only lowering diagnostics surfaced in the open response concern
     /// saved mesh caches. Other diagnostics belong to their first consumer.
@@ -542,6 +633,70 @@ impl NativeEngine {
             );
             frame.mesh_cache_warnings(objects, &doc.eval_cache, warnings);
         }
+    }
+
+    /// Pin the current graph's file and evaluation state for delayed geometry
+    /// reads. One reader is shared by all count-only meshes of the graph version.
+    pub fn frozen_polygon_reader(&self) -> Self {
+        Self::from_document(self.doc.clone())
+    }
+
+    /// Exact RNA counts from the same authored stream branch as a mesh snapshot.
+    /// Decline when a malformed stream would need the cage reader's diagnostics.
+    pub fn object_polygon_count_columns(&self, object: Handle) -> Result<Option<PolygonCounts>> {
+        let value = self.value(object)?;
+        let Some(mesh) = value.follow("data").filter(|mesh| value.int("type") == 1 && mesh.ty() == "Mesh")
+        else { return Ok(None); };
+        let from_packed = |mesh: ba_blend::Value<'_>| {
+            if mesh.header().endian != ba_blend::Endian::Little { return None; }
+            let [vertices, edges, faces, corners] = mesh.file().validated_mesh_counts(mesh)?;
+            let columns = [vertices, edges, if faces == 0 { 0 } else { faces + 1 }, corners];
+            Some(PolygonCounts { columns, triangles: Some(corners - 2 * faces) })
+        };
+        if self.doc.lazy.viewport_modifiers.get().and_then(Option::as_ref)
+            .is_some_and(|reads| reads.contains_key(&object.old()))
+        {
+            return Ok(None);
+        }
+        if undeformed_mesh(value, mesh) {
+            if let Some(counts) = from_packed(mesh) {
+                return Ok(Some(counts));
+            }
+            if let Some((_, columns)) = self.object_authored_polygon_columns(object, true)? {
+                return Ok(Some(PolygonCounts { columns: columns.lengths(), triangles: None }));
+            }
+        }
+        let file = self.doc.sampled_blend()?;
+        let Some(value) = file.get(object.old()).filter(|&value| blend_bridge::polygon_count_stack(value))
+        else { return Ok(None); };
+        let Some(mesh) = value.follow("data").filter(|m| m.ty() == "Mesh")
+        else { return Ok(None); };
+        let counts = if let Some(counts) = from_packed(mesh) {
+            counts
+        } else {
+            // Reject unusual attributes or legacy cages whenever the regular
+            // reader would need to rebuild their edge domain or diagnose them.
+            let Ok(cage) = self.doc.eval_cache.authored_cage(file, mesh.old()) else { return Ok(None); };
+            if (cage.custom_normals.is_some() && mesh.ptr("key") != 0)
+                || (cage.edges.is_empty() && !cage.corner_verts.is_empty())
+                || cage.corner_edges.len() != cage.corner_verts.len()
+            {
+                return Ok(None);
+            }
+            let columns = [cage.positions.len(), cage.edges.len(), cage.face_offsets.len(), cage.corner_verts.len()];
+            let triangles = (cage.face_offsets.first() == Some(&0)
+                && cage.face_offsets.last().is_some_and(|&end| end as usize == columns[3])
+                && cage.face_offsets.windows(2).all(|p| p[1].checked_sub(p[0]).is_some_and(|n| n >= 3)))
+                .then(|| columns[3] - 2 * cage.face_count());
+            PolygonCounts { columns, triangles }
+        };
+        // Both the generated-skin and fallback cage charges fit, even if the
+        // deform itself is unsupported (which then only adds a diagnostic).
+        let keys = mesh.follow("key").map_or(0, |k| k.int("totkey"));
+        let [vertices, _, _, corners] = counts.columns;
+        let base = vertices.max(corners);
+        let cost = vertices.saturating_mul(keys.max(0) as usize + 1).max(corners);
+        Ok((base.saturating_mul(2).saturating_add(cost) <= 64_000_000).then_some(counts))
     }
 
     /// Borrow validated authored streams when this object needs no deformed cage.
@@ -703,7 +858,11 @@ impl NativeEngine {
     }
 
     pub(super) fn validate_topology_cages(&self, owners: &mut Vec<u64>) -> bool {
-        if owners.is_empty() {
+        self.validate_cages_and_transforms(owners, &[])
+    }
+
+    pub(super) fn validate_cages_and_transforms(&self, owners: &mut Vec<u64>, transforms: &[u64]) -> bool {
+        if owners.is_empty() && transforms.is_empty() {
             return true;
         }
         owners.sort_unstable();
@@ -726,7 +885,7 @@ impl NativeEngine {
                 blend_bridge::EvalCache::cage_valid_without_lowering(&cage)
             })
         });
-        if owners.is_empty() {
+        if owners.is_empty() && transforms.is_empty() {
             return true;
         }
         let action_cache = doc.eval_cache.actions_for_rev(doc.plan_rev);
@@ -738,13 +897,14 @@ impl NativeEngine {
         let file = patched.unwrap_or_else(|| authored.clone_shared()).with_evaluation(authored.evaluation());
         let frame = blend_bridge::PolygonFrame::new(file, &doc.path, doc.file.namespace(), actions, programs);
         let mut warnings = Vec::new();
-        owners.iter().all(|&owner| {
-            let Some(raw) = authored.get(owner) else { return false };
-            frame.has_finite_transform(owner)
-                && (raw.int("type") == 0 || frame.mesh(owner, &mut warnings, None, &doc.eval_cache, false)
-                    .is_some_and(|mesh| blend_bridge::EvalCache::cage_valid_without_lowering(&mesh)))
-                && warnings.is_empty()
-        })
+        transforms.iter().all(|&owner| frame.has_finite_transform(owner))
+            && owners.iter().all(|&owner| {
+                let Some(raw) = authored.get(owner) else { return false };
+                frame.has_finite_transform(owner)
+                    && (raw.int("type") == 0 || frame.mesh(owner, &mut warnings, None, &doc.eval_cache, false)
+                        .is_some_and(|mesh| blend_bridge::EvalCache::cage_valid_without_lowering(&mesh)))
+                    && warnings.is_empty()
+            })
     }
 
     /// Vertex rows of the editable cage; `None` means the authored rows are used.
@@ -758,6 +918,20 @@ impl NativeEngine {
     pub fn object_polygon_columns(
         &self, object: Handle, evaluated: bool, warnings: &mut Vec<String>,
         slots: Option<&mut Vec<Option<Handle>>>,
+    ) -> Result<Option<PolygonRead>> {
+        self.object_polygon_columns_impl(object, evaluated, warnings, slots, None)
+    }
+
+    pub fn object_polygon_columns_batched(
+        &self, object: Handle, warnings: &mut Vec<String>, slots: &mut Vec<Option<Handle>>,
+        layer: Handle, batch: &mut PolygonReadBatch,
+    ) -> Result<Option<PolygonRead>> {
+        self.object_polygon_columns_impl(object, true, warnings, Some(slots), Some((layer, batch)))
+    }
+
+    fn object_polygon_columns_impl(
+        &self, object: Handle, evaluated: bool, warnings: &mut Vec<String>,
+        slots: Option<&mut Vec<Option<Handle>>>, batch: Option<(Handle, &mut PolygonReadBatch)>,
     ) -> Result<Option<PolygonRead>> {
         let value = self.value(object)?;
         if value.ty() != "Object" { return Err(ShimError::value("expected an Object")); }
@@ -806,7 +980,16 @@ impl NativeEngine {
                     lazy.polygon_frame.get_or_init(|| frame)
                 };
                 let mut ids = Vec::new();
-                let mesh = frame.mesh(object.old(), warnings, slots.is_some().then_some(&mut ids), &self.doc.eval_cache, independent);
+                let mesh = if let Some((layer, batch)) = batch.filter(|_| slots.is_some()
+                    && (independent || frame.local_for_batch(object.old())))
+                {
+                    let (mesh, added, materials) = batch.read(self, layer, frame, object, independent);
+                    warnings.extend(added);
+                    ids = materials;
+                    mesh
+                } else {
+                    frame.mesh(object.old(), warnings, slots.is_some().then_some(&mut ids), &self.doc.eval_cache, independent)
+                };
                 if let Some(slots) = slots {
                     slots.extend(ids.into_iter().map(|id| self.handle(Key::id(id)).ok()));
                 }
@@ -2318,8 +2501,12 @@ impl super::Document {
     }
 
     pub(super) fn apply_stacks_only(&mut self) -> Result<()> {
-        self.stacks
-            .retain(|key, _| self.lifetimes.get(self.file.blend(), key).is_some());
+        let removed: Vec<_> = self.stacks.keys().copied()
+            .filter(|key| self.lifetimes.get(self.file.blend(), key).is_none())
+            .collect();
+        for key in removed {
+            self.stacks.remove(&key);
+        }
         for (&key, hook) in &self.stacks {
             let name = key.value(self.file.blend())?.id_name();
             // An object outside the scene, or one whose data was detached,
@@ -3075,6 +3262,77 @@ mod tests {
             ..Default::default()
         }.encode(ba_blend::Compression::Raw)?;
         NativeEngine::from_bytes(&data)
+    }
+
+    #[test]
+    fn evaluated_count_columns_do_not_lower_geometry() -> Result<()> {
+        let mut engine = patch_eval_scene()?;
+        let mesh = engine.find(crate::dom::Kind::Object, "Patch")?;
+        engine.add_object_modifier(mesh, "ARMATURE", None)?;
+        let data = engine.exact_save().to_vec();
+        let engine = NativeEngine::from_bytes(&data)?;
+        let mesh = engine.find(crate::dom::Kind::Object, "Patch")?;
+        let (counts, work) = count_eval(|| engine.object_polygon_count_columns(mesh))?;
+        let counts = counts.unwrap();
+        assert_eq!(counts.columns, [4, 5, 3, 6]);
+        assert_eq!(counts.triangles, Some(2));
+        assert_eq!((work.full_lowers, work.mesh_lowers), (0, 0));
+        let (actual, work) = count_eval(|| engine.object_polygon_mesh(mesh, true, &mut Vec::new()))?;
+        let actual = actual.unwrap();
+        assert_eq!(work.mesh_lowers, 1);
+        assert_eq!([actual.positions.len(), actual.edges.len(), actual.face_offsets.len(),
+            actual.corner_verts.len()], counts.columns);
+        Ok(())
+    }
+
+    #[test]
+    fn parallel_polygon_reads_match_cold_single_reads() -> Result<()> {
+        use ba_blend::writer::{Geometry, MeshObject, Scene};
+        let geometry = || Geometry {
+            positions: vec![[0., 0., 0.], [1., 0., 0.], [1., 1., 0.], [0., 1., 0.]],
+            corner_verts: vec![0, 1, 2, 3],
+            face_offsets: vec![0, 4],
+            ..Default::default()
+        };
+        let bytes = Scene {
+            meshes: ["A", "B", "C"].into_iter().map(|name| MeshObject {
+                name: name.into(), geometry: geometry(), ..Default::default()
+            }).collect(),
+            ..Default::default()
+        }.encode(ba_blend::Compression::Raw)?;
+        let mut source = NativeEngine::from_bytes(&bytes)?;
+        for name in ["A", "B", "C"] {
+            let object = source.find(crate::dom::Kind::Object, name)?;
+            source.add_object_modifier(object, "SUBSURF", None)?;
+        }
+        let bytes = source.exact_save();
+        let a = NativeEngine::from_bytes(bytes)?;
+        let b = NativeEngine::from_bytes(bytes)?;
+        let layer = b.view_layer()?;
+        let mut batch = PolygonReadBatch::default();
+        for name in ["A", "B", "C"] {
+            let mut single_warnings = Vec::new();
+            let mut single_slots = Vec::new();
+            let mut batch_warnings = Vec::new();
+            let mut batch_slots = Vec::new();
+            let single = a.object_polygon_columns(
+                a.find(crate::dom::Kind::Object, name)?, true, &mut single_warnings, Some(&mut single_slots),
+            )?.unwrap();
+            let concurrent = b.object_polygon_columns_batched(
+                b.find(crate::dom::Kind::Object, name)?, &mut batch_warnings, &mut batch_slots, layer, &mut batch,
+            )?.unwrap();
+            if name == "B" {
+                assert_eq!(batch.ready.len(), 1, "C is ready before it has been requested");
+            }
+            assert_eq!(batch_warnings, single_warnings);
+            assert_eq!(batch_slots.iter().map(|h| h.map(Handle::old)).collect::<Vec<_>>(),
+                single_slots.iter().map(|h| h.map(Handle::old)).collect::<Vec<_>>());
+            assert_eq!(concurrent.mesh.positions.as_flattened().iter().map(|n| n.to_bits()).collect::<Vec<_>>(),
+                single.mesh.positions.as_flattened().iter().map(|n| n.to_bits()).collect::<Vec<_>>());
+            assert_eq!(concurrent.mesh.corner_verts, single.mesh.corner_verts);
+            assert_eq!(concurrent.mesh.face_offsets, single.mesh.face_offsets);
+        }
+        Ok(())
     }
 
     #[test]

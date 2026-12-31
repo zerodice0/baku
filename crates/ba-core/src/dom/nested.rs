@@ -28,6 +28,7 @@ pub(super) mod physics_modifiers;
 pub(super) mod particles;
 mod clip_editor;
 mod particle_cache;
+pub use particle_cache::ParticleRnaFrame;
 mod point_cache_disk;
 pub(super) mod curves_particles;
 mod render;

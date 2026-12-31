@@ -1161,7 +1161,11 @@ fn bind_skin(
 
 /// Shading flags from corner normals: a face whose corners all carry its own
 /// normal is flat, and an edge whose two faces disagree at a vertex is sharp.
-type ShadingEdges = rustc_hash::FxHashMap<u64, (u32, [u32; 2])>;
+#[derive(Default)]
+struct ShadingEdges {
+    by_vertices: rustc_hash::FxHashMap<u64, u32>,
+    first_corners: Vec<[u32; 2]>,
+}
 
 fn shading(mesh: &Mesh, edges: &mut ShadingEdges) -> (Vec<bool>, Vec<bool>) {
     if mesh.normals.is_empty() {
@@ -1172,9 +1176,12 @@ fn shading(mesh: &Mesh, edges: &mut ShadingEdges) -> (Vec<bool>, Vec<bool>) {
     let near = |a: Vec3, b: Vec3| a.dot(b) > 1.0 - 1e-4;
     let mut sharp_face = Vec::with_capacity(mesh.face_count());
     // A closed triangle mesh has half as many edges as corners.
-    edges.clear();
+    let ShadingEdges { by_vertices, first_corners } = edges;
+    by_vertices.clear();
+    first_corners.clear();
     let capacity = (mesh.corners.len() / 2).min(mesh.positions.len().saturating_mul(3));
-    edges.reserve(capacity);
+    by_vertices.reserve(capacity);
+    first_corners.reserve(capacity);
     let mut sharp_edge = Vec::with_capacity(capacity);
     for face in mesh.faces() {
         if face.is_empty() {
@@ -1197,22 +1204,21 @@ fn shading(mesh: &Mesh, edges: &mut ShadingEdges) -> (Vec<bool>, Vec<bool>) {
             // Keep the first pair in edge insertion order; every later face
             // compares with that pair, even when more than two meet here.
             let edge = (u64::from(a.min(b)) << 32) | u64::from(a.max(b));
-            match edges.entry(edge) {
+            match by_vertices.entry(edge) {
                 Entry::Vacant(slot) => {
                     let pair = [corner as u32, next as u32];
-                    slot.insert((sharp_edge.len() as u32, if a < b { pair } else { [pair[1], pair[0]] }));
+                    slot.insert(first_corners.len() as u32);
+                    first_corners.push(if a < b { pair } else { [pair[1], pair[0]] });
                     sharp_edge.push(false);
                 }
                 Entry::Occupied(slot) => {
-                    let &(index, [i, j]) = slot.get();
-                    let index = index as usize;
-                    // Compare in the first face's endpoint order, including nonmanifold edges.
-                    let (lo, hi) = if a < b { (na, nb) } else { (nb, na) };
-                    if !sharp_edge[index]
-                        && (!near(normal_of(&mesh.normals[i as usize]), lo)
-                            || !near(normal_of(&mesh.normals[j as usize]), hi))
-                    {
-                        sharp_edge[index] = true;
+                    let index = *slot.get() as usize;
+                    if !sharp_edge[index] {
+                        let [i, j] = first_corners[index];
+                        // Compare in the first face's endpoint order, including nonmanifold edges.
+                        let (lo, hi) = if a < b { (na, nb) } else { (nb, na) };
+                        sharp_edge[index] = !near(normal_of(&mesh.normals[i as usize]), lo)
+                            || !near(normal_of(&mesh.normals[j as usize]), hi);
                     }
                 }
             }
@@ -2411,7 +2417,7 @@ pub fn build(
         // Each animation is an action of its own per object it moves. The
         // first stays bound; the rest are kept for the user to assign.
         let mut playing: HashMap<Handle, Option<ba_core::dom::BoundAction>> = HashMap::new();
-        for motion in &model.motions {
+        for motion in std::mem::take(&mut model.motions) {
             let object = match motion.target {
                 Target::Mesh(index) => mesh_objects.get(index),
                 Target::Camera(index) => camera_objects.get(index),
@@ -2421,8 +2427,8 @@ pub fn build(
             let name = name_of(engine, object)?;
             let Some(poses) = motion
                 .transforms
-                .iter()
-                .map(|transform| decompose(matrix(transform)))
+                .into_iter()
+                .map(|transform| decompose(matrix(&transform)))
                 .collect::<Option<Vec<_>>>()
             else {
                 built.warnings.push(format!(
@@ -2431,7 +2437,7 @@ pub fn build(
                 continue;
             };
             let frame = |index: usize| model.motion_frame(motion.animation, motion.first_frame, index);
-            let (mut locations, mut rotations, mut scales) = (Vec::new(), Vec::new(), Vec::new());
+            let [mut locations, mut rotations, mut scales] = std::array::from_fn(|_| Vec::with_capacity(poses.len()));
             let mut previous: Option<[f32; 3]> = None;
             for (index, (location, mut rotation, scale)) in poses.into_iter().enumerate() {
                 unroll_euler(&mut rotation, &mut previous);

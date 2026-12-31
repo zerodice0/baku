@@ -440,34 +440,72 @@ fn uv_rows<'a>(
     }
 }
 
+/// Borrow packed/strided indices, including the common U16 case. The only index
+/// stream we need to materialize is a sparse accessor.
+enum IndexColumn<'a> {
+    Sequential(usize),
+    Bytes { bytes: &'a [u8], stride: usize, width: usize, len: usize },
+    Sparse(Vec<u32>),
+}
+
+impl IndexColumn<'_> {
+    fn len(&self) -> usize {
+        match self {
+            Self::Sequential(len) | Self::Bytes { len, .. } => *len,
+            Self::Sparse(rows) => rows.len(),
+        }
+    }
+
+    fn at(&self, i: usize) -> u32 {
+        match self {
+            Self::Sequential(_) => i as u32,
+            Self::Sparse(rows) => rows[i],
+            Self::Bytes { bytes, stride, width, .. } => {
+                let start = i * stride;
+                match width {
+                    1 => u32::from(bytes[start]),
+                    2 => u32::from(u16::from_le_bytes(bytes[start..][..2].try_into().unwrap())),
+                    4 => u32::from_le_bytes(bytes[start..][..4].try_into().unwrap()),
+                    _ => unreachable!(),
+                }
+            }
+        }
+    }
+
+    fn fits(&self, count: u32) -> bool {
+        match self {
+            Self::Sequential(_) => true,
+            Self::Bytes { bytes, stride: 2, width: 2, .. } => bytes.as_chunks::<2>().0.iter()
+                .all(|&row| u32::from(u16::from_le_bytes(row)) < count),
+            Self::Bytes { bytes, stride: 4, width: 4, .. } => bytes.as_chunks::<4>().0.iter()
+                .all(|&row| u32::from_le_bytes(row) < count),
+            _ => (0..self.len()).all(|i| self.at(i) < count),
+        }
+    }
+}
+
 fn index_column<'a>(
     primitive: &gltf::Primitive<'_>, buffers: &'a [Cow<'_, [u8]>], count: u32,
-) -> Cow<'a, [u32]> {
-    use gltf::accessor::DataType;
+) -> IndexColumn<'a> {
     let Some(accessor) = primitive.indices() else {
-        return Cow::Owned((0..count).collect());
+        return IndexColumn::Sequential(count as usize);
     };
     if let Some((bytes, stride)) = accessor_bytes(&accessor, buffers) {
-        return match accessor.data_type() {
-            DataType::U8 => Cow::Owned(bytes.chunks(stride).map(|row| u32::from(row[0])).collect()),
-            DataType::U16 => Cow::Owned(bytes.chunks(stride)
-                .map(|row| u32::from(u16::from_le_bytes([row[0], row[1]]))).collect()),
-            DataType::U32 => {
-                if cfg!(target_endian = "little") && stride == 4
-                    && let Ok(indices) = bytemuck::try_cast_slice(bytes)
-                {
-                    return Cow::Borrowed(indices);
-                }
-                Cow::Owned(bytes.chunks(stride)
-                    .map(|row| u32::from_le_bytes([row[0], row[1], row[2], row[3]])).collect())
-            }
-            _ => unreachable!(),
-        };
+        return IndexColumn::Bytes { bytes, stride, width: accessor.size(), len: accessor.count() };
     }
-    Cow::Owned(match primitive.reader(|buffer| buffers.get(buffer.index()).map(Cow::as_ref)).read_indices() {
-        Some(indices) => indices.into_u32().collect(),
-        None => (0..count).collect(),
-    })
+    match primitive.reader(|buffer| buffers.get(buffer.index()).map(Cow::as_ref)).read_indices() {
+        Some(indices) => IndexColumn::Sparse(indices.into_u32().collect()),
+        None => IndexColumn::Sequential(count as usize),
+    }
+}
+
+fn triangle_count(mode: gltf::mesh::Mode, indices: usize) -> usize {
+    use gltf::mesh::Mode;
+    match mode {
+        Mode::Triangles => indices / 3,
+        Mode::TriangleStrip | Mode::TriangleFan => indices.saturating_sub(2),
+        _ => 0,
+    }
 }
 
 fn decode(
@@ -996,14 +1034,36 @@ fn decode(
         let (mut has_normals, mut has_uvs, mut max_uv_sets) = (false, false, 0);
         let mut color_sets = BTreeSet::new();
         let mut custom_attr_names = BTreeSet::new();
-        for (semantic, _) in source.primitives().flat_map(|p| p.attributes()) {
-            match semantic {
-                gltf::Semantic::Normals => has_normals = true,
-                gltf::Semantic::TexCoords(0) => has_uvs = true,
-                gltf::Semantic::TexCoords(set) => max_uv_sets = max_uv_sets.max(set as usize),
-                gltf::Semantic::Colors(set) => { color_sets.insert(set); }
-                gltf::Semantic::Extras(name) if name.starts_with('_') => { custom_attr_names.insert(name); }
-                _ => {}
+        let (mut points, mut faces) = (0usize, 0usize);
+        for primitive in source.primitives() {
+            let mut positions = 0;
+            for (semantic, accessor) in primitive.attributes() {
+                match semantic {
+                    gltf::Semantic::Positions => positions = accessor.count(),
+                    gltf::Semantic::Normals => has_normals = true,
+                    gltf::Semantic::TexCoords(0) => has_uvs = true,
+                    gltf::Semantic::TexCoords(set) => max_uv_sets = max_uv_sets.max(set as usize),
+                    gltf::Semantic::Colors(set) => { color_sets.insert(set); }
+                    gltf::Semantic::Extras(name) if name.starts_with('_') => { custom_attr_names.insert(name); }
+                    _ => {}
+                }
+            }
+            if positions != 0 {
+                points = points.saturating_add(positions);
+                faces = faces.saturating_add(triangle_count(primitive.mode(),
+                    primitive.indices().map_or(positions, |a| a.count())));
+            }
+        }
+        // Multiple primitives append into one authored column. Reserve once
+        // instead of copying every preceding primitive whenever it grows.
+        if points <= i32::MAX as usize && faces <= i32::MAX as usize / 3 {
+            mesh.positions.reserve_exact(points);
+            if faces != 0 {
+                mesh.face_offsets.reserve_exact(faces + 1);
+                mesh.face_slots.reserve_exact(faces);
+                mesh.corners.reserve_exact(faces * 3);
+                if has_normals { mesh.normals.reserve_exact(faces * 3); }
+                if has_uvs { mesh.uvs.reserve_exact(faces * 3); }
             }
         }
         let color_set_list: Vec<u32> = color_sets.into_iter().collect();
@@ -1205,64 +1265,35 @@ fn decode(
                 })
                 .collect();
 
+            use gltf::mesh::Mode;
             let indices = index_column(&primitive, &buffers, count);
-            if indices.iter().any(|&i| i >= count) {
+            if !indices.fits(count) {
                 return Err(format!(
                     "mesh '{}' indexes a vertex it has not got",
                     mesh.name
                 ));
             }
-            let triangles: Cow<[[u32; 3]]> = match primitive.mode() {
-                gltf::mesh::Mode::Triangles => Cow::Borrowed(indices.as_chunks::<3>().0),
-                gltf::mesh::Mode::TriangleStrip => Cow::Owned(indices
-                    .windows(3)
-                    .enumerate()
-                    .map(|(i, t)| {
-                        if i % 2 == 0 {
-                            [t[0], t[1], t[2]]
-                        } else {
-                            [t[1], t[0], t[2]]
-                        }
-                    })
-                    .collect()),
-                gltf::mesh::Mode::TriangleFan => Cow::Owned(indices
-                    .windows(2)
-                    .skip(1)
-                    .map(|t| [indices[0], t[0], t[1]])
-                    .collect()),
-                gltf::mesh::Mode::Lines => {
-                    for pair in indices.as_chunks::<2>().0 {
-                        if pair[0] != pair[1] {
-                            mesh.edges.push([pair[0] + base, pair[1] + base]);
-                        }
-                    }
-                    Cow::Borrowed(&[])
-                }
-                gltf::mesh::Mode::LineStrip => {
-                    for pair in indices.windows(2) {
-                        if pair[0] != pair[1] {
-                            mesh.edges.push([pair[0] + base, pair[1] + base]);
-                        }
-                    }
-                    Cow::Borrowed(&[])
-                }
-                gltf::mesh::Mode::LineLoop => {
-                    for pair in indices.windows(2) {
-                        if pair[0] != pair[1] {
-                            mesh.edges.push([pair[0] + base, pair[1] + base]);
-                        }
-                    }
-                    if indices.len() >= 2 && indices[0] != indices[indices.len() - 1] {
-                        mesh.edges
-                            .push([indices[indices.len() - 1] + base, indices[0] + base]);
-                    }
-                    Cow::Borrowed(&[])
-                }
-                gltf::mesh::Mode::Points => {
-                    loose += 1;
-                    Cow::Borrowed(&[])
+            let mode = primitive.mode();
+            let mut edge = |i, j| {
+                let (a, b) = (indices.at(i), indices.at(j));
+                if a != b {
+                    mesh.edges.push([a + base, b + base]);
                 }
             };
+            match mode {
+                Mode::Lines => {
+                    for i in 0..indices.len() / 2 { edge(i * 2, i * 2 + 1); }
+                }
+                Mode::LineStrip | Mode::LineLoop => {
+                    for i in 1..indices.len() { edge(i - 1, i); }
+                    if mode == Mode::LineLoop && indices.len() >= 2 {
+                        edge(indices.len() - 1, 0);
+                    }
+                }
+                Mode::Points => loose += 1,
+                _ => {}
+            }
+            let triangles = triangle_count(mode, indices.len());
             let slot = mesh.slots.len() as u32;
             mesh.slots.push(primitive.material().index());
             // Keep explicit mappings, including ones that name the default material.
@@ -1288,16 +1319,23 @@ fn decode(
                 }
             }
             any_uvs |= uvs.is_some();
-            mesh.face_offsets.reserve(triangles.len() + 1);
-            mesh.face_slots.reserve(triangles.len());
-            mesh.corners.reserve(triangles.len() * 3);
-            let corners = triangles.len() * 3;
+            mesh.face_offsets.reserve(triangles + usize::from(mesh.face_offsets.is_empty()));
+            mesh.face_slots.reserve(triangles);
+            let corners = triangles * 3;
+            mesh.corners.reserve(corners);
             if has_normals { mesh.normals.reserve(corners); }
             if has_uvs { mesh.uvs.reserve(corners); }
             for column in extra_uv_bufs.iter_mut() { column.reserve(corners); }
             for column in color_bufs.iter_mut() { column.reserve(corners); }
             for (_, width, column) in custom_bufs.iter_mut() { column.reserve(corners * *width); }
-            for &triangle in triangles.iter() {
+            for i in 0..triangles {
+                let triangle = match mode {
+                    Mode::Triangles => [i * 3, i * 3 + 1, i * 3 + 2],
+                    Mode::TriangleStrip if i % 2 == 0 => [i, i + 1, i + 2],
+                    Mode::TriangleStrip => [i + 1, i, i + 2],
+                    Mode::TriangleFan => [0, i + 1, i + 2],
+                    _ => unreachable!(),
+                }.map(|i| indices.at(i));
                 if has_normals && normals.is_none() {
                     unlit.push(mesh.face_count());
                 }
@@ -2123,16 +2161,32 @@ struct Curve<'a> {
     property: gltf::animation::Property,
     interpolation: gltf::animation::Interpolation,
     times: Cow<'a, [f32]>,
-    /// Vectors are padded to four components; a cubic spline holds its
-    /// in-tangent, value and out-tangent per key.
-    values: Cow<'a, [[f32; 4]]>,
+    values: CurveValues<'a>,
+}
+
+/// Store the original width; only pad sampled translation/scale rows.
+enum CurveValues<'a> {
+    Vector(Cow<'a, [[f32; 3]]>),
+    Rotation(Cow<'a, [[f32; 4]]>),
+}
+
+impl CurveValues<'_> {
+    fn row(&self, i: usize) -> [f32; 4] {
+        match self {
+            Self::Vector(values) => {
+                let [x, y, z] = values[i];
+                [x, y, z, 0.]
+            }
+            Self::Rotation(values) => values[i],
+        }
+    }
 }
 
 impl Curve<'_> {
     fn sample(&self, time: f32) -> [f32; 4] {
         use gltf::animation::{Interpolation, Property};
         let cubic = self.interpolation == Interpolation::CubicSpline;
-        let value = |key: usize| self.values[if cubic { key * 3 + 1 } else { key }];
+        let value = |key: usize| self.values.row(if cubic { key * 3 + 1 } else { key });
         let last = self.times.len() - 1;
         let rotation = self.property == Property::Rotation;
         let unit = |v: [f32; 4]| {
@@ -2162,8 +2216,8 @@ impl Curve<'_> {
                 .to_array(),
             Interpolation::Linear => std::array::from_fn(|i| a[i] + (b[i] - a[i]) * s),
             Interpolation::CubicSpline => {
-                let out = self.values[(next - 1) * 3 + 2];
-                let into = self.values[next * 3];
+                let out = self.values.row((next - 1) * 3 + 2);
+                let into = self.values.row(next * 3);
                 let (s2, s3) = (s * s, s * s * s);
                 unit(std::array::from_fn(|i| {
                     (2. * s3 - 3. * s2 + 1.) * a[i]
@@ -2449,10 +2503,10 @@ fn bake(
         if times.is_empty() || !rising || times.iter().any(|t| !t.is_finite()) {
             return Err(bad());
         }
-        let pad = |v: [f32; 3]| [v[0], v[1], v[2], 0.];
         match reader.read_outputs().ok_or_else(bad)? {
-            ReadOutputs::Translations(values) | ReadOutputs::Scales(values) => {
-                let values: Vec<[f32; 4]> = values.map(pad).collect();
+            ReadOutputs::Translations(_) | ReadOutputs::Scales(_) => {
+                let values = AccessorRows::<[f32; 3]>::read(sampler.output(), buffers)
+                    .ok_or_else(bad)?.into_column();
                 if values.len() != times.len() * per_key
                     || values.iter().flatten().any(|v| !v.is_finite())
                 {
@@ -2463,7 +2517,7 @@ fn bake(
                     property: channel.target().property(),
                     interpolation,
                     times,
-                    values: Cow::Owned(values),
+                    values: CurveValues::Vector(values),
                 });
             }
             ReadOutputs::Rotations(values) => {
@@ -2484,7 +2538,7 @@ fn bake(
                     property: channel.target().property(),
                     interpolation,
                     times,
-                    values,
+                    values: CurveValues::Rotation(values),
                 });
             }
             ReadOutputs::MorphTargetWeights(values) => {
@@ -2618,10 +2672,9 @@ fn bake(
                 curve.node == node && curve.property == Property::Translation && curve.interpolation == CubicSpline
             }) {
                 let axes = joint_basis(model.skins[skin].joints[joint].parent, up);
-                let vector = |v: [f32; 4]| {
-                    axes.transform_vector3(glam::Vec3::new(v[0], v[1], v[2]))
-                };
-                let keys = curve.times.iter().zip(curve.values.as_chunks::<3>().0).map(|(&time, &[incoming, value, outgoing])| {
+                let vector = |v: [f32; 3]| axes.transform_vector3(glam::Vec3::from_array(v));
+                let CurveValues::Vector(values) = &curve.values else { unreachable!() };
+                let keys = curve.times.iter().zip(values.as_chunks::<3>().0).map(|(&time, &[incoming, value, outgoing])| {
                     (time * fps, [(vector(incoming) / fps).to_array(), vector(value).to_array(), (vector(outgoing) / fps).to_array()])
                 }).collect();
                 model.gltf.cubic_bone_locations.insert((index, skin, joint), keys);
@@ -2874,6 +2927,9 @@ mod import_tests {
 
     #[test]
     fn interleaved_import_matches_packed_save_and_defers_evaluation() {
+        use crate::native_core_ops::testkit::Harness;
+        use ba_core::dom::{Kind, eval::bsg_lower_calls};
+
         let glb = |interleaved: bool| {
             let rows = [
                 [0f32, 0., 0., 0., 0., 1., 0., 0.25],
@@ -2908,27 +2964,47 @@ mod import_tests {
             accessors.push(json!({"bufferView": views.len(), "componentType": 5125, "count": 3, "type": "SCALAR"}));
             views.push(json!({"buffer": 0, "byteOffset": bin.len(), "byteLength": 12, "target": 34963}));
             bin.extend([0u32, 1, 2].into_iter().flat_map(u32::to_le_bytes));
-            let primitive = json!({"attributes": {"POSITION": 0, "NORMAL": 1, "TEXCOORD_0": 2}, "indices": 3});
+            accessors.push(json!({"bufferView": views.len(), "componentType": 5126, "count": 3, "type": "SCALAR",
+                "min": [0.], "max": [2.]}));
+            views.push(json!({"buffer": 0, "byteOffset": bin.len(), "byteLength": 12}));
+            bin.extend([0f32, 1., 2.].into_iter().flat_map(f32::to_le_bytes));
+            let primitive = json!({"attributes": {"POSITION": 0, "NORMAL": 1, "TEXCOORD_0": 2, "COLOR_0": 1},
+                "indices": 3});
             pack(&json!({
                 "asset": {"version": "2.0"}, "buffers": [{"byteLength": bin.len()}],
                 "bufferViews": views, "accessors": accessors,
                 "meshes": [{"primitives": [primitive]}],
                 "nodes": [{"mesh": 0, "name": "First"}, {"mesh": 0, "name": "Second"}],
+                "animations": [{"samplers": [{"input": 4, "output": 0}],
+                    "channels": [{"sampler": 0, "target": {"node": 0, "path": "translation"}}]}],
                 "scenes": [{"nodes": [0, 1]}], "scene": 0,
             }), &bin).unwrap()
         };
         let base = NativeEngine::new().unwrap();
         let install = |interleaved| {
-            let mut engine = NativeEngine::from_bytes(base.exact_save()).unwrap();
-            let mut model = read(&glb(interleaved), &|name| Err(format!("unexpected file '{name}'"))).unwrap();
-            let checkpoint = engine.checkpoint();
-            let result = scene::build(&mut engine, &mut model, &scene::BuildOptions {
-                merge_vertices: false, merge_material_slots: true,
-            }).unwrap();
-            assert_eq!(result.objects, ["Second", "First"]);
-            engine.validate_command_edits(&checkpoint).unwrap();
-            assert!(engine.has_deferred_eval());
-            engine.exact_save().to_vec()
+            let mut h = Harness::empty();
+            h.engine = NativeEngine::from_bytes(base.exact_save()).unwrap();
+            let file = h.path("scene.glb");
+            std::fs::write(&file, glb(interleaved)).unwrap();
+            let lowers = bsg_lower_calls();
+            let receipt = h.ok("asset.import", json!({"path": file}));
+            assert_eq!(receipt["datablocks"]["objects"], json!(["Second", "First"]));
+            assert_eq!(bsg_lower_calls(), lowers);
+            assert!(h.engine.has_deferred_eval());
+            for mesh in h.engine.items(Kind::Mesh) {
+                assert_eq!(h.engine.value(mesh).unwrap().int("id.us"), 1);
+            }
+            let first = h.engine.find(Kind::Object, "First").unwrap();
+            let checkpoint = h.engine.checkpoint();
+            h.engine.set_object_selected(first, false).unwrap();
+            h.engine.validate_command_edits(&checkpoint).unwrap();
+            assert!(!h.engine.object_selected(first).unwrap());
+            assert_eq!(bsg_lower_calls(), lowers);
+
+            let authored = h.engine.exact_save().to_vec();
+            h.engine.flush_deferred_eval().unwrap();
+            assert_eq!(h.engine.exact_save(), authored.as_slice());
+            authored
         };
         assert_eq!(install(false), install(true));
     }

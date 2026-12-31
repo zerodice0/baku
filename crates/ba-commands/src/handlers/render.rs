@@ -4548,14 +4548,7 @@ fn handle_frame_inner(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
         .get("view")
         .map(|value| View::parse(value, "view"))
         .transpose()?;
-    let view = parsed_view
-        .as_ref()
-        .map(|v| {
-            let camera = ViewCamera::new(ctx.engine)?;
-            camera.aim(ctx.engine, v)?;
-            Ok::<_, CommandError>(camera)
-        })
-        .transpose()?;
+    let view = parsed_view.as_ref().map(|v| ViewCamera::stage(ctx.engine, v, None)).transpose()?;
     let (mut camera_name, mut camera_source) = if view.is_some() {
         (None, Some("view"))
     } else {
@@ -10469,10 +10462,7 @@ pub fn watch_preview_rgba8(
         let camera = CameraOverride::apply(eng, params)?;
         let view_camera = if let Some(values) = viewport {
             let view = views::View::parse(values, "viewport")?;
-            let camera = views::ViewCamera::new(eng)?;
-            camera.aim(eng, &view)?;
-            if let Some(scale) = values["ortho_scale"].as_f64() { camera.set_orthographic(eng, scale)?; }
-            Some(camera)
+            Some(views::ViewCamera::stage(eng, &view, values["ortho_scale"].as_f64())?)
         } else { None };
         let res = preserve_subframe(eng, |eng| {
             let draw = |eng: &mut NativeEngine| {
@@ -11853,6 +11843,25 @@ mod tests {
         let reg = crate::HandlerRegistry::new();
         let dir = tempfile::tempdir().unwrap();
         (eng, state, cfg, specs, reg, dir)
+    }
+
+    #[test]
+    fn staged_view_camera_matches_eager_pixels_and_restores_the_document() {
+        let (mut eng, _, _, _, _, _) = factory_render_session();
+        let original = eng.exact_save().to_vec();
+        let view = View::parse(&json!({"location":[3,-5,2],"target":[0,0,0]}), "view").unwrap();
+        let render = |eng: &mut NativeEngine| {
+            native_render_one_with(eng, Some("BLENDER_WORKBENCH"), Some(1), 32, 24, 100, 4, 0, None, false)
+                .unwrap().rgba
+        };
+        let eager = ViewCamera::new(&mut eng).unwrap();
+        eager.aim(&mut eng, &view).unwrap();
+        let reference = render(&mut eng);
+        eager.restore(&mut eng);
+        let staged = ViewCamera::stage(&mut eng, &view, None).unwrap();
+        assert_eq!(render(&mut eng), reference);
+        staged.restore(&mut eng);
+        assert_eq!(eng.exact_save(), original.as_slice());
     }
 
     #[test]

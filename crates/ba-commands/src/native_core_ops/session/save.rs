@@ -4,7 +4,7 @@
 use super::super::NativeCommandContext;
 use super::super::support::{bool_param, shim, str_param};
 use super::{source, unused};
-use ba_blend::Compression;
+use ba_blend::{Compression, codec::PayloadRevision};
 use ba_core::dom::{NativeEngine, ShimError, file_phase};
 use ba_core::file_source::{self, SpliceFile};
 use ba_protocol::CommandError;
@@ -15,6 +15,7 @@ use std::{path::Path, sync::Arc};
 #[derive(Default)]
 pub(crate) struct SavePlanCache {
     last: Option<(SavePlanStamp, Arc<PlannedSave>)>,
+    graph: Option<(PayloadRevision, unused::Graph)>,
 }
 
 struct PlannedSave {
@@ -30,18 +31,16 @@ struct SavePlanStamp {
 }
 
 impl SavePlanCache {
-    /// Filename fields in FileGlobal and Save Copy remaps are fixed-width
-    /// strings; they do not affect references, user counts, or block offsets.
     fn plan(&mut self, engine: &NativeEngine, file: &ba_blend::Blend<'_>) -> Arc<PlannedSave> {
-        let build = || Arc::new(PlannedSave {
-            plan: unused::write_plan(file, |id| engine.apidata_session_users(id)),
-            linked: file.ids("LI").next().is_some() || file.linked_ids().next().is_some(),
+        let revision = engine.save_graph_revision().filter(|_| {
+            !engine.has_apidata_user_overrides() && file.same_backing(engine.document())
         });
-        if engine.has_apidata_user_overrides() {
-            return build();
-        }
-        let Some(revision) = engine.save_graph_revision() else {
-            return build();
+        let Some(revision) = revision else {
+            let graph = unused::Graph::new(file);
+            return Arc::new(PlannedSave {
+                plan: unused::plan_with_users(&graph, file, |id| engine.apidata_session_users(id)),
+                linked: graph.linked(file),
+            });
         };
         let stamp = SavePlanStamp {
             revision,
@@ -51,7 +50,19 @@ impl SavePlanCache {
         if let Some((key, plan)) = &self.last && *key == stamp {
             return Arc::clone(plan);
         }
-        let plan = build();
+        let cursor = file.payload_revision();
+        let changed = self.graph.as_mut().and_then(|(previous, graph)| {
+            graph.refresh(file, file.payload_edits_since(*previous)?)
+        });
+        if changed.is_none() {
+            self.graph = Some((cursor, unused::Graph::new(file)));
+        }
+        let (previous, graph) = self.graph.as_mut().unwrap();
+        *previous = cursor;
+        let plan = match (&self.last, changed) {
+            (Some((_, plan)), Some(false)) => Arc::clone(plan),
+            _ => Arc::new(PlannedSave { plan: graph.plan(file), linked: graph.linked(file) }),
+        };
         self.last = Some((stamp, Arc::clone(&plan)));
         plan
     }
@@ -241,7 +252,6 @@ fn write_scene(
 ) -> Result<Option<u64>, ShimError> {
     let _plan_phase = file_phase("save.plan");
     let recovery = ba_blend::linker::save_recovery_filepath(authored, recovery_path)?;
-    let authored = recovery.as_ref().unwrap_or(authored);
     // Blender keeps numbered backups of saved files, not of autosaves, quit.blend or the
     // startup file.
     let startup = dest.file_name().is_some_and(|name| name == "startup.blend")
@@ -252,7 +262,9 @@ fn write_scene(
         engine.with_user_preferences(|u| Ok(u.int(u.root(), "versions").unwrap_or(1)))?
     };
     let versions = u32::try_from(versions).unwrap_or(0);
+    // The recovery variant only changes FileGlobal's fixed-width filename.
     let save = cache.plan(engine, authored);
+    let authored = recovery.as_ref().unwrap_or(authored);
     drop(_plan_phase);
     let encode = move |file: &ba_blend::Blend<'_>, out: &mut std::io::BufWriter<SpliceFile<'_>>| -> Result<(), ShimError> {
         let plan = &save.plan;
@@ -459,6 +471,27 @@ mod tests {
         file_source::settle().unwrap();
         assert!(Path::new(&auto).is_file());
         assert!(!Path::new(&format!("{auto}1")).exists());
+    }
+
+    #[test]
+    fn save_after_an_id_edit_revisits_only_that_owner() {
+        let mut h = Harness::factory();
+        let spare = h.engine.create(Kind::Material, "Spare").unwrap();
+        let path = h.path("cached.blend");
+        h.ok("session.save", json!({"path": path}));
+        let scans = h.state.save_plan.graph.as_ref().unwrap().1.group_scans;
+        let bytes = std::fs::read(&path).unwrap();
+        assert!(Blend::parse(&bytes).unwrap().ids("MA").all(|id| id.id_name() != "Spare"));
+
+        h.engine.set_json(spare, "use_fake_user", json!(true)).unwrap();
+        h.ok("session.save", json!({"path": path}));
+        assert_eq!(h.state.save_plan.graph.as_ref().unwrap().1.group_scans, scans + 1);
+        let bytes = std::fs::read(&path).unwrap();
+        assert!(Blend::parse(&bytes).unwrap().ids("MA").any(|id| id.id_name() == "Spare"));
+        let file = h.engine.document();
+        let mut rebuilt = Vec::new();
+        unused::write_plan(file, |_| 0).write(file, &mut rebuilt).unwrap();
+        assert_eq!(bytes, rebuilt);
     }
 
     #[test]

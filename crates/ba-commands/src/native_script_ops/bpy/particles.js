@@ -36,26 +36,27 @@ function __particleMembers(p, type) {
       const system = this;
       const data = __host.particleFrame(this.__h, true, !!__adInGraph.active);
       let active_uv;
-      const make = (p, index) => {
+      const makeHairKey = (co, local, time, weight) => {
+        const hair = {
+          co: __Vector(co), co_local: __Vector(local), time, weight,
+          co_object(object, modifier, particle) {
+            if (object == null || modifier == null || particle == null) {
+              throw new TypeError("co_object requires an object, a particle modifier and a particle");
+            }
+            return __Vector(co);
+          },
+        };
+        __adRna(hair, "ParticleHairKey");
+        return Object.freeze(hair);
+      };
+      const make = (p, index, keys) => {
         const particle = {
           ...p, location: __Vector(p.location), velocity: __Vector(p.velocity),
           angular_velocity: __Vector(p.angular_velocity), rotation: __Quaternion(p.rotation),
           prev_location: __Vector(p.prev_location), prev_velocity: __Vector(p.prev_velocity),
           prev_angular_velocity: __Vector(p.prev_angular_velocity), prev_rotation: __Quaternion(p.prev_rotation),
           particle_keys: Object.freeze([]),
-          hair_keys: Object.freeze((p.hair_keys ?? []).map(key => {
-            const hair = {
-              ...key, co: __Vector(key.co), co_local: __Vector(key.co_local),
-              co_object(object, modifier, particle) {
-                if (object == null || modifier == null || particle == null) {
-                  throw new TypeError("co_object requires an object, a particle modifier and a particle");
-                }
-                return __Vector(key.co);
-              },
-            };
-            __adRna(hair, "ParticleHairKey");
-            return Object.freeze(hair);
-          })),
+          hair_keys: keys ?? Object.freeze([]),
         };
         __adRna(particle, "Particle");
         __member(particle, "__particle_index", () => index);
@@ -67,7 +68,32 @@ function __particleMembers(p, type) {
         });
         return Object.freeze(particle);
       };
-      if (!(data instanceof Float32Array)) return Object.freeze(data.particles.map(make));
+      if (data.hair_parents !== undefined) {
+        const parents = data.hair_parents, keys = data.hair_keys;
+        const finite = value => Number.isFinite(value) ? value : null;
+        const xyz = (words, at) => [finite(words[at]), finite(words[at + 1]), finite(words[at + 2])];
+        const birth = finite(parents[0]), death = finite(parents[1]), lifetime = finite(parents[2]);
+        const zero = [0, 0, 0], identity = [1, 0, 0, 0], prev_rotation = [0, 0, 0, 0];
+        const rows = [];
+        let key = 0;
+        for (let at = 3; at < parents.length; at += 7) {
+          const n = parents[at + 5] + 65536 * parents[at + 6];
+          const hair_keys = [];
+          for (let k = 0; k < n; ++k, key += 8) {
+            hair_keys.push(makeHairKey(xyz(keys, key), xyz(keys, key + 3), finite(keys[key + 6]), finite(keys[key + 7])));
+          }
+          const particle = {
+            alive_state: "DEAD", angular_velocity: zero, birth_time: birth, die_time: death,
+            ...(n >= 0 ? {hair_keys} : {}), is_exist: true, is_visible: !!parents[at + 4],
+            lifetime, location: xyz(parents, at), particle_keys: [], prev_angular_velocity: zero,
+            prev_location: zero, prev_rotation, prev_velocity: zero, rotation: identity,
+            size: finite(parents[at + 3]), velocity: zero,
+          };
+          rows.push(make(particle, rows.length, Object.freeze(hair_keys)));
+        }
+        return Object.freeze(rows);
+      }
+      if (!(data instanceof Float32Array)) return Object.freeze(data.particles.map((p, i) => make(p, i)));
       const view = {};
       const length = data.length / 32;
       for (const name of ["every", "some", "findIndex", "reduce"]) {

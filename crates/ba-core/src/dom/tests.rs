@@ -1,6 +1,42 @@
 use super::*;
 
 #[test]
+fn deferred_open_identity_uses_the_original_bytes_after_replacement() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("scene.blend");
+    let replacement = dir.path().join("new.blend");
+    let original = ResetSpec { factory: true, ..Default::default() }.encode()?;
+    let blend = Blend::parse(&original)?;
+    let owner = blend.ids("OB").next().unwrap().old();
+    let old = blend.max_block_address() + 8;
+    // Large enough for the private-map path where the test filesystem supports cloning.
+    let padded = blend.with_delta(ba_blend::BlockDelta {
+        added: vec![ba_blend::AddedBlockSpec {
+            owner: Some(owner),
+            code: *b"DATA",
+            old,
+            sdna: 0,
+            count: 1,
+            payload: ba_blend::codec::BlockPayload::zeroed(file_source::MAP_MIN as usize),
+        }],
+        ..Default::default()
+    })?;
+    std::fs::write(&path, padded.to_bytes(Compression::Raw)?)?;
+    std::fs::write(&replacement, ResetSpec { factory: true, width: 424, ..Default::default() }.encode()?)?;
+    let eager = NativeEngine::open(&path)?;
+    let replacement_id = NativeEngine::open(&replacement)?.doc.file.document_id();
+    let mut deferred = NativeEngine::new()?;
+    deferred.file_open_with_layout(&path, true, false)?;
+    assert!(deferred.doc.file.identity_is_deferred());
+    std::fs::rename(&replacement, &path)?;
+
+    assert_eq!(deferred.doc.file.document_id(), eager.doc.file.document_id());
+    assert_eq!(deferred.doc.file.namespace(), eager.doc.file.namespace());
+    assert_ne!(deferred.doc.file.document_id(), replacement_id);
+    Ok(())
+}
+
+#[test]
 fn checkpoint_preserves_compressed_stream_and_handle_lifetimes() -> Result<()> {
     let raw = ResetSpec {
         factory: true,

@@ -1279,6 +1279,8 @@ impl NativeEngine {
                 let unique = super::unique_name(e.file, Kind::Mesh, name)?;
                 let key = e.add_id(Kind::Mesh, &unique)?;
                 set_defaults(e, Kind::Mesh, key, &unique, true)?;
+                // The object is its first user. The staged ID is not yet visible to e.value().
+                e.int(key, "id.us", 1)?;
                 e.note_mesh_topology(key.old, super::MeshTopologyProof::Typed);
                 Some(key)
             } else {

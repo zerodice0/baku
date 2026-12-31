@@ -631,7 +631,18 @@ impl Blend<'_> {
     /// Check raw, ordinary mesh columns without decoding any vertex-sized arrays.
     /// A rejected mesh must still take the regular reader to diagnose its error.
     pub fn plain_mesh_columns_valid(&self) -> bool {
-        self.ids("ME").all(|mesh| plain_mesh_columns_valid(self, mesh).unwrap_or(false))
+        self.ids("ME").all(|mesh| mesh.ptr("key") == 0 && self.validated_mesh_counts(mesh).is_some())
+    }
+
+    /// The counts of a validated ordinary mesh, without allocating columns.
+    pub fn validated_mesh_counts(&self, mesh: Value<'_>) -> Option<[usize; 4]> {
+        let counts = [
+            optional_count(mesh, "verts_num", "totvert").ok()??,
+            optional_count(mesh, "edges_num", "totedge").ok()??,
+            optional_count(mesh, "faces_num", "totpoly").ok()??,
+            optional_count(mesh, "corners_num", "totloop").ok()??,
+        ];
+        plain_mesh_columns_valid(self, mesh, counts).ok()?.then_some(counts)
     }
 
     /// Extract every mesh ID in file order. A malformed mesh yields one
@@ -2426,16 +2437,7 @@ fn has_distinct_face(column: &[u8], offsets: &[[u8; 4]]) -> bool {
     })
 }
 
-fn plain_mesh_columns_valid(blend: &Blend<'_>, mesh: Value<'_>) -> Result<bool> {
-    if mesh.ptr("key") != 0 {
-        return Ok(false);
-    }
-    let (Some(verts), Some(edges), Some(faces), Some(corners)) = (
-        optional_count(mesh, "verts_num", "totvert")?,
-        optional_count(mesh, "edges_num", "totedge")?,
-        optional_count(mesh, "faces_num", "totpoly")?,
-        optional_count(mesh, "corners_num", "totloop")?,
-    ) else { return Ok(false) };
+fn plain_mesh_columns_valid(blend: &Blend<'_>, mesh: Value<'_>, [verts, edges, faces, corners]: [usize; 4]) -> Result<bool> {
     if verts > i32::MAX as usize || faces > corners / 3
         || corners - 2 * faces > i32::MAX as usize / 3
         || !plain_weights_valid(blend, mesh, verts)?

@@ -14,7 +14,7 @@ mod scene;
 mod surface_clip;
 mod surface_draw;
 mod surfaces;
-pub(crate) use surfaces::{DeviceTriangle, Surface, SurfaceRaster, SurfaceSource};
+pub(crate) use surfaces::{DeviceEdges, DeviceTriangle, Surface, SurfaceRaster, SurfaceSource};
 
 pub use scene::{
     Instance, InstanceCloud, MeshKey, PointCloud, PreparedMesh, PreparedScene, TRI_SMOOTH,

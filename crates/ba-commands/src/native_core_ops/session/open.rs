@@ -285,6 +285,7 @@ fn open_with(
     } else {
         ctx.engine.file_open_reclaiming_evaluation(&file)
     }.map_err(shim)?;
+    ctx.state.save_plan = Default::default();
     ctx.state.dirty = false;
     let mut result = json!({"path": path, "object_count": objects, "dirty": false});
     if recover { result["filepath"] = json!(ctx.engine.file_path()); }

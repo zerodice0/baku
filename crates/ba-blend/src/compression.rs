@@ -360,6 +360,7 @@ pub(crate) fn read(mut source: impl Read, limit: usize) -> Result<Vec<u8>> {
                 limit,
             )?;
         } else {
+            let mut scratch = DecodeScratch::default();
             loop {
                 match u32::from_le_bytes(prefix) {
                     0xfd2f_b528 => {
@@ -367,17 +368,13 @@ pub(crate) fn read(mut source: impl Read, limit: usize) -> Result<Vec<u8>> {
                         let remaining = limit - before;
                         let (head, n, window) = frame_prefix(&mut source, remaining)?;
                         let input = head[..n].chain(&mut source);
-                        // A fresh decoder grows its ring on demand. Resetting
-                        // a previous decoder reserves the full declared window.
-                        let mut decoder = FrameDecoder::new();
-                        decoder.set_max_window_size(window);
-                        let stream = StreamingDecoder::new_with_decoder(input, &mut decoder)
+                        let stream = StreamingDecoder::new_with_decoder(input, scratch.decoder(window))
                             .map_err(|_| Error::Invalid("bad zstd frame"))?;
                         if stream.decoder.content_size() > remaining as u64 {
                             return Err(Error::Invalid("zstd size exceeds limit"));
                         }
                         append(stream, &mut out, limit)?;
-                        verify_frame(&decoder, head[4], out.len() - before)?;
+                        scratch.verify(head[4], window, out.len() - before)?;
                     }
                     // Blender appends a skippable seek table.
                     0x184d_2a50..=0x184d_2a5f => {
@@ -425,6 +422,36 @@ fn frame_prefix(source: &mut impl Read, remaining: usize) -> Result<([u8; 6], us
         prefix[5] = wd;
     }
     Ok((prefix, 6, window_size(prefix[5])))
+}
+
+#[derive(Default)]
+struct DecodeScratch {
+    decoder: FrameDecoder,
+    buffered: u64,
+}
+
+impl DecodeScratch {
+    fn decoder(&mut self, window: u64) -> &mut FrameDecoder {
+        if window > self.buffered {
+            // Reset reserves the declared window. Only reset if a successful older frame
+            // already needed at least that much history; otherwise grow on demand.
+            self.decoder = FrameDecoder::new();
+            self.buffered = 0;
+        }
+        self.decoder.set_max_window_size(window);
+        &mut self.decoder
+    }
+
+    fn verify(&mut self, descriptor: u8, window: u64, produced: usize) -> Result<()> {
+        verify_frame(&self.decoder, descriptor, produced)?;
+        let window = if descriptor & 0x20 != 0 {
+            self.decoder.content_size()
+        } else {
+            window
+        };
+        self.buffered = self.buffered.max(window.min(produced as u64));
+        Ok(())
+    }
 }
 
 fn verify_frame(decoder: &FrameDecoder, descriptor: u8, produced: usize) -> Result<()> {
@@ -488,39 +515,37 @@ fn seekable(input: &[u8], limit: usize) -> Option<Result<Vec<u8>>> {
     out.resize(size, 0);
     let mut source = data;
     let mut target = out.as_mut_slice();
-    let jobs: Vec<_> = entries.iter().map(|record| {
+    let mut jobs: Vec<_> = entries.iter().map(|record| {
         let (frame, rest) = source.split_at(word(&record[..4]));
         source = rest;
         let (dst, rest) = std::mem::take(&mut target).split_at_mut(word(&record[4..]));
         target = rest;
         (frame, dst)
     }).collect();
-    // Frame sizes predict decoding work poorly. Let workers steal frames
-    // while writing to disjoint slices of the final allocation.
-    let results: Vec<_> = jobs.into_par_iter().map(|(frame, dst)| {
-        catch_unwind(AssertUnwindSafe(|| decode_seek_frame(frame, dst)))
-            .unwrap_or(Err(Error::Invalid("invalid compressed stream")))
+    // Keep work stealable while amortizing entropy/history allocations across
+    // several frames. The indexed collection keeps errors in file order.
+    let batch = jobs.len().div_ceil(rayon::current_num_threads() * 2).max(4);
+    let results: Vec<_> = jobs.par_chunks_mut(batch).map(|jobs| {
+        catch_unwind(AssertUnwindSafe(|| {
+            let mut scratch = DecodeScratch::default();
+            jobs.iter_mut().try_for_each(|(frame, dst)| decode_seek_frame(frame, dst, &mut scratch))
+        })).unwrap_or(Err(Error::Invalid("invalid compressed stream")))
     }).collect();
     Some(results.into_iter().collect::<Result<()>>().map(|_| out))
 }
 
-fn decode_seek_frame(frame: &[u8], target: &mut [u8]) -> Result<()> {
-    // A fresh decoder grows its history on demand instead of reserving the
-    // advertised window on reset.
-    let mut decoder = FrameDecoder::new();
+fn decode_seek_frame(frame: &[u8], target: &mut [u8], scratch: &mut DecodeScratch) -> Result<()> {
     let descriptor = *frame.get(4).ok_or(Error::Invalid("short seekable frame"))?;
-    if descriptor & 0x20 != 0 {
-        decoder.set_max_window_size(target.len() as u64)
+    let window = if descriptor & 0x20 != 0 {
+        target.len() as u64
     } else {
-        decoder.set_max_window_size(window_size(
-            *frame.get(5).ok_or(Error::Invalid("short seekable frame"))?,
-        ))
-    }
-    let mut stream = StreamingDecoder::new_with_decoder(frame, &mut decoder)
+        window_size(*frame.get(5).ok_or(Error::Invalid("short seekable frame"))?)
+    };
+    let mut stream = StreamingDecoder::new_with_decoder(frame, scratch.decoder(window))
         .map_err(|_| Error::Invalid("invalid seekable frame"))?;
     stream.read_exact(target)?;
     if stream.read(&mut [0])? != 0 || !stream.get_ref().is_empty() {
         return Err(Error::Invalid("inconsistent zstd seek table"));
     }
-    verify_frame(&decoder, descriptor, target.len())
+    scratch.verify(descriptor, window, target.len())
 }

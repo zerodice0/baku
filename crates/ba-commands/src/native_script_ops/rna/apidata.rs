@@ -295,6 +295,8 @@ struct GraphCopy {
     base: ba_blend::Blend<'static>,
     base_generation: u64,
     frame: (i32, u32),
+    polygon_batch: ba_core::dom::eval::PolygonReadBatch,
+    polygon_readers: Vec<NativeEngine>,
 }
 
 impl GraphCopy {
@@ -304,7 +306,7 @@ impl GraphCopy {
         let engine = Box::new(engine.apidata_evaluated_copy(layer, checkpoint)?);
         let base = engine.document().clone_shared();
         let base_generation = engine.doc_generation();
-        Ok(Self { engine, base, base_generation, frame })
+        Ok(Self { engine, base, base_generation, frame, polygon_batch: Default::default(), polygon_readers: Vec::new() })
     }
 
     fn has_private_edits(&self) -> bool {
@@ -366,6 +368,27 @@ impl ApiGraphs {
 
     pub(super) fn is_active(&self) -> bool {
         self.active.is_some()
+    }
+
+    pub(super) fn polygon_reader_id(&mut self, engine: &NativeEngine) -> Option<usize> {
+        let layer = self.active?.0;
+        let readers = &mut self.copies.get_mut(&layer)?.polygon_readers;
+        if readers.last().is_none_or(|reader| reader.doc_generation() != engine.doc_generation()) {
+            readers.push(engine.frozen_polygon_reader());
+        }
+        Some(readers.len() - 1)
+    }
+
+    pub(super) fn polygon_reader(
+        &mut self, frozen: Option<usize>,
+    ) -> (Option<&NativeEngine>, Option<(Handle, &mut ba_core::dom::eval::PolygonReadBatch)>) {
+        let Some((layer, _)) = self.active else { return (None, None); };
+        let Some(graph) = self.copies.get_mut(&layer) else { return (None, None); };
+        if let Some(i) = frozen {
+            (graph.polygon_readers.get(i), None)
+        } else {
+            (None, Some((layer, &mut graph.polygon_batch)))
+        }
     }
 
     pub(super) fn lattice_bounds_synced(&mut self, engine: &NativeEngine, object: Handle) -> Rna<bool> {
@@ -1325,6 +1348,31 @@ fn guarded_step(
     .unwrap_or_else(|| Err(not_serving("bpy RNA")))
 }
 
+pub(super) fn graph_contains<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'a>> {
+    step_vm(cx, |_, run| {
+        let layer = run.refs.record(vm_number(&args, 0)?)?;
+        let id = run.refs.record(vm_number(&args, 1)?)?;
+        Ok(Val::bool(run.apidata_graphs.contains(run.engine, layer, id)?))
+    })
+}
+
+pub(super) fn graph_enter<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'a>> {
+    step_vm(cx, |_, run| {
+        let layer = run.refs.record(vm_number(&args, 0)?)?;
+        run.apidata_graphs.enter(layer, run.engine, run.touched)?;
+        Ok(Val::undefined())
+    })
+}
+
+pub(super) fn graph_leave<'a>(cx: &mut HostCtx<'a>, _: Args<'a>) -> Result<Val<'a>, Val<'a>> {
+    step_vm(cx, |_, run| {
+        if let Some(touched) = run.apidata_graphs.leave(run.engine) {
+            run.touched = touched;
+        }
+        Ok(Val::undefined())
+    })
+}
+
 pub(super) fn call(args: Vec<HostValue>) -> Host {
     let op = text(&args, 0).map_err(|error| thrown(&error))?;
     let capability = file_capability(&op).or_else(|| {
@@ -1425,12 +1473,6 @@ pub(super) fn call(args: Vec<HostValue>) -> Host {
             return Ok(HostValue::from_json(&value));
         }
         match op.as_str() {
-            "graph_leave" => {
-                if let Some(touched) = run.apidata_graphs.leave(run.engine) {
-                    run.touched = touched;
-                }
-                return Ok(HostValue::Undefined);
-            }
             "temp_start" => {
                 let path = optional_text(&args, 1).unwrap_or_else(|| run.engine.file_path());
                 return Ok(HostValue::Number(run.apidata_mains.start(&path)? as f64));
@@ -2247,14 +2289,6 @@ pub(super) fn call(args: Vec<HostValue>) -> Host {
                 HostValue::array(members.ordered.iter().map(|&id| {
                     HostValue::Number(run.refs.intern(RnaRef::Record(id)))
                 }))
-            }
-            "graph_contains" => {
-                let id = record_of(run, args.get(2))?;
-                HostValue::Bool(run.apidata_graphs.contains(run.engine, h, id)?)
-            }
-            "graph_enter" => {
-                run.apidata_graphs.enter(h, run.engine, run.touched)?;
-                HostValue::Undefined
             }
             "graph_copy_id" => {
                 let layer = record_of(run, args.get(2))?;

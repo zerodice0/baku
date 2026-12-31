@@ -1943,7 +1943,9 @@ fn zstd_compress_chunk(raw: &[u8]) -> (u8, Vec<u8>) {
     }
 }
 
-fn zstd_decompress_into(codec: u8, stored: &[u8], dst: &mut [u8]) -> SnowResult<()> {
+fn zstd_decompress_into(
+    decoder: &mut ruzstd::decoding::FrameDecoder, codec: u8, stored: &[u8], dst: &mut [u8],
+) -> SnowResult<()> {
     match codec {
         V2_CODEC_RAW => {
             if stored.len() != dst.len() {
@@ -1954,7 +1956,7 @@ fn zstd_decompress_into(codec: u8, stored: &[u8], dst: &mut [u8]) -> SnowResult<
         }
         V2_CODEC_ZSTD => {
             use std::io::Read;
-            let mut decoder = ruzstd::decoding::StreamingDecoder::new(stored)
+            let mut decoder = ruzstd::decoding::StreamingDecoder::new_with_decoder(stored, decoder)
                 .map_err(|e| corrupt(format!("invalid BSNOW002 zstd chunk: {e}")))?;
             let mut filled = 0usize;
             while filled < dst.len() {
@@ -2262,12 +2264,12 @@ pub fn decode_with_chunks<'a>(
     if bytes.get(..8) != Some(MAGIC_V2.as_slice()) {
         return Err(corrupt("bad .bsnow magic (expected BSNOW002)"));
     }
-    decode_v2_with(bytes, |hash, out| {
+    decode_v2_with(bytes, |decoder, hash, out| {
         let blob = lookup(hash)?;
         let (&codec, stored) = blob
             .split_first()
             .ok_or_else(|| corrupt("empty BSNOW002 chunk blob"))?;
-        zstd_decompress_into(codec, stored, out)
+        zstd_decompress_into(decoder, codec, stored, out)
     })
 }
 
@@ -2280,13 +2282,16 @@ fn decode_v2(bytes: &[u8], dir: Option<&Path>) -> SnowResult<SnowFrame> {
             ));
         }
     }
-    decode_v2_with(bytes, |hash, out| {
-        let Some(dir) = dir else {
+    let dir = dir.map(|dir| dir.join(V2_CHUNK_DIR));
+    let mut blob = Vec::new();
+    decode_v2_with(bytes, |decoder, hash, out| {
+        use std::io::Read;
+        let Some(dir) = &dir else {
             return Err(corrupt(
                 "deduplicated BSNOW002 frame requires a cache directory",
             ));
         };
-        let path = dir.join(V2_CHUNK_DIR).join(chunk_file_name(hash));
+        let path = dir.join(chunk_file_name(hash));
         let meta = fs::symlink_metadata(&path)?;
         if !meta.is_file() {
             return Err(corrupt(format!(
@@ -2294,19 +2299,21 @@ fn decode_v2(bytes: &[u8], dir: Option<&Path>) -> SnowResult<SnowFrame> {
                 path.display()
             )));
         }
-        let blob = fs::read(&path)?;
+        blob.clear();
+        fs::File::open(&path)?.read_to_end(&mut blob)?;
         let (&codec, stored) = blob
             .split_first()
             .ok_or_else(|| corrupt("empty BSNOW002 chunk blob"))?;
-        zstd_decompress_into(codec, stored, out)
+        zstd_decompress_into(decoder, codec, stored, out)
     })
 }
 
 fn decode_v2_with(
     bytes: &[u8],
-    mut read_chunk: impl FnMut(&[u8; 32], &mut [u8]) -> SnowResult<()>,
+    mut read_chunk: impl FnMut(&mut ruzstd::decoding::FrameDecoder, &[u8; 32], &mut [u8]) -> SnowResult<()>,
 ) -> SnowResult<SnowFrame> {
     let (flags, chunk_count, raw_len, v1_header) = parse_v2_header(bytes)?;
+    let mut decoder = ruzstd::decoding::FrameDecoder::new();
 
     if flags & V2_FLAG_DEDUP != 0 {
         let records = parse_v2_dedup_table(bytes, chunk_count, raw_len)?;
@@ -2314,7 +2321,7 @@ fn decode_v2_with(
         v1[..HEADER_SIZE].copy_from_slice(v1_header);
         let mut cursor = HEADER_SIZE;
         for (hash, len) in records {
-            read_chunk(&hash, &mut v1[cursor..cursor + len])?;
+            read_chunk(&mut decoder, &hash, &mut v1[cursor..cursor + len])?;
             cursor += len;
         }
         decode_v1(&v1)
@@ -2352,7 +2359,7 @@ fn decode_v2_with(
         v1[..HEADER_SIZE].copy_from_slice(v1_header);
         let mut cursor = HEADER_SIZE;
         for (codec, raw_chunk_len, stored) in slices {
-            zstd_decompress_into(codec, stored, &mut v1[cursor..cursor + raw_chunk_len])?;
+            zstd_decompress_into(&mut decoder, codec, stored, &mut v1[cursor..cursor + raw_chunk_len])?;
             cursor += raw_chunk_len;
         }
         decode_v1(&v1)
@@ -3262,6 +3269,23 @@ mod tests {
             }
         }
         total
+    }
+
+    #[test]
+    fn bsnow002_reused_decoder_matches_fresh_decoder_for_each_chunk() {
+        use std::io::Read;
+        let mut decoder = ruzstd::decoding::FrameDecoder::new();
+        for (len, value) in [(262_144, 173u8), (1024, 41), (64, 137), (131_072, 3)] {
+            let raw = vec![value; len];
+            let (codec, data) = zstd_compress_chunk(&raw);
+            assert_eq!(codec, V2_CODEC_ZSTD);
+            let mut expected = Vec::new();
+            ruzstd::decoding::StreamingDecoder::new(data.as_slice()).unwrap()
+                .read_to_end(&mut expected).unwrap();
+            let mut actual = vec![0u8; len];
+            zstd_decompress_into(&mut decoder, codec, &data, &mut actual).unwrap();
+            assert_eq!(actual, expected);
+        }
     }
 
     #[test]

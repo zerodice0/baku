@@ -95,8 +95,7 @@ impl Source {
         (self.map, self.len)
     }
 
-    /// Start reading the whole file, for a caller that is about to. A new clone shares none of
-    /// its original's cached pages, and faulting them in one by one takes three times as long.
+    /// Start reading the whole private clone for a caller about to hash it.
     #[cfg(target_os = "macos")]
     pub(crate) fn read_ahead(&self) {
         use std::os::fd::AsRawFd;
@@ -106,8 +105,7 @@ impl Source {
                 ra_offset: offset as libc::off_t,
                 ra_count: STEP.min(self.len - offset) as libc::c_int,
             };
-            // SAFETY: an open descriptor and a range that outlives the call. It is a hint, so
-            // a failure only means that the pages are read when they are touched.
+            // SAFETY: the descriptor and the readable range both outlive the call.
             unsafe { libc::fcntl(self.file.as_raw_fd(), libc::F_RDADVISE, &range) };
         }
     }
@@ -246,27 +244,30 @@ fn splice(file: &mut File, source: &Source, from: u64, data: &[u8]) -> io::Resul
     use std::io::Seek;
     const BLOCK: u64 = 4096;
     let mut done = 0;
-    // Extents are shared only between equally aligned offsets.
+    let mut end = data.len();
+    // Reflink-capable filesystems require both ends of a shared extent to be
+    // block-aligned. Keep partial edge blocks out of copy_file_range.
     if from % BLOCK == file.stream_position()? % BLOCK {
         done = ((BLOCK - from % BLOCK) % BLOCK) as usize;
+        end -= ((from + data.len() as u64) % BLOCK) as usize;
         file.write_all(&data[..done])?;
     }
     let mut offset = from + done as u64;
-    while done < data.len() {
+    while done < end {
         // A null output offset advances the destination's position.
         match rustix::fs::copy_file_range(
             &source.file,
             Some(&mut offset),
             &*file,
             None,
-            data.len() - done,
+            end - done,
         ) {
             Ok(copied) if copied > 0 => done += copied,
             // Another filesystem or an old kernel: write what is left from the mapping.
-            _ => return file.write_all(&data[done..]),
+            _ => break,
         }
     }
-    Ok(())
+    file.write_all(&data[done..])
 }
 
 impl Write for SpliceFile<'_> {

@@ -682,7 +682,7 @@ pub fn object_modifier_kinds<'a>(object: Value<'a>) -> impl Iterator<Item = &'st
         .map(|v| modifier_kind(v.field("modifier").unwrap_or(v).int("type") as i32))
 }
 
-fn modifier_kind(id: i32) -> &'static str {
+pub fn modifier_kind(id: i32) -> &'static str {
     match id {
         1 => "SUBSURF",
         2 => "LATTICE",

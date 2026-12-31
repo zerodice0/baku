@@ -51,7 +51,37 @@ struct Channels {
     boid: Option<(Vec3, f32, i16)>,
 }
 
-fn sample(part: Value<'_>, seed: i64, index: usize, row: Channels) -> Option<CachedParticle> {
+struct SampleSettings {
+    seed: i64,
+    track_rotation: bool,
+    start: f32,
+    end: f32,
+    count: f32,
+    lifetime: f32,
+    randlife: f32,
+    size: f32,
+    randsize: f32,
+    boid_health: f32,
+}
+
+impl SampleSettings {
+    fn new(system: Value<'_>, part: Value<'_>) -> Self {
+        Self {
+            seed: system.int("seed"),
+            track_rotation: part.int("flag") & (1 << 9) != 0,
+            start: part.float("sta"),
+            end: part.float("end"),
+            count: part.int("totpart").max(1) as f32,
+            lifetime: part.float("lifetime"),
+            randlife: part.float("randlife"),
+            size: part.float("size"),
+            randsize: part.float("randsize"),
+            boid_health: part.follow("boids").map_or(0., |b| b.float("health")),
+        }
+    }
+}
+
+fn sample(settings: &SampleSettings, index: usize, row: Channels) -> Option<CachedParticle> {
     if !row.position.is_finite() || index >= MAX_PARTICLES { return None; }
     let index = index as u32;
     let velocity = row.velocity.filter(|v| v.is_finite());
@@ -62,19 +92,16 @@ fn sample(part: Value<'_>, seed: i64, index: usize, row: Channels) -> Option<Cac
         (len_sq.is_finite() && len_sq > 1e-20)
             .then(|| if (len_sq - 1.).abs() < 1e-6 { q } else { q.normalize() })
     }).unwrap_or_else(|| {
-        if part.int("flag") & (1 << 9) != 0 { track(velocity.unwrap_or(Vec3::ZERO)) }
+        if settings.track_rotation { track(velocity.unwrap_or(Vec3::ZERO)) }
         else { Quat::IDENTITY }
     });
     let times = row.times.filter(|t| t.is_finite() && t.y >= t.x);
     let (birth, death) = if let Some(t) = times { (t.x, t.y) } else {
-        let birth = part.float("sta") + (part.float("end") - part.float("sta"))
-            * (index as f32 / part.int("totpart").max(1) as f32);
-        (birth, birth + part.float("lifetime") * (1. - part.float("randlife") * psys_frand(seed, index + 21)))
+        let birth = settings.start + (settings.end - settings.start) * (index as f32 / settings.count);
+        (birth, birth + settings.lifetime * (1. - settings.randlife * psys_frand(settings.seed, index + 21)))
     };
     let size = row.size.filter(|s| s.is_finite());
-    let (boid_acceleration, boid_health, boid_mode) = row.boid.unwrap_or_else(|| {
-        (Vec3::ZERO, part.follow("boids").map_or(0., |b| b.float("health")), 0)
-    });
+    let (boid_acceleration, boid_health, boid_mode) = row.boid.unwrap_or((Vec3::ZERO, settings.boid_health, 0));
     Some(CachedParticle {
         has_velocity: velocity.is_some(),
         has_size: size.is_some(),
@@ -91,7 +118,7 @@ fn sample(part: Value<'_>, seed: i64, index: usize, row: Channels) -> Option<Cac
             boid_wander: Vec3::ZERO,
             sph_density: 0.,
             birth, death,
-            size: size.unwrap_or_else(|| part.float("size") * (1. - part.float("randsize") * psys_frand(seed, index + 1))),
+            size: size.unwrap_or_else(|| settings.size * (1. - settings.randsize * psys_frand(settings.seed, index + 1))),
             alive: Alive::Alive,
         },
     })
@@ -207,7 +234,7 @@ impl<'a> Disk<'a> {
             if data.totpoint == 0 { return Some(Vec::new()); }
             let locs = data.locations.as_ref()?;
             let mut rows = Vec::with_capacity(data.totpoint);
-            let seed = system.int("seed");
+            let settings = SampleSettings::new(system, part);
             for (i, &position) in locs.iter().enumerate() {
                 let index = data.indices.as_ref().map_or(i, |v| v[i] as usize);
                 let row = Channels {
@@ -222,7 +249,7 @@ impl<'a> Disk<'a> {
                         (b.acceleration.into(), b.health, b.mode)
                     }),
                 };
-                if let Some(sample) = sample(part, seed, index, row) { rows.push((index, sample)); }
+                if let Some(sample) = sample(&settings, index, row) { rows.push((index, sample)); }
             }
             Some(sort_rows(rows))
         };
@@ -308,25 +335,56 @@ fn sample_cache(
     if !authoritative && left.as_ref().is_none_or(|(t, _)| *t < lookup) && right.is_none() {
         return Ok(None);
     }
-    let rows = match (left, right) {
+    Ok(match (left, right) {
         (Some((start, left)), Some((end, right))) if start < lookup && lookup < end => {
             let timestep = part.float("timetweak") * 0.04;
-            let mut out = Vec::with_capacity(left.len().max(right.len()));
-            let mut right = right.into_iter().peekable();
-            for (id, a) in left {
-                while right.peek().is_some_and(|(j, _)| *j < id) { out.push(right.next().unwrap()); }
-                let a = if right.peek().is_some_and(|(j, _)| *j == id) {
-                    a.interpolate(right.next().unwrap().1, start, end, lookup, timestep)
-                } else { a };
-                out.push((id, a));
-            }
-            out.extend(right);
-            out
+            Some(merge_frames(left, right, start, end, lookup, frame, timestep))
         }
-        (Some((_, rows)), _) | (None, Some((_, rows))) => rows,
-        (None, None) => return Ok(None),
-    };
-    Ok(Some(rows.into_iter().map(|(id, p)| (id, p.at(frame))).collect()))
+        (Some((_, rows)), _) | (None, Some((_, rows))) => {
+            Some(rows.into_iter().map(|(id, p)| (id, p.at(frame))).collect())
+        }
+        (None, None) => None,
+    })
+}
+
+fn union_len(left: &Rows, right: &Rows) -> usize {
+    let (Some(&(lo, _)), Some(&(hi, _)), Some(&(rlo, _)), Some(&(rhi, _))) =
+        (left.first(), left.last(), right.first(), right.last())
+    else { return left.len() + right.len(); };
+    if hi < rlo || rhi < lo {
+        return left.len() + right.len();
+    }
+    if hi - lo + 1 == left.len() && rhi - rlo + 1 == right.len() {
+        return hi.max(rhi) - lo.min(rlo) + 1;
+    }
+
+    let mut common = 0;
+    let mut j = 0;
+    for &(id, _) in left {
+        while j < right.len() && right[j].0 < id { j += 1; }
+        if j == right.len() { break; }
+        if right[j].0 == id { common += 1; j += 1; }
+    }
+    left.len() + right.len() - common
+}
+
+fn merge_frames(
+    left: Rows, right: Rows, start: f32, end: f32, lookup: f32, frame: f32, timestep: f32,
+) -> Vec<(usize, Particle)> {
+    let mut out = Vec::with_capacity(union_len(&left, &right));
+    let mut right = right.into_iter().peekable();
+    for (id, a) in left {
+        while right.peek().is_some_and(|(j, _)| *j < id) {
+            let (id, p) = right.next().unwrap();
+            out.push((id, p.at(frame)));
+        }
+        let a = if right.peek().is_some_and(|(j, _)| *j == id) {
+            a.interpolate(right.next().unwrap().1, start, end, lookup, timestep)
+        } else { a };
+        out.push((id, a.at(frame)));
+    }
+    out.extend(right.map(|(id, p)| (id, p.at(frame))));
+    out
 }
 
 fn embedded(cache: Value<'_>) -> impl Iterator<Item = Value<'_>> {
@@ -334,8 +392,10 @@ fn embedded(cache: Value<'_>) -> impl Iterator<Item = Value<'_>> {
 }
 
 fn sort_rows(mut rows: Rows) -> Rows {
-    rows.sort_unstable_by_key(|(id, _)| *id);
-    rows.dedup_by_key(|(id, _)| *id);
+    if rows.windows(2).any(|p| p[0].0 >= p[1].0) {
+        rows.sort_unstable_by_key(|(id, _)| *id);
+        rows.dedup_by_key(|(id, _)| *id);
+    }
     rows
 }
 
@@ -362,7 +422,7 @@ fn embedded_frame(system: Value<'_>, part: Value<'_>, entry: Value<'_>) -> Resul
     let boids = channel(7, 20)?;
     let float = |bytes: &[u8], offset| endian.f32(bytes[offset..offset + 4].try_into().unwrap());
     let vec3 = |bytes: &[u8], offset| Vec3::new(float(bytes, offset), float(bytes, offset + 4), float(bytes, offset + 8));
-    let seed = system.int("seed");
+    let settings = SampleSettings::new(system, part);
     let mut rows = Vec::with_capacity(n);
     for i in 0..n {
         let id = index.map_or(i, |v| endian.u32(v[i * 4..i * 4 + 4].try_into().unwrap()) as usize);
@@ -378,7 +438,7 @@ fn embedded_frame(system: Value<'_>, part: Value<'_>, entry: Value<'_>) -> Resul
                 (vec3(v, p + 4), float(v, p), endian.u16(v[p + 18..p + 20].try_into().unwrap()) as i16)
             }),
         };
-        if let Some(sample) = sample(part, seed, id, row) { rows.push((id, sample)); }
+        if let Some(sample) = sample(&settings, id, row) { rows.push((id, sample)); }
     }
     Ok(sort_rows(rows))
 }
@@ -424,4 +484,53 @@ pub(super) fn sample_history(track: &[(f32, Particle)], frame: f32, timestep: f3
     // the particle lifetime instead.
     let t = (frame - start) / (end - start);
     hermite(&a, &b, t, (end - start) * timestep)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sparse_cache_merge_matches_interpolation_and_union_order() {
+        let settings = SampleSettings {
+            seed: 14, track_rotation: true, start: 1., end: 6., count: 12.,
+            lifetime: 32., randlife: 0.4, size: 0.6, randsize: 0.2, boid_health: 1.,
+        };
+        let rows = |ids: &[usize], x: f32| ids.iter().map(|&id| {
+            (id, sample(&settings, id, Channels {
+                position: Vec3::new(x, id as f32, 0.),
+                velocity: Some(Vec3::new(x + 2., 0., 0.)),
+                size: Some(x / 10.),
+                times: (id == 4).then_some(Vec3::new(1., 20., 0.)),
+                ..Channels::default()
+            }).unwrap())
+        }).collect::<Rows>();
+
+        for (left, right) in [
+            (rows(&[1, 3, 4, 6], 1.), rows(&[0, 4, 7, 8], 8.)),
+            (rows(&[1, 2, 3], 1.), rows(&[2, 3, 4, 5], 8.)),
+            (rows(&[1, 2], 1.), rows(&[4, 5], 8.)),
+            (rows(&[], 1.), rows(&[4, 5], 8.)),
+        ] {
+            let union = left.iter().chain(&right).map(|(i, _)| *i).collect::<std::collections::BTreeSet<_>>();
+            let actual = merge_frames(left.clone(), right.clone(), 2., 7., 4.5, 4.5, 0.04);
+            assert_eq!(actual.len(), union.len());
+            assert_eq!(actual.capacity(), union.len());
+            for (&id, (index, actual)) in union.iter().zip(&actual) {
+                let l = left.iter().find(|p| p.0 == id).map(|p| p.1);
+                let r = right.iter().find(|p| p.0 == id).map(|p| p.1);
+                let expected = match (l, r) {
+                    (Some(a), Some(b)) => a.interpolate(b, 2., 7., 4.5, 0.04),
+                    (Some(a), None) | (None, Some(a)) => a,
+                    (None, None) => unreachable!(),
+                }.at(4.5);
+                assert_eq!(*index, id);
+                assert_eq!(actual.alive, expected.alive);
+                assert_eq!(actual.position.to_array().map(f32::to_bits), expected.position.to_array().map(f32::to_bits));
+                assert_eq!(actual.velocity.to_array().map(f32::to_bits), expected.velocity.to_array().map(f32::to_bits));
+                assert_eq!(actual.rotation.to_array().map(f32::to_bits), expected.rotation.to_array().map(f32::to_bits));
+                assert_eq!(actual.size.to_bits(), expected.size.to_bits());
+            }
+        }
+    }
 }

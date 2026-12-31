@@ -13,6 +13,11 @@ const OUTDATED: i64 = 2;
 const VALID: i64 = 4;
 const CHANNEL_SIZES: [usize; 8] = [4, 12, 12, 16, 12, 4, 12, 20];
 
+pub enum ParticleRnaFrame {
+    Rows(Value),
+    Hair { parents: Vec<u8>, keys: Vec<u8> },
+}
+
 fn err(error: impl std::fmt::Display) -> ShimError {
     ShimError::unsupported(error.to_string())
 }
@@ -73,7 +78,9 @@ impl NativeEngine {
         system: Handle,
         frame: Option<f32>,
     ) -> Result<(Value, Vec<String>)> {
-        self.particle_data(system, frame, false)
+        let (frame, warnings) = self.particle_data(system, frame, false)?;
+        let ParticleRnaFrame::Rows(frame) = frame else { unreachable!("frame data does not include RNA hair keys") };
+        Ok((frame, warnings))
     }
 
     /// Packed rows for live emitters. The VM can read individual elements without
@@ -120,7 +127,7 @@ impl NativeEngine {
         &self,
         system: Handle,
         frame: Option<f32>,
-    ) -> Result<(Value, Vec<String>)> {
+    ) -> Result<(ParticleRnaFrame, Vec<String>)> {
         self.particle_data(system, frame, true)
     }
 
@@ -201,7 +208,7 @@ impl NativeEngine {
         system: Handle,
         frame: Option<f32>,
         rna: bool,
-    ) -> Result<(Value, Vec<String>)> {
+    ) -> Result<(ParticleRnaFrame, Vec<String>)> {
         let ps = self.value(system)?;
         if ps.ty() != "ParticleSystem" {
             return Err(ShimError::invalid("expected particle system"));
@@ -240,7 +247,7 @@ impl NativeEngine {
                     }
                     row
                 }).collect::<Vec<_>>();
-            return Ok((json!({"particles":particles}),Vec::new()));
+            return Ok((ParticleRnaFrame::Rows(json!({"particles":particles})),Vec::new()));
         }
         let mesh = file.mesh(object.data).map_err(err)?;
         if part.int("type") == 2 {
@@ -293,75 +300,38 @@ impl NativeEngine {
                     }
                 ))
             })?;
-            let mut positions = strands.positions;
-            for point in &mut positions {
-                *point = world.transform_point3((*point).into()).to_array();
-            }
             let parent_count = usize::try_from(if ps.ptr("particles") != 0 || ps.int("flag") & (1<<11) != 0 {
                 ps.int("totpart")
             } else {
                 part.int("totpart")
             })
             .map_err(err)?;
+            if rna {
+                let packed = pack_hair_rna(ps, part, &mesh, &strands, hair_frame, world, parent_count);
+                return Ok((packed, warnings));
+            }
+            let mut positions = strands.positions;
+            for point in &mut positions {
+                *point = world.transform_point3((*point).into()).to_array();
+            }
+            let birth = part.float("sta");
+            let lifetime = part.float("lifetime");
             let mut parents = Vec::with_capacity(parent_count);
-            let mut rest_keys = if rna {
-                use ba_blend::hair::particle_cloth_rest::{rest_keys, root_transforms};
-                let global = ps.int("flag") & 2 != 0;
-                rest_keys(&mesh,ps,part).and_then(|keys| {
-                    let frames = if global {Vec::new()} else {root_transforms(&mesh,&keys,part.int("from")==0)?};
-                    let inverse = if global {world.inverse()} else {glam::Mat4::IDENTITY};
-                    let coordinates = ba_blend::hair::cloth_key_coordinates(ps, hair_frame, &keys);
-                    let mut co = coordinates.as_deref().unwrap_or_default().iter();
-                    let mut result = (0..parent_count).map(|_|None).collect::<Vec<_>>();
-                    for (i,strand) in keys.into_iter().enumerate() {
-                        let matrix = if global {inverse} else {
-                            let (axes,origin)=frames[i];
-                            glam::Mat4::from_cols(
-                                glam::Vec3::from(axes[0]).extend(0.),glam::Vec3::from(axes[1]).extend(0.),
-                                glam::Vec3::from(axes[2]).extend(0.),glam::Vec3::from(origin).extend(1.),
-                            )
-                        };
-                        if let Some(row) = result.get_mut(strand.particle) {
-                            *row = Some(strand.keys.into_iter().map(|key| json!({
-                                "time": key.time, "weight": key.weight, "co_local": key.co,
-                                "co": co.next().copied().unwrap_or_else(|| matrix.transform_point3(glam::Vec3::from(key.co)).to_array()),
-                            })).collect::<Vec<_>>());
-                        }
-                    }
-                    Some(result)
-                })
-            } else {
-                None
-            };
-            // Hair paths are rebuilt from the keys, but RNA reads ParticleData::state.
-            let states = if rna {
-                ps.array("particles").take(parent_count).map(|p| p.floats::<3>("state.co")).collect()
-            } else {
-                Vec::new()
-            };
             let mut indices = Vec::with_capacity(strands.dupli.len());
             for (i, info) in strands.dupli.iter().enumerate() {
                 indices.push(info.particle_index);
                 if info.particle_index < parent_count {
                     let last = strands.offsets[i + 1] as usize - 1;
-                    let location = states.get(info.particle_index).copied().unwrap_or(positions[last]);
-                    let mut particle = json!({
-                        "location": location, "velocity": [0., 0., 0.], "angular_velocity": [0., 0., 0.],
+                    parents.push(json!({
+                        "location": positions[last], "velocity": [0., 0., 0.], "angular_velocity": [0., 0., 0.],
                         "rotation": [1.,0.,0.,0.], "size": info.size, "alive_state": "DEAD",
-                        "birth_time": part.float("sta"), "die_time": part.float("sta") + part.float("lifetime"),
-                        "lifetime": part.float("lifetime")
-                    });
-                    if let Some(keys) = rest_keys.as_mut().and_then(|keys| keys.get_mut(info.particle_index)).and_then(Option::take) {
-                        particle["hair_keys"] = Value::Array(keys);
-                    }
-                    if rna {
-                        rna_state(&mut particle, part, ps.int("seed"), info.particle_index, None);
-                    }
-                    parents.push(particle);
+                        "birth_time": birth, "die_time": birth + lifetime, "lifetime": lifetime,
+                    }));
                 }
             }
             return Ok((
-                json!({"particles": parents, "paths": positions, "offsets": strands.offsets,"path_indices":indices, "parent_count":parent_count}),
+                ParticleRnaFrame::Rows(json!({"particles": parents, "paths": positions, "offsets": strands.offsets,
+                    "path_indices":indices, "parent_count":parent_count})),
                 warnings,
             ));
         }
@@ -387,7 +357,7 @@ impl NativeEngine {
                     )
                     .map_err(err)?;
                     return Ok((
-                        data,
+                        ParticleRnaFrame::Rows(data),
                         warnings
                             .into_iter()
                             .map(|w| format!("Object '{}': {w}", object.name))
@@ -440,7 +410,7 @@ impl NativeEngine {
             .chain(path_warnings)
             .map(|w| format!("Object '{}': {w}", object.name))
             .collect();
-        Ok((data, warnings))
+        Ok((ParticleRnaFrame::Rows(data), warnings))
     }
 
     pub fn bake_particle_system(
@@ -760,7 +730,7 @@ fn with_cached_emission(
     let Ok(simulation) = Simulation::new(file, dir, object, system, mesh) else {
         return cached.into_iter().map(|(_, particle)| particle).collect();
     };
-    let mut rows = simulation.rows().to_vec();
+    let mut rows = simulation.into_rows();
     let mut cached = cached.into_iter().peekable();
     for row in &mut rows {
         let index = row.index as usize;
@@ -778,6 +748,77 @@ fn with_cached_emission(
         }
     }
     rows
+}
+
+fn pack_hair_rna(
+    ps: ba_blend::Value<'_>,
+    part: ba_blend::Value<'_>,
+    mesh: &ba_blend::mesh::Mesh,
+    strands: &ba_blend::hair::StrandSet,
+    frame: ba_blend::hair::HairFrame<'_>,
+    world: glam::Mat4,
+    parent_count: usize,
+) -> ParticleRnaFrame {
+    use ba_blend::hair::particle_cloth_rest::{rest_keys, root_transforms};
+    use glam::{Mat4, Vec3};
+
+    let global = ps.int("flag") & 2 != 0;
+    let inverse = if global { world.inverse() } else { Mat4::IDENTITY };
+    let mut rest = rest_keys(mesh, ps, part).and_then(|rest| {
+        let frames = if global { Vec::new() } else { root_transforms(mesh, &rest, part.int("from")==0)? };
+        let coords = ba_blend::hair::cloth_key_coordinates(ps, frame, &rest);
+        let mut by_parent = vec![None; parent_count];
+        let mut count = 0;
+        for (i, strand) in rest.iter().enumerate() {
+            if let Some(parent) = by_parent.get_mut(strand.particle) {
+                *parent = Some((i, count));
+                count += strand.keys.len();
+            }
+        }
+        Some((rest, frames, coords, by_parent, count))
+    });
+    // Hair paths are rebuilt from the keys, but RNA reads ParticleData::state.
+    let states = ps.array("particles").take(parent_count).map(|p| p.floats::<3>("state.co")).collect::<Vec<_>>();
+    let birth = part.float("sta");
+    let lifetime = part.float("lifetime");
+    let seed = ps.int("seed");
+    let fraction = part.int("disp") as f32 / 100.;
+    // The RNA host passes both buffers to JS as Float32Array columns. Count
+    // halves stay exact even for files containing very long authored strands.
+    let mut parents = Vec::with_capacity(12 + 28 * parent_count.min(strands.dupli.len()));
+    let mut keys = Vec::with_capacity(rest.as_ref().map_or(0, |r| r.4 * 32));
+    parents.extend_from_slice(bytemuck::cast_slice(&[birth, birth + lifetime, lifetime]));
+    for (i, info) in strands.dupli.iter().enumerate() {
+        let index = info.particle_index;
+        if index >= parent_count { continue; }
+        let [x, y, z] = states.get(index).copied().unwrap_or_else(|| {
+            let last = strands.offsets[i + 1] as usize - 1;
+            world.transform_point3(strands.positions[last].into()).to_array()
+        });
+        let visible = if psys_frand(seed, index as u32) <= fraction { 1. } else { 0. };
+        let key_count = if let Some((rest, frames, coords, by_parent, _)) = &mut rest
+            && let Some((i, offset)) = by_parent[index].take()
+        {
+            let matrix = if global { inverse } else {
+                let (axes, origin) = frames[i];
+                Mat4::from_cols(Vec3::from(axes[0]).extend(0.), Vec3::from(axes[1]).extend(0.),
+                    Vec3::from(axes[2]).extend(0.), Vec3::from(origin).extend(1.))
+            };
+            let coords = coords.as_deref().unwrap_or_default();
+            for (j, key) in rest[i].keys.iter().enumerate() {
+                let [x, y, z] = coords.get(offset + j).copied()
+                    .unwrap_or_else(|| matrix.transform_point3(Vec3::from(key.co)).to_array());
+                let [a, b, c] = key.co;
+                keys.extend_from_slice(bytemuck::cast_slice(&[x, y, z, a, b, c, key.time, key.weight]));
+            }
+            let n = rest[i].keys.len();
+            [(n & 65535) as f32, (n >> 16) as f32]
+        } else {
+            [-1., 0.]
+        };
+        parents.extend_from_slice(bytemuck::cast_slice(&[x, y, z, info.size, visible, key_count[0], key_count[1]]));
+    }
+    ParticleRnaFrame::Hair { parents, keys }
 }
 
 /// The members a particle has beside its simulated state.

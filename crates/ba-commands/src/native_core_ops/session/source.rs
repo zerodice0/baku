@@ -456,6 +456,17 @@ mod tests {
         assert_eq!(refused.code, ErrorCode::InvalidState);
         assert_eq!(std::fs::read(&shot).unwrap(), before);
         assert_eq!(other.engine.file_path(), "");
+
+        // Even the session holding the lease cannot overwrite an external replacement
+        // after opening it, without ever observing its evaluated graph.
+        h.ok("session.open", json!({"path": text(&shot)}));
+        let replacement = root.join("replacement.blend");
+        let bytes = ba_core::dom::ResetSpec::default().encode().unwrap();
+        std::fs::write(&replacement, &bytes).unwrap();
+        std::fs::rename(&replacement, &shot).unwrap();
+        let refused = h.err("session.save", json!({"path": text(&shot)}));
+        assert!(refused.message.contains("scene superseded in another session"), "{refused:?}");
+        assert_eq!(std::fs::read(&shot).unwrap(), bytes);
     }
 
     #[test]

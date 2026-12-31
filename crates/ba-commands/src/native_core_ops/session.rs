@@ -485,6 +485,7 @@ fn handle_reset(ctx: &mut NativeCommandContext<'_>, params: &Value) -> Result<Va
     ba_core::preview_raster::release_idle();
     ctx.state.metal_tile_cap = None;
     ctx.state.digest_cache = Default::default();
+    ctx.state.save_plan = Default::default();
     ctx.state.replica_sync = None;
     ctx.state.blood_scene = None;
     ctx.state.loaded_source = None;

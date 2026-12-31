@@ -328,10 +328,35 @@ pub struct LoadedBlend {
     pub sidecar: BlendSidecar,
 }
 
+#[derive(Clone)]
+enum BlendIdentity {
+    Ready(Id, Id),
+    Deferred(Arc<DeferredIdentity>),
+}
+
+struct DeferredIdentity {
+    ids: std::sync::OnceLock<(Id, Id)>,
+    source: std::sync::Mutex<Option<Arc<Blend<'static>>>>,
+    namespace: Option<Id>,
+}
+
+impl BlendIdentity {
+    fn get(&self) -> (Id, Id) {
+        match self {
+            Self::Ready(namespace, document_id) => (*namespace, *document_id),
+            Self::Deferred(identity) => *identity.ids.get_or_init(|| {
+                let mut source = identity.source.lock().unwrap_or_else(|e| e.into_inner());
+                let ids = derive_identity(source.as_ref().expect("open identity source"), identity.namespace, None);
+                *source = None;
+                ids
+            }),
+        }
+    }
+}
+
 pub struct BlendSidecar {
     blend: Arc<Blend<'static>>,
-    namespace: Id,
-    document_id: Id,
+    identity: BlendIdentity,
     original: Arc<Snapshot>,
     warnings: Vec<String>,
     polygons: PreviewPolygonMap,
@@ -346,6 +371,32 @@ impl BlendSidecar {
     ) -> Self {
         Self::from_parts(blend, namespace, document_id, original)
     }
+
+    pub(crate) fn from_open(
+        blend: Blend<'static>,
+        namespace: Option<Id>,
+        document_id: Option<Id>,
+        original: Arc<Snapshot>,
+    ) -> Self {
+        let blend = Arc::new(blend);
+        let identity = match document_id {
+            Some(id) => BlendIdentity::Ready(namespace.unwrap_or_else(|| key(id, b"import", 0)), id),
+            // Keep the exact post-open authored stream, not a pathname or the mutable edit
+            // sidecar. Its private mapping or owned bytes survive replacement of the file.
+            None => BlendIdentity::Deferred(Arc::new(DeferredIdentity {
+                ids: Default::default(),
+                source: std::sync::Mutex::new(Some(Arc::clone(&blend))),
+                namespace,
+            })),
+        };
+        Self { blend, identity, original, warnings: Vec::new(), polygons: Arc::default() }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn identity_is_deferred(&self) -> bool {
+        matches!(&self.identity, BlendIdentity::Deferred(identity) if identity.ids.get().is_none())
+    }
+
     /// Wrap an authored blend stream without lowering it. Used by deferred
     /// editing paths that keep the SDNA document authoritative and lower the
     /// evaluated graph only when it is observed.
@@ -357,8 +408,7 @@ impl BlendSidecar {
     ) -> Self {
         Self {
             blend: Arc::new(blend),
-            namespace,
-            document_id,
+            identity: BlendIdentity::Ready(namespace, document_id),
             original,
             warnings: Vec::new(),
             polygons: Arc::default(),
@@ -388,8 +438,7 @@ impl BlendSidecar {
     pub(crate) fn with_view_delta(&self, delta: ba_blend::BlockDelta) -> ba_blend::Result<Self> {
         Ok(Self {
             blend: Arc::new(self.blend.with_delta(delta)?),
-            namespace: self.namespace,
-            document_id: self.document_id,
+            identity: self.identity.clone(),
             original: Arc::clone(&self.original),
             warnings: self.warnings.clone(),
             polygons: Arc::clone(&self.polygons),
@@ -399,13 +448,23 @@ impl BlendSidecar {
     pub fn with_original(&self, original: Arc<Snapshot>, warnings: Vec<String>) -> Self {
         Self {
             blend: Arc::clone(&self.blend),
-            namespace: self.namespace,
-            document_id: self.document_id,
+            identity: self.identity.clone(),
             original,
             warnings,
             polygons: Arc::clone(&self.polygons),
         }
     }
+    /// Retain authored storage and identity, but discard reproducible evaluated and serialized data.
+    pub(crate) fn without_evaluation(&self, original: Arc<Snapshot>) -> Self {
+        Self {
+            blend: Arc::new(self.blend.clone_shared()),
+            identity: self.identity.clone(),
+            original,
+            warnings: Vec::new(),
+            polygons: Arc::default(),
+        }
+    }
+
     /// Share the parsed SDNA stream while updating the evaluated snapshot and
     /// evaluated polygon topology map.
     pub(crate) fn with_original_and_polygons(
@@ -416,8 +475,7 @@ impl BlendSidecar {
     ) -> Self {
         Self {
             blend: Arc::clone(&self.blend),
-            namespace: self.namespace,
-            document_id: self.document_id,
+            identity: self.identity.clone(),
             original,
             warnings,
             polygons,
@@ -439,13 +497,18 @@ impl BlendSidecar {
         self.blend
     }
     pub(crate) fn gp_object_id(&self, old: u64) -> Id {
-        key(self.namespace, b"OB", old)
+        key(self.namespace(), b"OB", old)
     }
     pub fn namespace(&self) -> Id {
-        self.namespace
+        if let BlendIdentity::Deferred(identity) = &self.identity
+            && let Some(namespace) = identity.namespace
+        {
+            return namespace;
+        }
+        self.identity.get().0
     }
     pub fn document_id(&self) -> Id {
-        self.document_id
+        self.identity.get().1
     }
     pub fn warnings(&self) -> &[String] {
         &self.warnings
@@ -454,7 +517,7 @@ impl BlendSidecar {
         &self.original
     }
     pub(crate) fn object_key(&self, old: u64) -> Id {
-        key(self.namespace, b"OB", old)
+        key(self.namespace(), b"OB", old)
     }
 
     pub fn object_id(&self, name: &str) -> Option<Id> {
@@ -464,20 +527,20 @@ impl BlendSidecar {
                 v.id_name() == name
                     && self
                         .original
-                        .entity(key(self.namespace, b"OB", v.old()))
+                        .entity(key(self.namespace(), b"OB", v.old()))
                         .is_some()
             })
-            .map(|v| key(self.namespace, b"OB", v.old()))
+            .map(|v| key(self.namespace(), b"OB", v.old()))
     }
     pub fn object_id_by_old(&self, old: u64) -> Option<Id> {
-        let id = key(self.namespace, b"OB", old);
+        let id = key(self.namespace(), b"OB", old);
         self.original.entity(id).is_some().then_some(id)
     }
     pub(crate) fn material_ids(&self) -> HashMap<String, Id> {
         let mut ids = HashMap::new();
         for material in self.blend.ids("MA") {
             ids.entry(material.id_name().to_owned())
-                .or_insert_with(|| key(self.namespace, b"MA", material.old()));
+                .or_insert_with(|| key(self.namespace(), b"MA", material.old()));
         }
         ids
     }
@@ -486,18 +549,18 @@ impl BlendSidecar {
         self.blend
             .materials()
             .find(|m| m.name == name)
-            .map(|m| key(self.namespace, b"MA", m.old))
+            .map(|m| key(self.namespace(), b"MA", m.old))
     }
     pub(crate) fn material_ids_by_old(&self) -> HashMap<u64, Id> {
         self.blend.ids("MA").map(|material| {
             let old = material.old();
-            (old, key(self.namespace, b"MA", old))
+            (old, key(self.namespace(), b"MA", old))
         }).collect()
     }
 
     pub(crate) fn material_id_by_old(&self, old: u64) -> Option<Id> {
         self.blend.get(old).filter(|m| m.ty() == "Material")?;
-        Some(key(self.namespace, b"MA", old))
+        Some(key(self.namespace(), b"MA", old))
     }
 }
 
@@ -584,8 +647,7 @@ pub(crate) fn install_blend(
         revision: original.revision(),
         sidecar: BlendSidecar {
             blend: Arc::new(blend),
-            namespace,
-            document_id,
+            identity: BlendIdentity::Ready(namespace, document_id),
             original,
             warnings,
             polygons,
@@ -641,20 +703,31 @@ pub fn scene_has_export_animation(blend: &Blend<'_>) -> bool {
     })
 }
 
-/// The hash of a document's stream that names it, spread over the workers: a mapped file is
-/// hashed as it is paged in, and an edited one in the runs it is stored in.
+/// Hash the authored stream when issuing its graph IDs, including any pending overlay runs.
 fn content_id(blend: &Blend<'_>) -> Id {
-    struct Hashed(blake3::Hasher);
+    // A private clone on macOS has cold pages even when its source is cached.
+    #[cfg(target_os = "macos")]
+    if let Some(source) = blend.mapping().and_then(|mapping| {
+        (mapping.as_ref() as &dyn std::any::Any).downcast_ref::<crate::file_source::Source>()
+    }) {
+        source.read_ahead();
+    }
+    struct Hashed(blake3::Hasher, bool);
     impl std::io::Write for Hashed {
         fn write(&mut self, chunk: &[u8]) -> std::io::Result<usize> {
-            self.0.update_rayon(chunk);
+            if self.1 {
+                self.0.update_rayon(chunk);
+            } else {
+                self.0.update(chunk);
+            }
             Ok(chunk.len())
         }
         fn flush(&mut self) -> std::io::Result<()> {
             Ok(())
         }
     }
-    let mut hashed = Hashed(blake3::Hasher::new());
+    // A worker may be initializing a shared identity while its siblings wait for it.
+    let mut hashed = Hashed(blake3::Hasher::new(), rayon::current_thread_index().is_none());
     blend
         .write(&mut hashed, ba_blend::Compression::Raw)
         .expect("validated overlay writes to memory");
@@ -825,6 +898,33 @@ fn light(entity: Id, l: &Light, pose: Mat4) -> graph::Light {
     }
 }
 
+
+/// Keep command-boundary validation for imported optics without packing them
+/// into a graph. Animated data, node lights and depth of field need the actual
+/// frame/surface reader and are not covered by this static proof.
+pub(crate) fn static_import_optics_valid(blend: &Blend<'_>, object: ba_blend::Value<'_>) -> bool {
+    let Some(data) = object.follow("data") else { return false };
+    if data.ptr("adt") != 0 || data.ptr("nodetree") != 0 {
+        return false;
+    }
+    let Some(matrix) = standalone_world_matrix(blend, object.old(), || true) else { return false };
+    let pose = Mat4::from_cols_array(&matrix);
+    match data.ty() {
+        "Camera" => blend.camera(data.old()).is_some_and(|value| {
+            !value.use_dof && camera([0; 16], &value, pose, None).is_ok_and(|c| {
+                [c.lens_mm, c.sensor_x_mm, c.sensor_y_mm, c.shift_x, c.shift_y, c.ortho_scale,
+                    c.near, c.far, c.focus_m, c.aperture_ratio, c.blade_rotation]
+                    .into_iter().all(f32::is_finite) && c.focus_m >= 0.
+            })
+        }),
+        "Light" => blend.light(data.old()).is_some_and(|value| {
+            let l = light([0; 16], &value, pose);
+            [l.energy, l.size_x, l.size_y, l.radius].into_iter().all(|f| f.is_finite() && f >= 0.)
+                && l.rgb.into_iter().chain([l.spot_angle, l.blend, l.sun_angle]).all(f32::is_finite)
+        }),
+        _ => false,
+    }
+}
 
 fn lower_light(
     blend: &Blend<'_>,
@@ -6815,8 +6915,7 @@ pub(crate) fn load_blend_cached_rev(
         revision,
         sidecar: BlendSidecar {
             blend: Arc::new(blend),
-            namespace,
-            document_id,
+            identity: BlendIdentity::Ready(namespace, document_id),
             original,
             warnings,
             polygons,
@@ -7016,7 +7115,7 @@ fn decompose(m: Mat4) -> Result<writer::Transform> {
 
 fn patch(s: &Snapshot, sidecar: &BlendSidecar) -> Result<Vec<u8>> {
     let original = &sidecar.original;
-    let key = |domain: &[u8], address| key(sidecar.namespace, domain, address);
+    let key = |domain: &[u8], address| key(sidecar.namespace(), domain, address);
     ensure!(
         s.root_record().document_id == original.root_record().document_id,
         "wrong blend sidecar"
@@ -7777,6 +7876,15 @@ fn is_local_subdivision(owner: &Object) -> bool {
     !owner.modifiers.is_empty() && owner.modifiers.iter().all(|m| m.kind == "SUBSURF")
 }
 
+pub(crate) fn read_polygon_batch<T: Send>(objects: &[u64], read: impl Fn(u64) -> T + Sync) -> Vec<T> {
+    use rayon::prelude::*;
+    if let Some(pool) = subdivision_workers() {
+        pool.install(|| objects.par_iter().map(|&old| read(old)).collect())
+    } else {
+        objects.iter().map(|&old| read(old)).collect()
+    }
+}
+
 // Most subdivision batches have only a few expensive cages and may share a
 // single evaluation flight. Keep the full Rayon pool asleep for these jobs.
 fn subdivision_workers() -> Option<&'static rayon::ThreadPool> {
@@ -7911,6 +8019,42 @@ impl TransformFrame {
     }
 }
 
+/// Stacks for which the viewport cage reader either returns the source or
+/// replaces only positions. Other deform-only modifiers can still fail while
+/// resolving attributes, charge work during a stacked GPU pass, or lower for
+/// rendering before returning their cage.
+pub(crate) fn polygon_count_stack(object: ba_blend::Value<'_>) -> bool {
+    let file = object.file();
+    // Animated inputs are already materialized in a script graph copy. Check
+    // standalone callers separately rather than assuming modifier modes held.
+    if object.ptr("id.lib") != 0
+        || object.int("visibility_flag") & 5 == 5 || object.int("restrictflag") & 5 == 5
+        || file.ids("LI").next().is_some()
+    {
+        return false;
+    }
+    let mut armatures = 0;
+    object.list("modifiers").all(|modifier| {
+        let base = modifier.field("modifier").unwrap_or(modifier);
+        let mode = base.int("mode") as u32;
+        if mode & ((1 << 31) | 1) != 1 {
+            return true;
+        }
+        let kind = ba_blend::scene::modifier_kind(base.int("type") as i32);
+        match kind {
+            "COLLISION" => true,
+            // A particle-only stack can yield a hair render component.
+            "PARTICLE_SYSTEM" => false,
+            "BEVEL" if modifier.float("value") == 0. => true,
+            "ARMATURE" if rigid::deform_only(kind) => {
+                armatures += 1;
+                armatures == 1
+            }
+            _ => false,
+        }
+    })
+}
+
 pub(crate) struct PolygonFrame {
     file: Blend<'static>,
     directory: std::path::PathBuf,
@@ -7937,6 +8081,24 @@ impl PolygonFrame {
             file, directory: directory.into(), namespace, inputs, warnings,
             failed_meshes: Default::default(),
         }
+    }
+
+    /// Scene-wide path dependence (for example a material node tree) need not
+    /// prohibit a cage whose own dependency closure cannot read those assets.
+    pub(crate) fn local_for_batch(&self, object: u64) -> bool {
+        if ["LI", "MC", "CF"].iter().any(|code| self.file.ids(code).next().is_some())
+            || rigid::has_world(source_scene(&self.file))
+        {
+            return false;
+        }
+        let Some(owner) = self.inputs.object(object) else { return false; };
+        self.inputs.geometry_dependencies(&self.file, owner).into_iter().all(|old| {
+            self.inputs.object(old).is_some_and(|ob| ob.modifiers.iter().all(|m| {
+                !eval::modifier_visible(&self.file, m)
+                    || matches!(m.kind.as_str(), "ARMATURE" | "COLLISION")
+                    || eval::evaluated_geometry_cache::independent(&self.file, m)
+            }))
+        })
     }
 
     pub(crate) fn has_finite_transform(&self, object: u64) -> bool {
@@ -8162,6 +8324,10 @@ impl PolygonInputs {
                 publish(&cage);
                 return Ok(cage);
             }
+        }
+        #[cfg(test)]
+        if has_active || shapes && blend.get(mesh_old).is_some_and(|raw| raw.ptr("key") != 0) {
+            EVAL_COUNTS.with(|counts| counts.borrow_mut().mesh_lowers += 1);
         }
         let mut rig = rigs::Sample::default();
         // Local stacks and shape keys have no rig, physics, or geometry

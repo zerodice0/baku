@@ -39,16 +39,32 @@ impl Block {
         Self::from_fields(read_fields(head)?, header_end, bytes.len())
     }
 
-    /// Capacity scan: no allocation or payload reads. The authoritative
-    /// parser still checks fields and reports errors in file order.
-    pub(crate) fn extent(bytes: &[u8], offset: usize) -> Option<([u8; 4], u64, usize)> {
-        let start = offset.checked_add(32)?;
-        let head = bytes.get(offset..start)?.first_chunk::<32>()?;
-        let (prefix, fields) = head.split_first_chunk::<8>()?;
-        let [old, len, _] = fields.as_chunks::<8>().0.first_chunk::<3>()?;
-        let len = usize::try_from(i64::from_le_bytes(*len)).ok()?;
-        let end = start.checked_add(len).filter(|&end| end <= bytes.len())?;
-        Some((*prefix.first_chunk::<4>()?, u64::from_le_bytes(*old), end))
+    /// Fast path for the already validated v1 file-header format. It reads one block
+    /// header and no payload; the cold parser reports the same field-specific errors.
+    #[inline]
+    pub(crate) fn scan(bytes: &[u8], offset: usize) -> Option<Self> {
+        let head = bytes.get(offset..)?.first_chunk::<32>()?;
+        let [prefix, old, len, count] = *head.as_chunks::<8>().0.first_chunk::<4>().unwrap();
+        let [code, sdna] = *prefix.as_chunks::<4>().0.first_chunk::<2>().unwrap();
+        let sdna = u32::from_le_bytes(sdna);
+        let len = u64::from_le_bytes(len);
+        let count = u64::from_le_bytes(count);
+        let start = offset + head.len();
+        if sdna > i32::MAX as u32
+            || (len | count) > (i64::MAX as u64).min(usize::MAX as u64)
+            || len as usize > bytes.len() - start
+        {
+            return None;
+        }
+        Some(Self {
+            code, old: u64::from_le_bytes(old), sdna: sdna as usize,
+            count: count as usize, len: len as usize, start,
+        })
+    }
+
+    #[cold]
+    pub(crate) fn scan_error(bytes: &[u8], offset: usize, header: Header) -> Error {
+        Self::parse_indexed(bytes, offset, header).unwrap_err()
     }
 
     /// Decode a block header without touching its payload.

@@ -3957,6 +3957,7 @@ fn viewport_column_patches(
         let Some(target) = new.hash else { continue };
         let name = &scene.delta.strings[new.name as usize];
         let Some(source) = previous.rendered_objects.get(name).and_then(|o| o.hash) else { continue };
+        if source == target { continue; }
         let (Some(new), Some(old)) = (next.meshes.get(&target), previous.meshes.get(&source)) else { continue };
         if old.idx_hash != new.idx_hash || old.vertices != new.vertices { continue; }
         for (base, target, len) in [

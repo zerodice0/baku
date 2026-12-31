@@ -206,6 +206,16 @@ fn read_object_location<'a>(
     let boundary = id.map_or(Boundary::Document, Boundary::ObjectLocation);
     let value = step_vm_publish(cx, Some(boundary), |cx, run| {
         let id = id.ok_or_else(|| ShimError::rna_type("expected a number as argument 1"))?;
+        let stamp = || (run.engine.doc_generation(), std::ptr::from_ref(run.engine.document()) as usize);
+        if index == 0
+            && let Some((previous, revision, file, x)) = run.refs.location_x_probe.take()
+            && previous == id && (revision, file) == stamp()
+        {
+            return Ok(vm_float(x));
+        }
+        if index == -2 {
+            run.refs.location_x_probe = None;
+        }
         let handle = run.refs.record(id)?;
         let reference = RnaRef::Record(handle);
         let value = run.engine.value(handle).map_err(|error| at(run, &reference, "location", error))?;
@@ -216,7 +226,11 @@ fn read_object_location<'a>(
         {
             let read = |i| f32::from_bits(value.u32_at(loc + i * 4));
             return Ok(match index {
-                -2 if read(0).is_finite() => Val::undefined(),
+                -2 if read(0).is_finite() => {
+                    let (revision, file) = stamp();
+                    run.refs.location_x_probe = Some((id, revision, file, read(0)));
+                    Val::undefined()
+                }
                 0..=2 => vm_float(read(index as usize)),
                 _ => cx.array(&[vm_float(read(0)), vm_float(read(1)), vm_float(read(2))]),
             });
@@ -3021,6 +3035,10 @@ fn host_items<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'
     cx.host_items_with_delete(args.get(0), args.get(1), args.get(2), args.get(3))
 }
 
+fn clone_template<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'a>> {
+    cx.clone_object_template(args.get(0))
+}
+
 fn cached_wrapper<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'a>> {
     let namespace = vm_number(&args, 0).map_err(|error| cx.type_error(&error.message))? as u32;
     let key = vm_number(&args, 1).map_err(|error| cx.type_error(&error.message))? as u32;
@@ -3589,6 +3607,11 @@ pub(super) fn functions() -> HostValue {
         ("cached", cached_wrapper),
         ("typed", typed_wrapper),
         ("nextObject", next_object),
+        ("cloneTemplate", clone_template),
+        ("objectmeshcounts", mesh_edit::object_mesh_counts),
+        ("graphContains", apidata::graph_contains),
+        ("graphEnter", apidata::graph_enter),
+        ("graphLeave", apidata::graph_leave),
         ("global", global_set),
         ("gget", global_get),
         ("gset", global_set),
@@ -3675,7 +3698,7 @@ pub(super) fn functions() -> HostValue {
             // `new Vector(...)` makes one as `Vector(...)` does.
             let function = match name {
                 // Scalar accessors publish their pending edits when switching targets.
-                "hi" | "cached" | "typed" | "nextObject" | "Vector" | "global" | "gget" | "gset" | "meshFloatValue" | "vco"
+                "hi" | "cached" | "typed" | "nextObject" | "cloneTemplate" | "Vector" | "global" | "gget" | "gset" | "meshFloatValue" | "vco"
                 | "intProperty" | "plainFloat" | "obloc" | "obtype" | "obget" | "locx" | "locy" | "locz" => host::pure_direct(f),
                 _ => host::direct(f),
             };

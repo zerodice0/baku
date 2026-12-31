@@ -13,6 +13,37 @@ struct Vertex {
     // tessellation diagonals, frustum edges or triangle-fan spokes.
     wire: bool,
 }
+struct ClipVolume {
+    near: f32,
+    far: f32,
+    extent: glam::Vec2,
+    perspective: bool,
+}
+
+impl ClipVolume {
+    fn outside(&self, p: Vec3) -> u8 {
+        let limit = self.extent * if self.perspective { p.z } else { 1. };
+        [p.z - self.near, self.far - p.z, limit.x + p.x, limit.x - p.x,
+            limit.y + p.y, limit.y - p.y]
+            .into_iter().enumerate().fold(0, |mask, (plane, distance)| {
+                if distance >= 0. { mask } else { mask | (1 << plane) }
+            })
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ProjectedVertex {
+    p: Vec3,
+    outside: u8,
+}
+
+// Earlier clips can change the later plane distances by rounding. Only
+// reject at a plane reached without modifying any of the three vertices.
+fn outside_first(planes: [u8; 3]) -> bool {
+    let any = planes[0] | planes[1] | planes[2];
+    any != 0 && (planes[0] & planes[1] & planes[2] & (1 << any.trailing_zeros())) != 0
+}
+
 fn clip(poly: &mut Vec<Vertex>, scratch: &mut Vec<Vertex>, distance: impl Fn(Vec3) -> f32) {
     let Some(mut a) = poly.last().copied() else {
         return;
@@ -41,6 +72,26 @@ fn clip(poly: &mut Vec<Vertex>, scratch: &mut Vec<Vertex>, distance: impl Fn(Vec
     std::mem::swap(poly, scratch);
 }
 
+#[test]
+fn frustum_fast_paths_match_full_plane_clipping() -> Result<()> {
+    let mesh = Mesh {
+        positions: vec![
+            Vec3::new(-1., -0.8, 0.), Vec3::new(0.8, -0.8, 0.), Vec3::new(0., 0.9, 0.),
+            Vec3::new(30., -0.8, 0.), Vec3::new(31., -0.8, 0.), Vec3::new(30., 0.9, 0.),
+            Vec3::new(-0.7, -0.4, 5.2), Vec3::new(0.9, 0.2, 0.), Vec3::new(0., 0.6, 0.),
+        ],
+        faces: [0, 3, 6].map(|i| crate::bmesh::Face::new([i, i+1, i+2])).into(),
+        ..Default::default()
+    };
+    let settings = Settings { width: 41, height: 23, preset: Preset::Wireframe, ..Default::default() };
+    let fast = super::render_clipped(&mesh, Camera::default(), settings, &[])?;
+    // The always-inside user plane forces full clipping without altering the polygon.
+    let full = super::render_clipped(&mesh, Camera::default(), settings, &[Vec4::W])?;
+    assert!(full.depth.iter().any(|z| z.is_finite()));
+    assert_eq!(fast, full);
+    Ok(())
+}
+
 pub(super) fn prepare(mesh: &Mesh, view: &View, s: &Settings, clipping: &[Vec4]) -> Result<Vec<Triangle>> {
     prepare_with_varying(mesh,view,s,false,&[],&[],clipping,&mut Vec::new(),None,None,None)
 }
@@ -63,11 +114,21 @@ pub(super) fn prepare_with_varying(
         }).collect()
     };
     let has_varyings = uv || !colors.is_empty();
-    let positions: Vec<_> = mesh.positions.iter().map(|&p| view.transform(p)).collect();
-    ensure!(
-        positions.iter().all(|p| p.is_finite()),
-        "projection overflow"
-    );
+    // Realtime jitters the raster after projection; keep its subpixel guard band.
+    let extent = if projected.is_some() {
+        glam::Vec2::ONE + 0.5 / view.half
+    } else {
+        glam::Vec2::ONE
+    };
+    let volume = ClipVolume { near: view.near, far: view.far, extent, perspective: view.perspective };
+    let mut positions = Vec::with_capacity(mesh.positions.len());
+    for &p in &mesh.positions {
+        let p = view.transform(p);
+        ensure!(p.is_finite(), "projection overflow");
+        // User planes run first and may alter vertices before frustum clipping.
+        let outside = if planes.is_empty() { volume.outside(p) } else { u8::MAX };
+        positions.push(ProjectedVertex { p, outside });
+    }
     let normals = if s.shading != Shading::Flat && mesh.faces.iter().enumerate().any(|(i,face)| {
         (s.shading == Shading::Smooth || face.smooth) && corners.get(i).is_none_or(|n| n.contains(&Vec3::ZERO))
     })
@@ -85,25 +146,31 @@ pub(super) fn prepare_with_varying(
     let mut scratch = Vec::with_capacity(10);
     for (face,f) in mesh.faces.iter().enumerate() {
         let count = f.corners.len();
+        let triangle_outside = (count == 3).then(|| [0,1,2].map(|i| positions[f.corners[i].vertex].outside));
+        if planes.is_empty() && triangle_outside.is_some_and(outside_first) { continue; }
         let face_forward = face_forward.is_some_and(|orient| orient(f.material));
-        let normal = view
-            .world_to_view
-            .transform_vector3(f.area(&mesh.positions))
-            .normalize_or_zero();
         let smooth = s.shading == Shading::Smooth || (s.shading != Shading::Flat && f.smooth);
-        crate::triangulate::triangles(
-            count,
-            |i| mesh.positions[f.corners[i].vertex].to_array(),
-            &mut indices,
-        )?;
-        for &tri in &indices {
+        let normal = if smooth { Vec3::ZERO } else {
+            view.world_to_view.transform_vector3(f.area(&mesh.positions)).normalize_or_zero()
+        };
+        let tessellation: &[_] = if count == 3 { &[[0,1,2]] } else {
+            crate::triangulate::triangles(
+                count,
+                |i| mesh.positions[f.corners[i].vertex].to_array(),
+                &mut indices,
+            )?;
+            &indices
+        };
+        for &tri in tessellation {
+            let outside = triangle_outside.unwrap_or_else(|| tri.map(|j| positions[f.corners[j].vertex].outside));
+            if planes.is_empty() && count != 3 && outside_first(outside) { continue; }
             poly.clear();
             for (i, &j) in tri.iter().enumerate() {
                 let v = f.corners[j].vertex;
                 let prev = tri[(i + 2) % 3];
                 let wire = (prev + 1) % count == j || (j + 1) % count == prev;
                 poly.push(Vertex {
-                    p: positions[v],
+                    p: positions[v].p,
                     normal: if smooth {
                         corners.get(face).map(|n| n[j]).filter(|&n| n != Vec3::ZERO)
                             .map_or_else(|| normals[v],|n| view.world_to_view.transform_vector3(n))
@@ -115,17 +182,17 @@ pub(super) fn prepare_with_varying(
                     wire,
                 });
             }
-            for &plane in &planes {
-                clip(&mut poly,&mut scratch,|p| plane.dot(p.extend(1.)));
-            }
-            clip(&mut poly, &mut scratch, |p| p.z - view.near);
-            clip(&mut poly, &mut scratch, |p| view.far - p.z);
-            for axis in 0..2 {
-                // The realtime raster jitters the camera after this shared
-                // projection. Keep its subpixel guard band until coverage.
-                let extent = if projected.is_some() { 1. + 0.5 / view.half[axis] } else { 1. };
-                clip(&mut poly, &mut scratch, |p| extent * view.w(p) + p[axis]);
-                clip(&mut poly, &mut scratch, |p| extent * view.w(p) - p[axis]);
+            if outside != [0; 3] {
+                for &plane in &planes {
+                    clip(&mut poly,&mut scratch,|p| plane.dot(p.extend(1.)));
+                }
+                clip(&mut poly, &mut scratch, |p| p.z - view.near);
+                clip(&mut poly, &mut scratch, |p| view.far - p.z);
+                for axis in 0..2 {
+                    let extent = extent[axis];
+                    clip(&mut poly, &mut scratch, |p| extent * view.w(p) + p[axis]);
+                    clip(&mut poly, &mut scratch, |p| extent * view.w(p) - p[axis]);
+                }
             }
             for j in 2..poly.len() {
                 let corners = [poly[0], poly[j - 1], poly[j]];

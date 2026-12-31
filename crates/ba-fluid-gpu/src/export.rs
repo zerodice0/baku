@@ -336,9 +336,13 @@ impl<'a> ByteReader<'a> {
             .checked_mul(size_of::<T>())
             .ok_or_else(|| FluidError::InvalidGeometry(".bfluid column size overflow".into()))?;
         let src = self.take(len)?;
-        // The byte buffer passed by a caller need not be aligned.
-        let mut column = vec![T::zeroed(); count];
-        bytemuck::cast_slice_mut(&mut column).copy_from_slice(src);
+        // Copy directly into the initialized result, including for unaligned input.
+        let column = match bytemuck::try_cast_slice::<u8, T>(src) {
+            Ok(words) => words.to_vec(),
+            Err(_) => src.chunks_exact(size_of::<T>()).map(bytemuck::pod_read_unaligned).collect::<Vec<T>>(),
+        };
+        #[cfg(target_endian = "big")]
+        let mut column = column;
         #[cfg(target_endian = "big")]
         for word in bytemuck::cast_slice_mut::<T, u32>(&mut column) {
             *word = u32::from_le(*word);
@@ -977,6 +981,18 @@ mod tests {
         bytes[layout.whitewater + 28..layout.whitewater + 32]
             .copy_from_slice(&3.0f32.to_le_bytes());
         assert!(is_invalid_geometry(read_bfluid_bytes(&bytes)));
+    }
+
+    #[test]
+    fn bfluid_unaligned_read_preserves_exact_bytes() {
+        let mut frame = sample_frame();
+        frame.mesh.velocities[0][0] = -0.;
+        let expected = write_bfluid_bytes(&frame).unwrap();
+        let mut unaligned = Vec::with_capacity(expected.len() + 1);
+        unaligned.push(0);
+        unaligned.extend_from_slice(&expected);
+        let decoded = read_bfluid_bytes(&unaligned[1..]).unwrap();
+        assert_eq!(write_bfluid_bytes(&decoded).unwrap(), expected);
     }
 
     #[test]
