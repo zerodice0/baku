@@ -520,6 +520,7 @@ fn undeformed_mesh(value: ba_blend::Value<'_>, mesh: ba_blend::Value<'_>) -> boo
     })
 }
 
+#[derive(Clone, Copy)]
 pub struct PolygonCounts {
     pub columns: [usize; 4],
     pub triangles: Option<usize>,
@@ -712,6 +713,65 @@ impl NativeEngine {
         let base = vertices.max(corners);
         let cost = vertices.saturating_mul(keys.max(0) as usize + 1).max(corners);
         Ok((base.saturating_mul(2).saturating_add(cost) <= 64_000_000).then_some(counts))
+    }
+
+    pub fn has_viewport_polygon_overrides(&self) -> bool {
+        self.doc.lazy.viewport_modifiers.get().is_some_and(Option::is_some)
+    }
+
+    /// Exact counts for ordinary evaluated objects, gathered on first bulk use.
+    /// Deformation, invalid IDs and unusual cages stay on the scalar reader.
+    pub fn prevalidate_polygon_count_columns(&self) -> HashMap<Handle, PolygonCounts> {
+        let file = self.document();
+        let evaluated = self.doc.lazy.viewport_modifiers.get().and_then(Option::as_ref);
+        if file.header().endian != ba_blend::Endian::Little {
+            return HashMap::new();
+        }
+        self.doc.eval_cache.prevalidate_cage_counts(file, |count| {
+            file.ids("OB").filter_map(|object| {
+                let key = Key::id(object.old());
+                let generation = self.doc.lifetimes.known_id(key.old)?;
+                if object.ty() != "Object" || object.int("type") != 1
+                    || evaluated.is_some_and(|reads| reads.contains_key(&key.old))
+                {
+                    return None;
+                }
+                let mesh = object.follow("data").filter(|&mesh| mesh.ty() == "Mesh" && undeformed_mesh(object, mesh))?;
+                let [vertices, edges, faces, corners] = count(mesh.old())?;
+                let columns = [vertices, edges, if faces == 0 { 0 } else { faces + 1 }, corners];
+                Some((Handle { key, generation, row: None }, PolygonCounts {
+                    columns,
+                    triangles: Some(corners - 2 * faces),
+                }))
+            }).collect()
+        })
+    }
+
+    /// The full snapshot's undeformed fallback can represent atypical cages
+    /// that fail the packed proof. Count that same cage without installing
+    /// columns or callbacks; any failure still goes through the snapshot.
+    pub fn object_authored_cage_count_columns(&self, object: Handle) -> Option<PolygonCounts> {
+        let value = self.value(object).ok()?;
+        if value.int("type") != 1 || self.doc.lazy.viewport_modifiers.get().and_then(Option::as_ref)
+            .is_some_and(|reads| reads.contains_key(&object.old()))
+        {
+            return None;
+        }
+        let mesh = value.follow("data").filter(|&mesh| mesh.ty() == "Mesh" && undeformed_mesh(value, mesh))?;
+        let mesh_handle = self.handle(Key::id(mesh.old())).ok()?;
+        if self.kind(mesh_handle).ok()? != super::Kind::Mesh {
+            return None;
+        }
+        let cage = self.doc.eval_cache.authored_cage(self.document(), mesh.old()).ok()?;
+        let edges = if cage.corner_edges.is_empty() && !cage.corner_verts.is_empty() {
+            blend_bridge::cage_edge_columns(&cage).edges.len()
+        } else {
+            cage.edges.len()
+        };
+        Some(PolygonCounts {
+            columns: [cage.positions.len(), edges, cage.face_offsets.len(), cage.corner_verts.len()],
+            triangles: None,
+        })
     }
 
     /// Borrow validated authored streams when this object needs no deformed cage.
@@ -970,29 +1030,47 @@ impl NativeEngine {
                         self.doc.eval_cache.authored_cage(self.document(), data)?, true,
                     )));
                 }
-                let prepare = || -> Result<_> {
+                let prepare = |owner: Option<ba_blend::scene::Object>| -> Result<_> {
                     let doc = &self.doc;
                     let sampled = doc.sampled_blend()?;
                     let actions = doc.eval_cache.actions_for_rev(doc.plan_rev);
                     let programs = std::ptr::eq(sampled, doc.blend()).then_some((doc.plan_rev, doc.eval_cache.as_ref()));
                     let file = sampled.clone_shared().with_evaluation(ba_blend::scene::InstanceMode::Viewport);
-                    Ok(blend_bridge::PolygonFrame::new(
-                        file, &doc.path, doc.file.namespace(),
-                        actions.as_ref().map(|(actions, stacks)| (actions.as_slice(), stacks.as_ref())), programs,
-                    ))
+                    let actions = actions.as_ref().map(|(actions, stacks)| (actions.as_slice(), stacks.as_ref()));
+                    Ok(match owner.filter(|_| programs.is_some()) {
+                        Some(owner) => blend_bridge::PolygonFrame::with_objects(
+                            file, &doc.path, doc.file.namespace(), actions, programs, vec![owner],
+                        ),
+                        None => blend_bridge::PolygonFrame::new(
+                            file, &doc.path, doc.file.namespace(), actions, programs,
+                        ),
+                    })
                 };
                 let lazy = &self.doc.lazy;
                 let prepared;
-                let independent = !*lazy.polygon_path_dependent.get_or_init(|| blend_bridge::polygon_path_dependent(self.document()));
-                let frame = if self.document().ids("LI").next().is_some() {
-                    // Only linked material preparation reads disk here;
-                    // caches and dependent geometry are sampled per request.
-                    prepared = prepare()?;
+                let file = self.document();
+                let linked = file.ids("LI").next().is_some();
+                let independent = !*lazy.polygon_path_dependent.get_or_init(|| blend_bridge::polygon_path_dependent(file));
+                let local = (!linked && lazy.polygon_frame.get().is_none())
+                    .then(|| blend_bridge::PolygonFrame::local_owner(file, object.old())).flatten()
+                    // The full frame publishes warnings from object animation
+                    // even if that object was not the requested geometry.
+                    .filter(|_| *lazy.polygon_scope_owner.get_or_init(|| {
+                        // Keep the batch path when a second owner needs a frame.
+                        (file.objects_with_any_pointer(["adt"]).next().is_none()
+                            && file.ids("SC").all(|s| s.ptr("rigidbody_world") == 0))
+                            .then_some(object.old())
+                    }) == Some(object.old()));
+                let scoped = local.is_some();
+                let frame = if linked || scoped {
+                    // Linked material preparation reads disk. An isolated
+                    // local stack does not need any unrelated objects.
+                    prepared = prepare(local)?;
                     &prepared
                 } else if let Some(frame) = lazy.polygon_frame.get() {
                     frame
                 } else {
-                    let frame = prepare()?;
+                    let frame = prepare(None)?;
                     lazy.polygon_frame.get_or_init(|| frame)
                 };
                 let mut ids = Vec::new();
@@ -3277,6 +3355,23 @@ mod tests {
     }
 
     #[test]
+    fn authored_polygon_count_batch_matches_scalar_without_lowering() -> Result<()> {
+        let mut engine = patch_eval_scene()?;
+        let object = engine.find(crate::dom::Kind::Object, "Patch")?;
+        let data = engine.handle(Key::id(engine.value(object)?.ptr("data")))?;
+        engine.mesh_set_packed_corner_normals(data, &[[512, -256]; 6])?;
+        let engine = NativeEngine::from_bytes(engine.exact_save())?;
+        let object = engine.find(crate::dom::Kind::Object, "Patch")?;
+        let (batch, work) = count_eval(|| Ok(engine.prevalidate_polygon_count_columns()))?;
+        let bulk = batch.get(&object).expect("the authored mesh has packed columns");
+        let (scalar, warmed) = count_eval(|| engine.object_polygon_count_columns(object))?;
+        let scalar = scalar.unwrap();
+        assert_eq!((bulk.columns, bulk.triangles), (scalar.columns, scalar.triangles));
+        assert_eq!((work.full_lowers, work.mesh_lowers, warmed.mesh_count_validations), (0, 0, 0));
+        Ok(())
+    }
+
+    #[test]
     fn parallel_polygon_reads_match_cold_single_reads() -> Result<()> {
         use ba_blend::writer::{Geometry, MeshObject, Scene};
         let geometry = || Geometry {
@@ -3299,6 +3394,7 @@ mod tests {
         let bytes = source.exact_save();
         let a = NativeEngine::from_bytes(bytes)?;
         let b = NativeEngine::from_bytes(bytes)?;
+        let _ = a.doc.lazy.polygon_scope_owner.set(None);
         let layer = b.view_layer()?;
         let mut batch = PolygonReadBatch::default();
         for name in ["A", "B", "C"] {
@@ -3312,7 +3408,10 @@ mod tests {
             let concurrent = b.object_polygon_columns_batched(
                 b.find(crate::dom::Kind::Object, name)?, &mut batch_warnings, &mut batch_slots, layer, &mut batch,
             )?.unwrap();
-            if name == "B" {
+            if name == "A" {
+                assert!(a.doc.lazy.polygon_frame.get().is_some());
+                assert!(b.doc.lazy.polygon_frame.get().is_none());
+            } else if name == "B" {
                 assert_eq!(batch.ready.len(), 1, "C is ready before it has been requested");
             }
             assert_eq!(batch_warnings, single_warnings);

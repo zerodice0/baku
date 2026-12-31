@@ -407,9 +407,10 @@ impl Inputs {
         }
         let simulations = (|| {
             let (generation, mut count) = self.simulation_objects?;
-            if generation != before.doc_generation()
-                || self.blend.as_deref().unwrap_or(Path::new("")) != Path::new(&eng.file_path())
-            {
+            // Moving a file changes resolved input paths, not which local
+            // objects have simulation data. The inventory is still resolved
+            // again below against the new location.
+            if generation != before.doc_generation() {
                 return None;
             }
             let current = eng.document();

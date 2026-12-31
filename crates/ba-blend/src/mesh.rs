@@ -706,15 +706,34 @@ impl Blend<'_> {
         Ok(mesh)
     }
 
-    /// Geometry whose normals the caller does not read. An open scope keeps the
-    /// complete mesh, for the passes that do.
+    /// Geometry used to bind a skin: positions, polygon indices and vertex weights.
+    /// Unproven cages still use the ordinary reader and its diagnostics.
     pub fn mesh_for_deform(&self, old: u64) -> Result<Arc<Mesh>> {
-        if self.kept_meshes.lock().scopes != 0
-            && let Ok(mesh) = self.mesh_shared(old)
-        {
+        if let Some(mesh) = self.kept_mesh(old) {
             return Ok(mesh);
         }
-        self.mesh_for_edit(old).map(Arc::new)
+        let id = self.get(old).filter(|v| v.ty() == "Mesh")
+            .ok_or(Error::Invalid("missing mesh ID"))?;
+        let Some(([verts, _, faces, corners], _)) = self.validated_mesh_counts(id) else {
+            return self.mesh_for_edit(old).map(Arc::new);
+        };
+        let attrs = read_storage_attrs(id)?;
+        let positions = extract_positions(id, &attrs, Some(verts))?;
+        let corner_verts = extract_corner_verts(id, &attrs, Some(corners))?;
+        let face_offsets = extract_face_offsets(id, &attrs, Some(faces), corners)?;
+        let vertex_groups: Vec<_> = id.list("vertex_group_names")
+            .map(|group| group.string("name").to_owned()).collect();
+        let weights = extract_weights(self, id, positions.len(), &vertex_groups)?;
+        Ok(Arc::new(Mesh {
+            old,
+            name: id.id_name().to_owned(),
+            positions,
+            corner_verts,
+            face_offsets,
+            vertex_groups,
+            weights,
+            ..Default::default()
+        }))
     }
 
     /// [`Self::mesh_for_render`] for a pass that only reads it.
@@ -1643,7 +1662,10 @@ fn srgb_to_linear(byte: u8) -> f32 {
 }
 
 fn find_deform_verts<'a>(blend: &'a Blend<'a>, mesh: Value<'a>) -> Result<Option<&'a [u8]>> {
-    let Some(custom) = mesh.field("vert_data").or_else(|| mesh.field("vdata")) else {
+    let custom = mesh.with_members(&mesh.file().dna().mesh_count_fields, MESH_COUNT_FIELDS, |fields| {
+        fields[10].and_then(|f| mesh.member(f)).or_else(|| mesh.field("vdata"))
+    });
+    let Some(custom) = custom else {
         return Ok(None);
     };
     let count_i = custom.int("totlayer");
@@ -2437,13 +2459,20 @@ fn has_distinct_face(column: &[u8], offsets: &[[u8; 4]]) -> bool {
     })
 }
 
+const MESH_COUNT_FIELDS: [&str; 11] = [
+    "verts_num", "totvert", "edges_num", "totedge", "faces_num", "totpoly",
+    "corners_num", "totloop", "poly_offset_indices", "face_offset_indices", "vert_data",
+];
+
 fn raw_mesh_counts(mesh: Value<'_>) -> Option<[usize; 4]> {
-    Some([
-        optional_count(mesh, "verts_num", "totvert").ok()??,
-        optional_count(mesh, "edges_num", "totedge").ok()??,
-        optional_count(mesh, "faces_num", "totpoly").ok()??,
-        optional_count(mesh, "corners_num", "totloop").ok()??,
-    ])
+    mesh.with_members(&mesh.file().dna().mesh_count_fields, MESH_COUNT_FIELDS, |fields| {
+        let count = |i: usize| {
+            let value = fields[i].and_then(|f| mesh.member(f))
+                .or_else(|| fields[i + 1].and_then(|f| mesh.member(f)))?;
+            usize::try_from(value.int("")).ok()
+        };
+        Some([count(0)?, count(2)?, count(4)?, count(6)?])
+    })
 }
 
 fn validate_mesh_columns(
@@ -2470,35 +2499,35 @@ fn validate_mesh_columns(
     let mut custom_normals = false;
     let mut corner_vertices: &[u8] = &[];
     if !visit_storage_attrs(mesh, |attr| {
-        let (flag, rows) = match (attr.name, attr.domain, attr.data_type) {
-            ("position", 0, DT_FLOAT3) => (POSITION, verts),
-            (".edge_verts", 1, DT_INT32_2D) => (EDGE_VERTS, edges),
-            (".corner_vert", 3, DT_INT32) => (CORNER_VERT, corners),
-            (".corner_edge", 3, DT_INT32) => (CORNER_EDGE, corners),
-            ("sharp_face", 2, DT_BOOL) => (SHARP_FACE, faces),
-            ("sharp_edge", 1, DT_BOOL) => (SHARP_EDGE, edges),
-            (_, 3, DT_FLOAT2) => (UV, corners),
-            ("material_index", 2, DT_INT32) => (MATERIAL_INDEX, faces),
-            ("custom_normal", domain @ 0..=3, DT_FLOAT3 | DT_INT16_2D) if !render => {
+        let (flag, rows) = match (attr.data_type, attr.domain, attr.name) {
+            (DT_FLOAT3, 0, "position") => (POSITION, verts),
+            (DT_INT32_2D, 1, ".edge_verts") => (EDGE_VERTS, edges),
+            (DT_INT32, 3, ".corner_vert") => (CORNER_VERT, corners),
+            (DT_INT32, 3, ".corner_edge") => (CORNER_EDGE, corners),
+            (DT_BOOL, 2, "sharp_face") => (SHARP_FACE, faces),
+            (DT_BOOL, 1, "sharp_edge") => (SHARP_EDGE, edges),
+            (DT_FLOAT2, 3, _) => (UV, corners),
+            (DT_INT32, 2, "material_index") => (MATERIAL_INDEX, faces),
+            (DT_FLOAT3 | DT_INT16_2D, domain @ 0..=3, "custom_normal") if !render => {
                 custom_normals = true;
                 return attr.len(Some([verts, edges, faces, corners][domain as usize])).is_ok();
             }
-            ("crease_edge", 1, DT_FLOAT) if !render => return attr.len(Some(edges)).is_ok(),
-            ("crease_vert", 0, DT_FLOAT) | ("velocity", 0, DT_FLOAT3) if !render => {
+            (DT_FLOAT, 1, "crease_edge") if !render => return attr.len(Some(edges)).is_ok(),
+            (DT_FLOAT, 0, "crease_vert") | (DT_FLOAT3, 0, "velocity") if !render => {
                 return attr.len(Some(verts)).is_ok();
             }
-            (_, domain, DT_FLOAT2 | DT_COLOR_BYTE | DT_COLOR_FLOAT) if !render => {
+            (DT_FLOAT2 | DT_COLOR_BYTE | DT_COLOR_FLOAT, domain, _) if !render => {
                 let rows = domain_count(MeshDomain::from_attr(domain), verts, edges, faces, corners);
                 return attr.len(rows).is_ok();
             }
-            (".select_vert" | ".hide_vert", 0, DT_BOOL) => return attr.len(Some(verts)).is_ok(),
-            (".select_edge" | ".hide_edge" | ".uv_seam", 1, DT_BOOL) => return attr.len(Some(edges)).is_ok(),
-            (".select_poly" | ".hide_poly" | ".uv_select_face", 2, DT_BOOL) => return attr.len(Some(faces)).is_ok(),
-            (".uv_select_vert" | ".uv_select_edge", 3, DT_BOOL) => return attr.len(Some(corners)).is_ok(),
-            (_, domain @ 0..=3, DT_COLOR_BYTE | DT_COLOR_FLOAT) => {
+            (DT_BOOL, 0, ".select_vert" | ".hide_vert") => return attr.len(Some(verts)).is_ok(),
+            (DT_BOOL, 1, ".select_edge" | ".hide_edge" | ".uv_seam") => return attr.len(Some(edges)).is_ok(),
+            (DT_BOOL, 2, ".select_poly" | ".hide_poly" | ".uv_select_face") => return attr.len(Some(faces)).is_ok(),
+            (DT_BOOL, 3, ".uv_select_vert" | ".uv_select_edge") => return attr.len(Some(corners)).is_ok(),
+            (DT_COLOR_BYTE | DT_COLOR_FLOAT, domain @ 0..=3, _) => {
                 return attr.len(Some([verts, edges, faces, corners][domain as usize])).is_ok();
             }
-            ("custom_normal", _, _) if !render => return false,
+            (_, _, "custom_normal") if !render => return false,
             // Other attribute records have already passed the storage checks
             // above this visitor. The cage reader does not decode their values.
             _ => return !render,
@@ -2546,10 +2575,12 @@ fn validate_mesh_columns(
         return Ok((corners == 0).then_some(custom_normals));
     }
 
-    let ptr = match mesh.ptr("poly_offset_indices") {
-        0 => mesh.ptr("face_offset_indices"),
-        ptr => ptr,
-    };
+    let ptr = mesh.with_members(&mesh.file().dna().mesh_count_fields, MESH_COUNT_FIELDS, |fields| {
+        match mesh.member_ptr(fields[8]) {
+            0 => mesh.member_ptr(fields[9]),
+            ptr => ptr,
+        }
+    });
     let Some(rows) = mesh.local_payload(ptr).and_then(|data| data.get(..(faces + 1) * 4)) else {
         return Ok(None);
     };

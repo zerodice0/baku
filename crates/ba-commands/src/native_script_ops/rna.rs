@@ -173,6 +173,9 @@ fn object_type<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<
 fn read_object_type<'a>(cx: &mut HostCtx<'a>, id: Val<'a>) -> Result<Val<'a>, Val<'a>> {
     step_vm_publish(cx, Some(super::host::Boundary::Document), |cx, run| {
         let id = id.as_f64().ok_or_else(|| ShimError::rna_type("expected a number as argument 1"))?;
+        if let Some((_, Some(ty))) = run.refs.object_columns(run.engine, id) {
+            return Ok(cx.string(ba_blend::scene::ObjectType::from_raw(ty).as_str()));
+        }
         let handle = run.refs.record(id)?;
         let value = run.engine.value(handle).map_err(|error| at(run, &RnaRef::Record(handle), "type", error))?;
         Ok(cx.string(object_rna_type(&mut run.refs, value).as_str()))
@@ -210,7 +213,16 @@ fn read_object_location<'a>(
     let boundary = id.map_or(Boundary::Document, Boundary::ObjectLocation);
     let value = step_vm_publish(cx, Some(boundary), |cx, run| {
         let id = id.ok_or_else(|| ShimError::rna_type("expected a number as argument 1"))?;
-        let stamp = || (run.engine.doc_generation(), std::ptr::from_ref(run.engine.document()) as usize);
+        let stamp = || Refs::location_stamp(run.engine);
+        if let Some((row, _)) = run.refs.object_columns(run.engine, id)
+            && row[0].is_finite()
+        {
+            return Ok(match index {
+                -2 => Val::undefined(),
+                0..=2 => vm_float(row[index as usize]),
+                _ => cx.array(&row.map(vm_float)),
+            });
+        }
         if index == 0
             && let Some((previous, revision, file, x)) = run.refs.location_x_probe.take()
             && previous == id && (revision, file) == stamp()
@@ -1451,12 +1463,27 @@ fn items<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'a>> {
             let id = refs.intern_known(RnaRef::Record(handle), if object { "Object" } else { "" });
             if object { id + REF_TAG } else { id }
         };
-        let values = if let RnaRef::Ids(kind) = reference {
-            let items = RnaRef::map_ids(run.engine, kind, |handle, value| {
-                (handle, typed && kind == Kind::Object && value.ty() == "Object")
+        let values = if typed && reference == RnaRef::Ids(Kind::Object) {
+            let count = run.engine.document().id_count(Kind::Object.code());
+            refs.reserve_records(count);
+            refs.prepare_object_columns(run.engine);
+            let items = RnaRef::map_ids(run.engine, Kind::Object, |handle, value| {
+                let object = value.ty() == "Object";
+                let encoded = encode(refs, handle, object);
+                if object {
+                    let layout = refs.object_layout(value);
+                    let location = layout.location.filter(|_| layout.animation.is_some_and(|pos| value.ptr_at(pos) == 0))
+                        .map_or([f32::NAN; 3], |loc| std::array::from_fn(|i| f32::from_bits(value.u32_at(loc + 4 * i))));
+                    let ty = layout.object_type.map(|pos| value.uint_at(pos, 2) as i16);
+                    refs.set_object_columns(encoded - REF_TAG, location, ty);
+                }
+                encoded
             });
-            refs.reserve_records(items.len());
-            cx.number_array(items.into_iter().map(|(handle, object)| encode(refs, handle, object)))
+            cx.number_array(items)
+        } else if let RnaRef::Ids(kind) = reference {
+            refs.reserve_records(run.engine.document().id_count(kind.code()));
+            let items = RnaRef::map_ids(run.engine, kind, |handle, _| encode(refs, handle, false));
+            cx.number_array(items)
         } else {
             let object_list = typed && matches!(&reference, RnaRef::Children(_, name) if matches!(name.as_str(), "objects" | "all_objects"));
             let document = run.engine.document();
@@ -1480,7 +1507,7 @@ fn id_keys<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'a>>
     step_vm(cx, |cx, run| {
         let reference = run.refs.get_ref(vm_number(&args, 0)?)?;
         let RnaRef::Ids(kind) = *reference else { return Ok(Val::undefined()); };
-        let names = RnaRef::map_ids(run.engine, kind, |_, value| cx.string(value.id_name()));
+        let names: Vec<_> = RnaRef::map_ids(run.engine, kind, |_, value| cx.string(value.id_name())).collect();
         Ok(cx.array(&names))
     })
 }
@@ -3134,9 +3161,25 @@ fn global_set<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'
 /// mathutils' Vector constructor without a copy of its arguments.
 fn vector<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'a>> {
     let rna = cx.get_global("__rna")?;
-    let make = cx.get(rna, "makeVector")?;
-    let values: Vec<_> = (0..args.len()).map(|i| args.get(i)).collect();
-    cx.call(make, Val::undefined(), &values)
+    let make = cx.get(rna, if args.len() == 1 { "makeVectorOne" } else { "makeVector" })?;
+    cx.forward(make, Val::undefined(), args)
+}
+
+fn vector_storage<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'a>> {
+    Ok(cx.small_f32_array(args.get(0)).unwrap_or_else(Val::undefined))
+}
+
+fn snapshot_data<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'a>> {
+    let Some(value) = cx.fixed_data_property(args.get(0), args.get(1)) else {
+        return Ok(Val::undefined());
+    };
+    step_vm_publish(cx, Some(super::host::Boundary::Document), |_, _| Ok(value))
+}
+
+fn snapshot_iterator_next<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'a>> {
+    step_vm_publish(cx, Some(super::host::Boundary::Document), |cx, _| {
+        Ok(cx.step_numeric_iterator(args.get(0)).unwrap_or_else(Val::undefined))
+    })
 }
 
 fn default_node_name(idname: &str) -> String {
@@ -3660,6 +3703,9 @@ pub(super) fn functions() -> HostValue {
         ("gget", global_get),
         ("gset", global_set),
         ("Vector", vector),
+        ("vectorStorage", vector_storage),
+        ("snapshotData", snapshot_data),
+        ("snapshotIteratorNext", snapshot_iterator_next),
         ("obname", object_name),
         ("obtype", object_type),
         ("obdata", object_data),

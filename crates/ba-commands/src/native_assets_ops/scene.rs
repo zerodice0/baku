@@ -1269,8 +1269,8 @@ struct PrepareScratch {
     shading_edges: ShadingEdges,
 }
 
-/// What installing a mesh works out from the mesh alone. The document is not
-/// involved, so [`build`] prepares every mesh before it writes the first.
+/// What installing a mesh works out from the mesh alone, in parallel with
+/// other meshes in the same batch and without touching the document.
 fn prepare(
     mesh: &mut Mesh, merge_vertices: bool, point_normals: bool, scratch: &mut PrepareScratch,
 ) -> Result<(Placement, Option<Shading>), String> {
@@ -1286,6 +1286,39 @@ fn prepare(
     let shading = (mesh.sharp_faces.is_none() && !point_normals)
         .then(|| shading(mesh, &mut scratch.shading_edges));
     Ok((placement, shading))
+}
+
+fn prepare_material_slots(
+    mesh: &mut Mesh, materials: &[Handle], merge_slots: bool,
+) -> (Vec<Option<Handle>>, Vec<i32>) {
+    // Variants address slots, so even duplicate or empty slots must keep
+    // their ordinal positions.
+    let variants = !mesh.variant_materials.is_empty();
+    let mut slots = Vec::new();
+    let mut slot_map = Vec::new();
+    if variants || mesh.slots.iter().any(Option::is_some) {
+        slot_map.reserve(mesh.slots.len());
+        for slot in std::mem::take(&mut mesh.slots) {
+            let material = slot.map(|index| materials[index]);
+            let slot = if merge_slots && !variants {
+                slots.iter().position(|&other| other == material)
+            } else {
+                None
+            }.unwrap_or_else(|| {
+                let slot = slots.len();
+                slots.push(material);
+                slot
+            });
+            slot_map.push(slot as i32);
+        }
+    }
+    let face_slots = std::mem::take(&mut mesh.face_slots);
+    let indices = if slots.is_empty() {
+        Vec::new()
+    } else {
+        face_slots.into_iter().map(|slot| slot_map.get(slot as usize).copied().unwrap_or(0)).collect()
+    };
+    (slots, indices)
 }
 
 /// A name an ID of this document can carry: no NUL, never empty, and no
@@ -2100,55 +2133,32 @@ pub fn build(
         }
         let before: HashSet<Handle> = engine.items(Kind::Action).into_iter().collect();
         let mut mesh_keys = Vec::with_capacity(model.meshes.len());
-        let point_normals = &model.obj.point_normals;
-        let prepared: Vec<_> = std::mem::take(&mut model.meshes).into_par_iter().enumerate()
-            .map_init(PrepareScratch::default, |scratch, (index, mut mesh)| {
-                let point_normals = point_normals.get(index).is_some_and(Option::is_some);
-                let prepared = prepare(&mut mesh, options.merge_vertices, point_normals, scratch);
-                (mesh, prepared)
-            })
-            .collect();
-        for (index, (mut mesh, prepared)) in prepared.into_iter().enumerate() {
-            let ((location, rotation, scale), shading) = prepared.map_err(ShimError::value)?;
+        let mut normals = model.obj.point_normals.iter_mut();
+        let mut source = std::mem::take(&mut model.meshes).into_iter().enumerate();
+        let batch_size = 4 * rayon::current_num_threads();
+        let prepared = std::iter::from_fn(|| {
+            // Do not retain every mesh's derived shading and post-weld buffers
+            // alongside the input columns until the first write can start.
+            let mut batch: Vec<_> = source.by_ref().take(batch_size)
+                .map(|(index, mesh)| (index, mesh, normals.next().and_then(Option::take)))
+                .collect();
+            if batch.is_empty() {
+                return None;
+            }
+            let placements: Vec<_> = batch.par_iter_mut().map_init(PrepareScratch::default, |scratch, (_, mesh, point_normals)| {
+                prepare(mesh, options.merge_vertices, point_normals.is_some(), scratch)
+                    .map(|prepared| (prepared, prepare_material_slots(mesh, &materials, options.merge_material_slots)))
+            }).collect();
+            Some(batch.into_iter().zip(placements))
+        }).flatten();
+        for ((index, mut mesh, point_normals), prepared) in prepared {
+            let (((location, rotation, scale), shading), (used, material_indices)) = prepared.map_err(ShimError::value)?;
             let name = id_name(engine, &mesh.name, "Mesh");
             let (data, object) = engine.create_mesh_object(&name)?;
-            // Variants address slots, so preserve their positions even when
-            // two primitives share a material or start with empty slots.
-            let indexed_variants = !mesh.variant_materials.is_empty();
-            let allow_merge = options.merge_material_slots && !indexed_variants;
-            let mut slot_map = Vec::with_capacity(mesh.slots.len());
-            let mut used: Vec<Option<Handle>> = Vec::new();
-            if indexed_variants || mesh.slots.iter().any(Option::is_some) {
-                for slot in &mesh.slots {
-                    let material = slot.map(|index| materials[index]);
-                    let position = allow_merge.then(|| used.iter().position(|&other| other == material)).flatten();
-                    slot_map.push(match position {
-                        Some(position) => position as i32,
-                        None => {
-                            if let Some(material) = material {
-                                engine.append_material(data, material)?;
-                            } else {
-                                engine.append_empty_material_slot(data)?;
-                            }
-                            used.push(material);
-                            used.len() as i32 - 1
-                        }
-                    });
-                }
-            }
-            let point_normals = model.obj.point_normals.get_mut(index).and_then(Option::take);
             let blender_normals = mesh.sharp_faces.is_some();
             let (sharp_face, sharp_edge) = match mesh.sharp_faces.take() {
                 Some(sharp) => (sharp, Vec::new()),
                 None => shading.unwrap_or_default(),
-            };
-            let material_indices = if mesh.face_slots.is_empty() || used.is_empty() {
-                Vec::new()
-            } else {
-                mesh.face_slots
-                    .iter()
-                    .map(|&slot| slot_map.get(slot as usize).copied().unwrap_or(0))
-                    .collect()
             };
             let skin_weights = std::mem::take(&mut mesh.weights);
             let extra_uvs = std::mem::take(&mut mesh.extra_uvs);
@@ -2178,8 +2188,9 @@ pub fn build(
             }
             let mut sharp_edge = sharp_edge;
             if !edges.is_empty() && !sharp_edge.is_empty() { sharp_edge.resize(edges.len(), false); }
-            engine.mesh_replace_owned(
+            engine.mesh_install_import(
                 data,
+                object,
                 MeshGeometry {
                     positions: mesh.positions,
                     edges,
@@ -2190,7 +2201,7 @@ pub fn build(
                     sharp_face,
                     sharp_edge,
                 },
-                false,
+                &used,
             )?;
             if plain {
                 // Float split normals below validate shape and finiteness; they do
@@ -2463,26 +2474,26 @@ pub fn build(
             };
             let Some(&object) = object else { continue };
             let name = name_of(engine, object)?;
-            let Some(poses) = motion
-                .transforms
-                .into_iter()
-                .map(|transform| decompose(matrix(&transform)))
-                .collect::<Option<Vec<_>>>()
-            else {
+            let mut channels = std::array::from_fn::<_, 3, _>(|_| Vec::with_capacity(motion.transforms.len()));
+            let mut previous = None;
+            let ready = motion.transforms.into_iter().enumerate().all(|(index, transform)| {
+                let Some((location, mut rotation, scale)) = decompose(matrix(&transform)) else {
+                    return false;
+                };
+                unroll_euler(&mut rotation, &mut previous);
+                let frame = model.motion_frame(motion.animation, motion.first_frame, index);
+                for (channel, value) in channels.iter_mut().zip([location, rotation, scale]) {
+                    channel.push((frame, value));
+                }
+                true
+            });
+            if !ready {
                 built.warnings.push(format!(
                     "'{name}': its animation shears and is not imported"
                 ));
                 continue;
-            };
-            let frame = |index: usize| model.motion_frame(motion.animation, motion.first_frame, index);
-            let [mut locations, mut rotations, mut scales] = std::array::from_fn(|_| Vec::with_capacity(poses.len()));
-            let mut previous: Option<[f32; 3]> = None;
-            for (index, (location, mut rotation, scale)) in poses.into_iter().enumerate() {
-                unroll_euler(&mut rotation, &mut previous);
-                locations.push((frame(index), location.to_vec()));
-                rotations.push((frame(index), rotation.to_vec()));
-                scales.push((frame(index), scale.to_vec()));
             }
+            let [locations, rotations, scales] = channels;
             let bound = engine.bound_action(object)?;
             playing.entry(object).or_insert(bound);
             if bound.is_some() {
@@ -2703,11 +2714,11 @@ pub fn build(
                 let mut morph_channels = Vec::with_capacity(motions.len());
                 for mm in &motions {
                     let target = mesh_keys[mesh_idx][mm.target];
-                    let keys: Vec<(f64, Vec<f32>)> = mm
+                    let keys: Vec<_> = mm
                         .weights
                         .iter()
                         .enumerate()
-                        .map(|(fi, &w)| (model.motion_frame(anim_idx, mm.first_frame, fi), vec![w]))
+                        .map(|(fi, &w)| (model.motion_frame(anim_idx, mm.first_frame, fi), [w]))
                         .collect();
                     let escaped = engine.value(target)?.string("name").replace('\\', r"\\").replace('"', r#"\""#);
                     morph_channels.push((format!(r#"key_blocks["{escaped}"].value"#), keys));

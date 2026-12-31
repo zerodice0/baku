@@ -1,17 +1,28 @@
-use std::{path::PathBuf, thread, time::Duration};
+use std::{path::PathBuf, sync::Mutex, time::Duration};
 
 /// Poll only where native file notifications are unavailable or a bind needs retrying.
 const RETRY: Duration = Duration::from_millis(200);
+type Paths = [PathBuf; 3];
 
 pub(crate) struct Watch {
-    stop: Stop,
-    thread: thread::JoinHandle<()>,
+    // The Blood watcher can hold `waiter` while blocked in the OS. Closing the
+    // other endpoint wakes it without taking that lock.
+    stop: Mutex<Option<platform::Stop>>,
+    waiter: Mutex<platform::Waiter>,
 }
 
 impl Watch {
-    pub(crate) fn stop(self) {
-        drop(self.stop);
-        let _ = self.thread.join();
+    pub(crate) fn new(paths: Paths, poll_always: bool) -> std::io::Result<Self> {
+        let (stop, waiter) = platform::new(paths, poll_always)?;
+        Ok(Self { stop: Mutex::new(Some(stop)), waiter: Mutex::new(waiter) })
+    }
+
+    pub(crate) fn wait(&self, retry: bool) -> bool {
+        self.waiter.lock().unwrap_or_else(|e| e.into_inner()).wait(retry)
+    }
+
+    pub(crate) fn stop(&self) {
+        drop(self.stop.lock().unwrap_or_else(|e| e.into_inner()).take());
     }
 }
 
@@ -132,28 +143,36 @@ mod platform {
         }
     }
 
-    pub(super) fn spawn(
-        paths: &[PathBuf],
-        poll_always: bool,
-        mut check: impl FnMut() -> bool + Send + 'static,
-    ) -> std::io::Result<Watch> {
-        let (stop, signal) = UnixStream::pair()?;
-        let paths = paths.to_vec();
-        let thread = thread::Builder::new().name("ba-daemon-watch".into()).spawn(move || {
-            let mut native = !poll_always;
-            loop {
-                // Re-arm before checking, in case a watched directory or symlink moved.
-                let files = native.then(|| Files::new(&paths).ok()).flatten();
-                let retry = !check();
-                match wait(&signal, files.as_ref(), retry) {
-                    Ok(true) => continue,
-                    Ok(false) => break,
-                    Err(_) if native => native = false,
-                    Err(_) => break,
+    pub(super) struct Waiter {
+        signal: UnixStream,
+        paths: Paths,
+        native: bool,
+        first: bool,
+        files: Option<Files>,
+    }
+
+    impl Waiter {
+        pub(super) fn wait(&mut self, retry: bool) -> bool {
+            if self.first {
+                self.first = false;
+            } else {
+                let files = self.files.take();
+                match wait(&self.signal, files.as_ref(), retry) {
+                    Ok(true) => {}
+                    Ok(false) => return false,
+                    Err(_) if self.native => self.native = false,
+                    Err(_) => return false,
                 }
             }
-        })?;
-        Ok(Watch { stop, thread })
+            // Re-arm before Blood checks the paths, including after the first bind.
+            self.files = self.native.then(|| Files::new(&self.paths).ok()).flatten();
+            true
+        }
+    }
+
+    pub(super) fn new(paths: Paths, poll_always: bool) -> std::io::Result<(Stop, Waiter)> {
+        let (stop, signal) = UnixStream::pair()?;
+        Ok((stop, Waiter { signal, paths, native: !poll_always, first: true, files: None }))
     }
 }
 
@@ -268,7 +287,9 @@ mod platform {
         }
     }
 
-    fn stamp(path: &Path) -> [Option<(u64, u64, i64, i64, i64, i64)>; 2] {
+    type Stamp = [Option<(u64, u64, i64, i64, i64, i64)>; 2];
+
+    fn stamp(path: &Path) -> Stamp {
         fn id(meta: Metadata) -> (u64, u64, i64, i64, i64, i64) {
             (meta.dev(), meta.ino(), meta.mtime(), meta.mtime_nsec(), meta.ctime(), meta.ctime_nsec())
         }
@@ -281,40 +302,44 @@ mod platform {
         [link.map(id), target]
     }
 
-    pub(super) fn spawn(
-        paths: &[PathBuf],
+    pub(super) struct Waiter {
+        signal: UnixStream,
+        paths: Paths,
         poll_always: bool,
-        mut check: impl FnMut() -> bool + Send + 'static,
-    ) -> std::io::Result<Watch> {
-        let (stop, mut signal) = UnixStream::pair()?;
-        signal.set_read_timeout(Some(RETRY))?;
-        let paths = paths.to_vec();
-        let thread = thread::Builder::new().name("ba-daemon-watch".into()).spawn(move || {
-            let mut previous = Vec::new();
-            let mut retry = false;
+        previous: Option<[Stamp; 3]>,
+        files: Option<Files>,
+    }
+
+    impl Waiter {
+        pub(super) fn wait(&mut self, mut retry: bool) -> bool {
             loop {
-                let files = (!poll_always).then(|| Files::new(&paths, &signal).ok()).flatten();
-                let current: Vec<_> = paths.iter().map(|p| stamp(p)).collect();
-                if retry || files.is_none() || current != previous {
-                    retry = !check();
-                    previous = current;
-                }
-                if let Some(files) = files {
-                    match files.wait(&signal, retry) {
-                        Ok(true) => continue,
-                        Ok(false) => break,
-                        Err(_) => {}
+                if self.previous.is_some() {
+                    let ready = self.files.take().map(|files| files.wait(&self.signal, retry));
+                    match ready {
+                        Some(Ok(true)) => {}
+                        Some(Ok(false)) => return false,
+                        Some(Err(_)) | None => match self.signal.read(&mut [0]) {
+                            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut
+                                | ErrorKind::Interrupted) => retry = true,
+                            _ => return false,
+                        },
                     }
                 }
-                match signal.read(&mut [0]) {
-                    Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut
-                        | ErrorKind::Interrupted) => {}
-                    _ => break,
+                self.files = (!self.poll_always)
+                    .then(|| Files::new(&self.paths, &self.signal).ok()).flatten();
+                let current = std::array::from_fn(|i| stamp(&self.paths[i]));
+                if retry || self.files.is_none() || self.previous != Some(current) {
+                    self.previous = Some(current);
+                    return true;
                 }
-                retry = true;
             }
-        })?;
-        Ok(Watch { stop, thread })
+        }
+    }
+
+    pub(super) fn new(paths: Paths, poll_always: bool) -> std::io::Result<(Stop, Waiter)> {
+        let (stop, signal) = UnixStream::pair()?;
+        signal.set_read_timeout(Some(RETRY))?;
+        Ok((stop, Waiter { signal, paths, poll_always, previous: None, files: None }))
     }
 }
 
@@ -324,28 +349,49 @@ mod platform {
     use std::sync::mpsc;
 
     pub(super) type Stop = mpsc::Sender<()>;
+    pub(super) struct Waiter(mpsc::Receiver<()>);
 
-    pub(super) fn spawn(
-        _paths: &[PathBuf],
-        _poll_always: bool,
-        mut check: impl FnMut() -> bool + Send + 'static,
-    ) -> std::io::Result<Watch> {
+    impl Waiter {
+        pub(super) fn wait(&mut self, _retry: bool) -> bool {
+            matches!(self.0.recv_timeout(RETRY), Err(mpsc::RecvTimeoutError::Timeout))
+        }
+    }
+
+    pub(super) fn new(_paths: Paths, _poll_always: bool) -> std::io::Result<(Stop, Waiter)> {
         let (stop, signal) = mpsc::channel();
-        let thread = thread::Builder::new().name("ba-daemon-watch".into()).spawn(move || {
-            while let Err(mpsc::RecvTimeoutError::Timeout) = signal.recv_timeout(RETRY) {
-                check();
-            }
-        })?;
-        Ok(Watch { stop, thread })
+        Ok((stop, Waiter(signal)))
     }
 }
 
-use platform::Stop;
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod tests {
+    use super::*;
+    use std::{fs, sync::mpsc, thread};
 
-pub(crate) fn spawn(
-    paths: &[PathBuf],
-    poll_always: bool,
-    check: impl FnMut() -> bool + Send + 'static,
-) -> std::io::Result<Watch> {
-    platform::spawn(paths, poll_always, check)
+    #[test]
+    fn session_watch_reports_atomic_config_replace_and_stops() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.json");
+        fs::write(&config, "{}").unwrap();
+
+        let watch = Watch::new(
+            [dir.path().join("lock"), dir.path().join("socket"), config.clone()],
+            false,
+        ).unwrap();
+        assert!(watch.wait(false)); // Arm before modifying the config.
+        thread::scope(|scope| {
+            let (tx, rx) = mpsc::channel();
+            let watch = &watch;
+            scope.spawn(move || {
+                let _ = tx.send(watch.wait(false));
+            });
+            let next = dir.path().join("next");
+            let replaced = fs::write(&next, "{\"tasks\":false}").and_then(|_| fs::rename(next, config));
+            let change = rx.recv_timeout(Duration::from_secs(2));
+            watch.stop(); // Also unblock the waiter if it missed the event.
+            replaced.unwrap();
+            assert_eq!(change, Ok(true));
+        });
+        assert!(!watch.wait(false));
+    }
 }

@@ -238,7 +238,7 @@ pub(super) fn render(engine: &super::NativeEngine, mut target: Scene, [width,hei
         transparent:true,hash_stroke_alpha:source.string("r.engine") == "BLENDER_EEVEE",
         background:glam::Vec3::ZERO,studio_environment:None,scene_lights:false,shadow_rays:1,
         vertex_colors:&[],normals:&normals,face_sources:&face_sources,
-        object_media:&eevee::ObjectMedia::new(&snapshot,false)?,capture:&std::sync::OnceLock::new(),
+        object_media:&eevee::ObjectMedia::new(&snapshot,false)?,capture:&std::sync::OnceLock::new(),raster_cache:None,
         clipping:&[],textures:&eevee::workbench::TextureBindings::default(),trace:None,
         passes:&[],motion:None,shutter:None,mist:[0.;3],denoise_weight_roughness:false,
         ao:eevee::AoOptions::read(source,None),

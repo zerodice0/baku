@@ -1365,6 +1365,57 @@ impl<'a> HostCtx<'a> {
         r.map(Val::of).map_err(|e| self.failure(e))
     }
 
+    /// Read a fixed data property without invoking program code.
+    pub fn fixed_data_property(&mut self, object: Val<'a>, key: Val<'a>) -> Option<Val<'a>> {
+        let (Value::Obj(id), Value::Str(key)) = (object.v, key.v) else { return None };
+        let object = &self.vm.heap[id as usize];
+        if !matches!(object.kind, Kind::Ordinary) {
+            return None;
+        }
+        let prop = object.props.prop(key, &self.vm.shapes)?;
+        let mask = crate::object::FIXED | crate::object::WRITABLE | crate::object::ACCESSOR;
+        (prop.flags & mask == crate::object::FIXED).then(|| Val::of(prop.value()))
+    }
+
+    /// Step a native numeric typed-array iterator; `None` requests normal dispatch.
+    pub fn step_numeric_iterator(&mut self, iterator: Val<'a>) -> Option<Val<'a>> {
+        let Value::Obj(id) = iterator.v else { return None };
+        let result = crate::builtins::iterator::numeric_step(self.vm, id, Value::Undef)?;
+        Some(result.map_or_else(Val::null, Val::of))
+    }
+
+    /// Forward the original argument slice, without cloning it into a scratch buffer.
+    pub fn forward(&mut self, f: Val<'a>, this: Val<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'a>> {
+        if self.vm.fatal.is_some() {
+            return Err(Val::undefined());
+        }
+        let f = self.plain(f);
+        self.vm.end_host_span(self.span.take());
+        let result = self.vm.call(&f, this.v, args.args);
+        self.span = self.vm.host_span();
+        result.map(Val::of).map_err(|e| self.failure(e))
+    }
+
+    /// Copy a tiny, dense number array into independent Float32 storage, or
+    /// decline when conversion would need to run program code.
+    pub fn small_f32_array(&mut self, source: Val<'a>) -> Option<Val<'a>> {
+        let Value::Obj(id) = source.v else { return None };
+        if !self.vm.array_walked(id) {
+            return None;
+        }
+        let Kind::Array(items) = &self.vm.heap[id as usize].kind else { return None };
+        let mut values = [0.; 4];
+        let len = items.len();
+        for (out, item) in values.get_mut(..len)?.iter_mut().zip(items) {
+            *out = match item.get() {
+                Value::Num(n) => n as f32,
+                Value::Null => 0.,
+                _ => return None,
+            };
+        }
+        Some(Val::of(crate::builtins::bytes::new_small_f32(self.vm, &values[..len])))
+    }
+
     /// Merges a precompiled [`CompiledModule`] into this live VM and executes it synchronously
     /// without re-compiling (ideal for host-implemented `require()` loaders). The time the module
     /// executes is counted as program time. Loaded modules survive snapshots and session save/restore.

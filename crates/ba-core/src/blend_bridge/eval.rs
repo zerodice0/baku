@@ -1129,7 +1129,7 @@ fn polygon_mesh_general(mesh: &Mesh, stack: &[Step], remaining: &mut usize) -> R
 
 pub(super) fn modifier_visible(file: &Blend<'_>, modifier: &ba_blend::scene::ModifierSummary) -> bool {
     // MOD_bevel `is_disabled`: a zero width leaves the mesh untouched.
-    if modifier.kind == "BEVEL" && file.get(modifier.old).is_some_and(|raw| raw.float("value") == 0.) {
+    if modifier.kind == "BEVEL" && modifier.value(file).is_some_and(|raw| raw.float("value") == 0.) {
         return false;
     }
     match file.evaluation() {

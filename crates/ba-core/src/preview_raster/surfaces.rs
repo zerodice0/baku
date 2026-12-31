@@ -1,6 +1,7 @@
 use super::*;
 use rayon::prelude::*;
 use glam::Vec4;
+use super::surface_draw::{Bounds, Edges};
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -36,27 +37,94 @@ struct CoverageEdge {
     base: i64,
 }
 
-fn fixed_edges(vertices: [Vec2; 3], offset: Vec2) -> [CoverageEdge; 3] {
-    let p = vertices.map(|v| {
+fn fixed_edges([a,b,c]: [Vec2; 3], offset: Vec2) -> [CoverageEdge; 3] {
+    let snap = |v: Vec2| {
         let p = (v - offset) * 256.;
         glam::I64Vec2::new(p.x.round_ties_even() as i64,p.y.round_ties_even() as i64)
-    });
+    };
+    let (a,b,c) = (snap(a),snap(b),snap(c));
     let cross = |a: glam::I64Vec2, b: glam::I64Vec2| a.x*b.y - a.y*b.x;
-    let reversed = cross(p[1]-p[0],p[2]-p[0]) < 0;
-    std::array::from_fn(|i| {
-        let (mut a, mut b) = (p[i],p[(i+1)%3]);
-        if reversed { std::mem::swap(&mut a,&mut b); }
-        let d = b-a;
+    let reversed = cross(b-a,c-a) < 0;
+    let edge = |a: glam::I64Vec2,b: glam::I64Vec2| {
+        let (a,b) = if reversed { (b,a) } else { (a,b) };
+        let d: glam::I64Vec2 = b-a;
         // Top and left edges include pixels on the edge; bottom and right
         // exclude them so draws with a shared edge don't double-cover pixels.
         let bias = i64::from(d.y > 0 || d.y == 0 && d.x <= 0);
         CoverageEdge { dx:-d.y,dy:d.x,base:-cross(d,a)-bias }
-    })
+    };
+    [edge(a,b),edge(b,c),edge(c,a)]
 }
 
 fn covered(edges: &[CoverageEdge; 3], x: usize, y: usize) -> bool {
     let (x,y) = (x as i64 * 256 + 128,y as i64 * 256 + 128);
     edges.iter().all(|edge| edge.base + edge.dx*x + edge.dy*y >= 0)
+}
+
+struct Coverage<'a> {
+    projected: Option<&'a [Vec2;3]>,
+    margin: Vec3,
+    offset: Vec2,
+    snapped: Option<[CoverageEdge;3]>,
+}
+
+impl<'a> Coverage<'a> {
+    fn new(edges: &Edges, projected: Option<&'a [Vec2;3]>, offset: Vec2) -> Self {
+        // Snapping can move a vertex by at most half a subpixel.
+        let margin = if projected.is_some() { (edges.dx.abs() + edges.dy.abs()) / 256. } else { Vec3::splat(1e-6) };
+        Self { projected,margin,offset,snapped:None }
+    }
+
+    #[inline]
+    fn accepts(&mut self, w: Vec3, x: usize, y: usize) -> bool {
+        !w.cmplt(-self.margin).any() && !(w.cmple(self.margin).any()
+            && self.projected.is_some_and(|&p| !covered(self.snapped.get_or_insert_with(|| fixed_edges(p,self.offset)),x,y)))
+    }
+}
+
+// Use the same comparisons and arithmetic as sample_rect, including its
+// float fast path. Snapped coordinates alone do not define CPU coverage.
+pub(super) fn tighten(edges: &mut Edges, projected: Option<&[Vec2;3]>, offsets: &[Vec2], size: [usize;2]) -> Option<(u8,u8)> {
+    let (min,max) = edges.bounds;
+    let max = [max[0].min(size[0]),max[1].min(size[1])];
+    if min[0] >= max[0] || min[1] >= max[1] { return None; }
+    let width = max[0]-min[0];
+    let height = max[1]-min[1];
+    // Checking every pixel pays off only for triangles with a tiny footprint.
+    if width > 4 || height > 4 { return Some((u8::MAX,0)); }
+    let (mut lo,mut hi) = (max,min);
+    let mut covered_samples = 0u8;
+    let mut hits_per_sample = [0;SurfaceRaster::COVERAGE_SAMPLES];
+    for (i,&offset) in offsets.iter().enumerate() {
+        let mut coverage = Coverage::new(edges,projected,offset);
+        let mut hits = 0;
+        for y in min[1]..max[1] {
+            let row = edges.row(y,offset);
+            let first = row + edges.dx*min[0] as f32;
+            let last = row + edges.dx*(max[0]-1) as f32;
+            // Following the rounded (non-fused) barycentric expression, each
+            // component is monotonic across a row with finite endpoints.
+            let outside = first.cmplt(-coverage.margin) & last.cmplt(-coverage.margin);
+            if (outside & first.is_finite_mask() & last.is_finite_mask()).any() { continue; }
+            for x in min[0]..max[0] {
+                if !coverage.accepts(row+edges.dx*x as f32,x,y) { continue; }
+                hits += 1;
+                lo[0] = lo[0].min(x);
+                lo[1] = lo[1].min(y);
+                hi[0] = hi[0].max(x+1);
+                hi[1] = hi[1].max(y+1);
+            }
+        }
+        if hits != 0 {
+            covered_samples |= 1 << i;
+            hits_per_sample[i] = hits;
+        }
+    }
+    if covered_samples == 0 { return None; }
+    edges.bounds = (lo,hi);
+    let area = (hi[0]-lo[0])*(hi[1]-lo[1]);
+    let solid_samples = hits_per_sample.into_iter().enumerate().fold(0,|mask,(i,hits)| mask | (u8::from(hits == area) << i));
+    Some((covered_samples,solid_samples))
 }
 
 #[cfg(test)]
@@ -68,6 +136,60 @@ fn parity_eevee_subpixel_coverage_and_shared_edge() {
     let a = fixed_edges([Vec2::ZERO,Vec2::X,Vec2::Y],Vec2::ZERO);
     let b = fixed_edges([Vec2::X,Vec2::ONE,Vec2::Y],Vec2::ZERO);
     assert_ne!(covered(&a,0,0),covered(&b,0,0));
+}
+
+#[test]
+fn cpu_sample_window_preserves_frame_bits() -> Result<()> {
+    let (width,height) = (32,24);
+    let camera = Camera { projection:Projection::Orthographic { height:24. }, ..Camera::default() };
+    let mut mesh = Mesh::default();
+    let mut push = |triangle: [[f32;3];3], material, smooth| {
+        let first = mesh.positions.len();
+        mesh.positions.extend(triangle.into_iter().map(|[x,y,z]| Vec3::new(x-16.,12.-y,z)));
+        mesh.faces.push(crate::bmesh::Face {
+            material,smooth,..crate::bmesh::Face::new(first..first+3)
+        });
+    };
+    push([[2.1,2.1,0.],[2.15,2.1,0.],[2.1,2.15,0.]],1,true); // No sample.
+    push([[8.4,7.4,1.],[8.63,7.4,1.],[8.4,7.63,1.]],1,true); // Center only.
+    push([[8.15,7.45,0.],[8.8,7.45,0.],[8.15,7.8,0.]],2,false);
+    push([[8.15,7.45,0.],[8.8,7.45,0.],[8.15,7.8,0.]],3,false); // Equal depth: input order.
+    push([[9.45,8.45,4.999],[11.,9.,1.],[10.,11.,1.]],2,true); // Near-plane clip.
+    push([[-2.,0.5,-1.],[31.9,2.,-1.],[16.,23.9,-1.]],3,true);
+
+    let colors = [[Vec4::X,Vec4::Y,Vec4::Z];6];
+    let normals = [[Vec3::Z,Vec3::new(0.2,0.,1.),Vec3::Z];6];
+    let offsets = [Vec2::ZERO,Vec2::new(0.125,-0.25),Vec2::new(-0.25,0.125)];
+    for fixed in [false,true] {
+        let build = |offsets| SurfaceRaster::prepare(&mesh,camera,width,height,false,&colors,&normals,&[],
+            fixed,fixed,&[false,true,true,false],offsets);
+        let full = build(&[])?;
+        let window = build(&offsets)?;
+        assert_eq!(window.bounds(),full.bounds());
+        assert!(window.triangles.len() < full.triangles.len());
+        for (i,&offset) in offsets.iter().enumerate() {
+            let render = |raster: &SurfaceRaster, before: &[f32], excluded: &[bool]| {
+                let mut surfaces = Vec::new();
+                let mut varying = vec![Vec4::ZERO;width*height];
+                let mut sources = if fixed { vec![SurfaceSource::default();width*height] } else { Vec::new() };
+                raster.sample_filtered(offset,i as u32,&mut surfaces,&mut varying,before,None,excluded,&mut sources);
+                (surfaces,varying,sources)
+            };
+            let (front,_,_) = render(&full,&[],&[]);
+            assert_eq!(front[7*width+8].material == 1,i == 0);
+            let depth: Vec<_> = front.iter().map(Surface::reverse_depth).collect();
+            for (before,excluded) in [(&[][..],&[][..]),(&depth[..],&[false,false,true][..])] {
+                let (a,va,sa) = render(&full,before,excluded);
+                let (b,vb,sb) = render(&window,before,excluded);
+                assert_eq!(bytemuck::cast_slice::<_,u8>(&a),bytemuck::cast_slice::<_,u8>(&b));
+                let bits = |v: Vec4| v.to_array().map(f32::to_bits);
+                assert!(va.into_iter().map(bits).eq(vb.into_iter().map(bits)));
+                let source_bits = |s: SurfaceSource| (s.face,s.weights.to_array().map(f32::to_bits));
+                assert!(sa.into_iter().map(source_bits).eq(sb.into_iter().map(source_bits)));
+            }
+        }
+    }
+    Ok(())
 }
 
 #[derive(Clone,Copy)]
@@ -95,32 +217,40 @@ pub(crate) struct DeviceTriangle {
 
 pub(crate) type DeviceEdges = [[i32;4];3];
 
+const BATCH_TRIANGLES: usize = 64;
+
+// Bound consecutive rows as well as single triangles so parallel scan bands
+// can ignore unrelated geometry without duplicating it or changing draw order.
+fn join_bounds((lo,hi): Bounds, (a,b): Bounds) -> Bounds {
+    ([lo[0].min(a[0]),lo[1].min(a[1])],[hi[0].max(b[0]),hi[1].max(b[1])])
+}
+
 pub(crate) struct SurfaceRaster {
     triangles: Vec<surface_draw::Triangle>,
+    batches: Vec<Bounds>,
     varyings: Vec<[Vec4;3]>,
     projected: Vec<[Vec2;3]>,
     sources: Vec<TriangleSource>,
+    original_bounds: Option<Bounds>,
     view: View,
     width: usize,
     height: usize,
 }
 
 impl SurfaceRaster {
+    pub(crate) const COVERAGE_SAMPLES: usize = u8::BITS as usize;
+
     pub fn new(mesh: &Mesh, camera: Camera, width: usize, height: usize,
         uv: bool, colors: &[[Vec4;3]], normals: &[[Vec3;3]], clipping: &[Vec4], fixed_coverage: bool, track_sources: bool,
     ) -> Result<Self> {
-        Self::prepare(mesh,camera,width,height,uv,colors,normals,clipping,fixed_coverage,track_sources,None)
+        Self::prepare(mesh,camera,width,height,uv,colors,normals,clipping,fixed_coverage,track_sources,&[],&[])
     }
 
-    pub fn for_workbench(mesh: &Mesh, camera: Camera, width: usize, height: usize,
-        uv: bool, colors: &[[Vec4;3]], normals: &[[Vec3;3]], clipping: &[Vec4], face_forward: Option<&dyn Fn(u32) -> bool>,
-    ) -> Result<Self> {
-        Self::prepare(mesh,camera,width,height,uv,colors,normals,clipping,false,false,face_forward)
-    }
-
-    fn prepare(mesh: &Mesh, camera: Camera, width: usize, height: usize,
+    // With sample offsets, only CPU samples at those indices/offsets may
+    // consume this raster. An empty slice keeps the general CPU/GPU geometry.
+    pub(crate) fn prepare(mesh: &Mesh, camera: Camera, width: usize, height: usize,
         uv: bool, colors: &[[Vec4;3]], normals: &[[Vec3;3]], clipping: &[Vec4], fixed_coverage: bool, track_sources: bool,
-        face_forward: Option<&dyn Fn(u32) -> bool>,
+        face_forward: &[bool], sample_offsets: &[Vec2],
     ) -> Result<Self> {
         pixels(width, height, false)?;
         mesh.validate()?;
@@ -129,9 +259,16 @@ impl SurfaceRaster {
         let mut varyings = Vec::new();
         let mut projected = Vec::new();
         let mut sources = Vec::new();
+        let mut original_bounds = (!sample_offsets.is_empty()).then(|| surface_clip::SampleWindow::new(sample_offsets,[width,height]));
         let triangles = surface_clip::prepare_with_varying(mesh,&view,&options,uv,colors,normals,clipping,&mut varyings,
-            fixed_coverage.then_some(&mut projected),track_sources.then_some(&mut sources),face_forward,None)?;
-        Ok(Self { triangles,varyings,projected,sources,view,width,height })
+            fixed_coverage.then_some(&mut projected),track_sources.then_some(&mut sources),face_forward,None,original_bounds.as_mut())?;
+        let batches = if width*height >= 128*1024 && !triangles.is_empty() {
+            triangles.chunks(BATCH_TRIANGLES).map(|batch| {
+                batch.iter().fold(batch[0].edges.bounds,|bounds,t| join_bounds(bounds,t.edges.bounds))
+            }).collect()
+        } else { Vec::new() };
+        Ok(Self { triangles,batches,varyings,projected,sources,original_bounds:original_bounds.map(|sample| sample.bounds()),
+            view,width,height })
     }
 
     pub fn world_to_view(&self) -> Mat4 { self.view.world_to_view }
@@ -152,24 +289,19 @@ impl SurfaceRaster {
     }
 
     pub fn bounds(&self) -> ([usize;2],[usize;2]) {
+        if let Some(bounds) = self.original_bounds { return bounds; }
         let size = [self.width,self.height];
-        if self.triangles.is_empty() { return ([0;2],[0;2]); }
-        let (mut min,mut max) = (size,[0;2]);
-        for t in &self.triangles {
-            let (lo, hi) = t.bounds();
-            for axis in 0..2 {
-                min[axis] = min[axis].min(lo[axis].saturating_sub(1));
-                max[axis] = max[axis].max(hi[axis].saturating_add(1).min(size[axis]));
-            }
-        }
-        (min,max)
+        let bounds = if self.batches.is_empty() {
+            self.triangles.iter().map(|t| t.edges.bounds).reduce(join_bounds)
+        } else { self.batches.iter().copied().reduce(join_bounds) };
+        bounds.map_or(([0;2],[0;2]),|(lo,hi)| ([lo[0].min(size[0]),lo[1].min(size[1])],[hi[0].min(size[0]),hi[1].min(size[1])]))
     }
 
-    pub fn sample_filtered(&self, offset: Vec2, out: &mut Vec<Surface>, varying: &mut [Vec4], before: &[f32],
+    pub fn sample_filtered(&self, offset: Vec2, index: u32, out: &mut Vec<Surface>, varying: &mut [Vec4], before: &[f32],
         map_varying: Option<&(dyn Fn(u32,Vec4) -> Option<Vec4> + Sync)>, excluded_materials: &[bool],
         sources: &mut [SurfaceSource],
     ) {
-        self.sample_rect(offset,[0;2],[self.width,self.height],out,varying,before,map_varying,excluded_materials,sources);
+        self.sample_rect(offset,index,[0;2],[self.width,self.height],out,varying,before,map_varying,excluded_materials,sources);
     }
 
     pub(crate) fn device_projection(&self) -> [[f32;4];3] {
@@ -185,9 +317,9 @@ impl SurfaceRaster {
         -> impl Iterator<Item = (&surface_draw::Triangle, Option<[Vec2;3]>, [usize;2], [usize;2])> + '_
     {
         self.triangles.iter().enumerate().filter_map(move |(index,t)| {
-            let (lo, hi) = t.bounds();
-            let lo = [0,1].map(|a| lo[a].saturating_sub(1).max(min[a]));
-            let hi = [0,1].map(|a| hi[a].saturating_add(1).min(max[a]));
+            let (lo, hi) = t.edges.bounds;
+            let lo = [lo[0].max(min[0]),lo[1].max(min[1])];
+            let hi = [hi[0].min(max[0]),hi[1].min(max[1])];
             (lo[0]<hi[0] && lo[1]<hi[1]).then(|| (t,self.projected.get(index).copied(),lo,hi))
         })
     }
@@ -201,9 +333,9 @@ impl SurfaceRaster {
     pub(crate) fn device_triangles(&self, min: [usize;2], max: [usize;2]) -> impl Iterator<Item = DeviceTriangle> + '_ {
         self.device_rows(min,max).map(|(t,projected,lo,hi)| DeviceTriangle {
             min:lo.map(|n| n as u32),max:hi.map(|n| n as u32),
-            base:t.base.extend(f32::from_bits(t.material)).to_array(),
-            dx:t.dx.extend(if projected.is_some() { 1. } else { 0. }).to_array(),
-            dy:t.dy.extend(0.).to_array(),depth:t.depth.extend(f32::from_bits(u32::from(t.smooth))).to_array(),
+            base:t.edges.base.extend(f32::from_bits(t.material)).to_array(),
+            dx:t.edges.dx.extend(if projected.is_some() { 1. } else { 0. }).to_array(),
+            dy:t.edges.dy.extend(0.).to_array(),depth:t.depth.extend(f32::from_bits(u32::from(t.smooth))).to_array(),
             normals:t.normals.map(|n| n.extend(0.).to_array()),
         })
     }
@@ -229,11 +361,11 @@ impl SurfaceRaster {
         true
     }
 
-    pub fn sample_region(&self,offset: Vec2,min: [usize;2],max: [usize;2],out: &mut Vec<Surface>) {
-        self.sample_rect(offset,min,max,out,&mut [],&[],None,&[],&mut []);
+    pub fn sample_region(&self,offset: Vec2,index: u32,min: [usize;2],max: [usize;2],out: &mut Vec<Surface>) {
+        self.sample_rect(offset,index,min,max,out,&mut [],&[],None,&[],&mut []);
     }
 
-    fn sample_rect(&self, offset: Vec2, [left,top]: [usize;2], [right,bottom]: [usize;2],
+    fn sample_rect(&self, offset: Vec2, index: u32, [left,top]: [usize;2], [right,bottom]: [usize;2],
         out: &mut Vec<Surface>,varying: &mut [Vec4],before: &[f32],
         map_varying: Option<&(dyn Fn(u32,Vec4) -> Option<Vec4> + Sync)>,excluded_materials: &[bool],
         sources: &mut [SurfaceSource],
@@ -244,31 +376,34 @@ impl SurfaceRaster {
         if n==0 { return; }
         let perspective = self.view.perspective;
         let unscale = self.view.scale.inverse();
+        let sample_bit = 1u8 << (index%u8::BITS);
         let paint = |begin: usize, pixels: &mut [Surface], mut varies: Option<&mut [Vec4]>, sources: &mut [SurfaceSource]| {
             pixels.fill(Surface::EMPTY);
             sources.fill(SurfaceSource::default());
             if let Some(values) = varies.as_deref_mut() { values.fill(Vec4::ZERO); }
             let begin = top+begin;
             let end = begin + pixels.len()/width;
-            for (tri, t) in self.triangles.iter().enumerate() {
-                if excluded_materials.get(t.material as usize) == Some(&true) { continue; }
-                let projected = self.projected.get(tri);
-                // The vertices can move by at most half a subpixel. Keep the
-                // float coverage fast path except inside this edge margin.
-                let margin = if projected.is_some() { (t.dx.abs() + t.dy.abs()) / 256. } else { Vec3::splat(1e-6) };
-                let mut snapped = None;
-                let (lo, hi) = t.bounds();
-                let start_y = lo[1].saturating_sub(1).max(begin);
-                let end_y = hi[1].saturating_add(1).min(end);
+            let triangles = self.triangles.chunks(BATCH_TRIANGLES).enumerate().flat_map(|(group,batch)| {
+                let same_band = self.batches.get(group).is_none_or(|&(lo,hi)| {
+                    lo[0] < right && hi[0] > left && lo[1] < end && hi[1] > begin
+                });
+                batch[..if same_band { batch.len() } else { 0 }].iter().enumerate()
+                    .map(move |(i,t)| (group*BATCH_TRIANGLES+i,t))
+            });
+            for (tri,t) in triangles {
+                if t.covered_samples & sample_bit == 0 { continue; }
+                let solid = t.solid_samples & sample_bit != 0;
+                let (lo,hi) = t.edges.bounds;
+                let (start_y,end_y) = (lo[1].max(begin),hi[1].min(end));
+                let (start_x,end_x) = (lo[0].max(left),hi[0].min(right));
+                if start_y >= end_y || start_x >= end_x || excluded_materials.get(t.material as usize) == Some(&true) { continue; }
+                let mut coverage = Coverage::new(&t.edges,self.projected.get(tri),offset);
                 for y in start_y..end_y {
                     let row = (y - begin)*width;
-                    let bary = t.base + t.dy * (y as f32 + offset.y) + t.dx * offset.x;
-                    for x in lo[0].saturating_sub(1).max(left)..hi[0].saturating_add(1).min(right) {
-                        let w = bary + t.dx * x as f32;
-                        if w.cmplt(-margin).any() { continue; }
-                        if let Some(&p) = projected && w.cmple(margin).any()
-                            && !covered(snapped.get_or_insert_with(|| fixed_edges(p,offset)),x,y)
-                        { continue; }
+                    let bary = t.edges.row(y,offset);
+                    for x in start_x..end_x {
+                        let w = bary + t.edges.dx * x as f32;
+                        if !solid && !coverage.accepts(w,x,y) { continue; }
                         let depth = w.dot(t.depth);
                         let i = row+x-left;
                         let dst = &mut pixels[i];

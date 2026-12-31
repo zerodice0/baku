@@ -5,7 +5,7 @@
 #
 # Usage: tools/build-blood-host.sh [--strip] [--out DIR] [--blood PATH]
 #                                  [--features LIST] [--cloud-mock]
-#                                  [--skip-rust] [--skip-blood] [--dev]
+#                                  [--skip-rust] [--skip-blood] [--dev] [--symbols]
 #
 # Environment overrides:
 #   BLOOD / BA_BLOOD_BIN  Path to the Blood compiler executable
@@ -25,6 +25,7 @@ do_strip=0
 skip_rust=0
 skip_blood=0
 blood_mode="--release"
+blood_symbols=0
 
 append_feature() {
   local feat="$1"
@@ -83,6 +84,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --dev)
       blood_mode="--dev"
+      shift
+      ;;
+    --symbols)
+      blood_symbols=1
       shift
       ;;
     -h|--help)
@@ -206,6 +211,9 @@ if [[ "$skip_blood" -eq 0 ]]; then
 #!/usr/bin/env bash
 set -euo pipefail
 real_cc="${BAKU_BLOOD_REAL_CC:?}"
+if [[ "${BAKU_BLOOD_SYMBOLS:-0}" -eq 1 ]]; then
+  set -- -fno-omit-frame-pointer "$@"
+fi
 has_out=0
 non_link=0
 for arg in "$@"; do
@@ -225,7 +233,7 @@ fi
 exec "$real_cc" "$@"
 EOF
       chmod +x "$cc_wrap_dir/cc"
-      export BAKU_BLOOD_REAL_CC="$real_cc"
+      export BAKU_BLOOD_REAL_CC="$real_cc" BAKU_BLOOD_SYMBOLS="$blood_symbols"
       export BLOOD_CC="$cc_wrap_dir/cc"
       if [[ "$blood_mode" == "--dev" ]]; then
         export BLOOD_DEV_CC="$cc_wrap_dir/cc"
@@ -245,6 +253,7 @@ EOF
   # The daemon and CLI use separate Rust archives; neither is needed at runtime.
   export LIBRARY_PATH="$out_dir/lib:$target_dir/release${LIBRARY_PATH:+:$LIBRARY_PATH}"
   blood_args=(--no-color build)
+  [[ "$blood_symbols" -eq 0 ]] || blood_args+=(--symbols --lto off)
 
   echo "[build-blood-host] building blood/ba -> $out_dir/bin/ba"
   (

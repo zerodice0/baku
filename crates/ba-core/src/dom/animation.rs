@@ -8,6 +8,7 @@
 
 use super::{Edit, Handle, Key, Kind, NativeEngine, Result, ShimError, unique_name};
 use ba_blend::{Blend, Endian, Value};
+use rayon::prelude::*;
 use std::collections::HashSet;
 
 #[path = "animation_author.rs"]
@@ -362,6 +363,7 @@ fn decoded_keys<'a>(raw: Option<Value<'a>>, curve: &'a ba_blend::rig::FCurve) ->
     curve.keyframes.iter().map(move |key| KeyData::from_keyframe(key, points.next()))
 }
 
+#[derive(Clone, Copy)]
 struct BezLayout {
     sdna: usize,
     size: usize,
@@ -531,6 +533,15 @@ fn create_bezts(e: &mut Edit<'_>, namespace_owner: u64, keys: &[KeyData]) -> Res
 fn create_bezts_for(
     e: &mut Edit<'_>, namespace_owner: u64, keys: &[KeyData], smoothing: bool, cycle: bool, constant: bool,
 ) -> Result<Key> {
+    let (layout, payload) = encode_bezts(|| bez_layout(e.file), e.file.header().endian, keys, smoothing, cycle, constant)?;
+    let old = e.append_data_batch(namespace_owner, layout.sdna, std::iter::once((keys.len(), payload.into())))?;
+    Ok(Key::data(namespace_owner, old))
+}
+
+fn encode_bezts(
+    layout: impl FnOnce() -> Result<BezLayout>, endian: Endian, keys: &[KeyData],
+    smoothing: bool, cycle: bool, constant: bool,
+) -> Result<(BezLayout, Vec<u8>)> {
     if keys.is_empty() {
         return Err(ShimError::range("invalid keyframe count"));
     }
@@ -543,8 +554,7 @@ fn create_bezts_for(
     }) {
         return Err(ShimError::value("non-finite keyframe"));
     }
-    let layout = bez_layout(e.file)?;
-    let endian = e.file.header().endian;
+    let layout = layout()?;
     let len = layout.size.checked_mul(keys.len()).ok_or_else(|| ShimError::range("block size overflow"))?;
     if i64::try_from(len).is_err() || i64::try_from(keys.len()).is_err() {
         return Err(ShimError::range("invalid block size"));
@@ -622,8 +632,7 @@ fn create_bezts_for(
             put_f32(bytes, base + field.offset, key.period, endian)?;
         }
     }
-    let old = e.append_data_batch(namespace_owner, layout.sdna, std::iter::once((keys.len(), payload.into())))?;
-    Ok(Key::data(namespace_owner, old))
+    Ok((layout, payload))
 }
 
 /// A run of ascending inserts on existing curves. Store key data, not another
@@ -659,10 +668,17 @@ fn create_fcurve(
 ) -> Result<NewCurve> {
     let path_field = fcurve_path_field(e.file)?;
     let bezt_old = if keys.is_empty() { 0 } else { create_bezts(e, namespace_owner, keys)?.old };
+    write_new_fcurve(e, namespace_owner, path, path_field, array_index, keys.len(), bezt_old)
+}
+
+fn write_new_fcurve(
+    e: &mut Edit<'_>, namespace_owner: u64, path: &str, path_field: &str,
+    array_index: i32, count: usize, bezt_old: u64,
+) -> Result<NewCurve> {
     let curve = e.add(namespace_owner, "FCurve", 1)?;
     let path_old = write_text_field(e, namespace_owner, curve, "FCurve", path_field, path)?;
     e.ptr(curve, "bezt", bezt_old)?;
-    e.int(curve, "totvert", keys.len() as i64)?;
+    e.int(curve, "totvert", count as i64)?;
     e.int(curve, "array_index", i64::from(array_index))?;
     if has_field(e.file, "FCurve", "flag") {
         e.int(curve, "flag", 7 | render_curve_flags(path))?;
@@ -2078,7 +2094,7 @@ impl NativeEngine {
     /// `Edit` pass. Eliminates O(N) full-`.blend` rewrites when importing multi-bone skeletal
     /// or multi-target morph animations.
     #[allow(clippy::type_complexity)]
-    pub fn keyframes_insert_batch<K: AsRef<[f32]>>(
+    pub fn keyframes_insert_batch<K: AsRef<[f32]> + Sync>(
         &mut self,
         h: Handle,
         channels: &[(String, Vec<(f64, K)>)],
@@ -2099,7 +2115,7 @@ impl NativeEngine {
     }
 
     #[allow(clippy::type_complexity)]
-    fn write_keyframes<K: AsRef<[f32]>>(
+    fn write_keyframes<K: AsRef<[f32]> + Sync>(
         &mut self,
         h: Handle,
         channels: &[(String, Vec<(f64, K)>)],
@@ -2188,19 +2204,51 @@ impl NativeEngine {
                 // editable copy of every curve's keys. Reuse one component buffer.
                 let count = prepared.iter().map(|(_, width, _, _)| width).sum();
                 let mut addrs = Vec::with_capacity(if container.layered || replacement_repeat.is_some() { count } else { 0 });
-                let mut keys = Vec::new();
-                for (path, width, frames, rows) in &prepared {
-                    for component in 0..*width {
-                        keys.clear();
-                        keys.extend(frames.iter().zip(*rows).map(|(&frame, (_, row))| KeyData {
-                            interpolation: 1, ..KeyData::new(frame, row.as_ref()[component])
-                        }));
-                        let curve = create_fcurve(e, container.namespace_owner, path, component as i32, &keys)?;
-                        if !container.layered {
-                            e.push(container.owner_key, "curves", curve.key)?;
+                let mut link_curve = |e: &mut Edit<'_>, curve: NewCurve| -> Result<()> {
+                    if !container.layered {
+                        e.push(container.owner_key, "curves", curve.key)?;
+                    }
+                    if container.layered || replacement_repeat.is_some() {
+                        addrs.push(curve.key.old);
+                    }
+                    Ok(())
+                };
+                let frame_count = prepared.iter().map(|(_, width, frames, _)| width * frames.len()).sum::<usize>();
+                if count > 1 && frame_count >= 4096 && rayon::current_num_threads() > 1 {
+                    let path_field = fcurve_path_field(e.file)?;
+                    let layout = bez_layout(e.file)?;
+                    let endian = e.file.header().endian;
+                    let components: Vec<_> = prepared.iter().flat_map(|(path, width, frames, rows)| {
+                        (0..*width).map(move |axis| (path, axis, frames.as_slice(), *rows))
+                    }).collect();
+                    // Bound temporary payloads and keep the old address and
+                    // error order. Only encoded rows are produced in parallel.
+                    for curves in components.chunks(32) {
+                        let encoded: Vec<_> = curves.par_iter().map_init(Vec::new, |keys, &(_, axis, frames, rows)| {
+                            keys.clear();
+                            keys.extend(frames.iter().zip(rows).map(|(&frame, (_, row))| KeyData {
+                                interpolation: 1, ..KeyData::new(frame, row.as_ref()[axis])
+                            }));
+                            encode_bezts(|| Ok(layout), endian, keys, true, false, true).map(|(_, payload)| payload)
+                        }).collect();
+                        for (&(path, axis, frames, _), payload) in curves.iter().zip(encoded) {
+                            let count = frames.len();
+                            let namespace = container.namespace_owner;
+                            let old = e.append_data_batch(namespace, layout.sdna, std::iter::once((count, payload?.into())))?;
+                            let curve = write_new_fcurve(e, namespace, path, path_field, axis as i32, count, old)?;
+                            link_curve(e, curve)?;
                         }
-                        if container.layered || replacement_repeat.is_some() {
-                            addrs.push(curve.key.old);
+                    }
+                } else {
+                    let mut keys = Vec::new();
+                    for (path, width, frames, rows) in &prepared {
+                        for component in 0..*width {
+                            keys.clear();
+                            keys.extend(frames.iter().zip(*rows).map(|(&frame, (_, row))| KeyData {
+                                interpolation: 1, ..KeyData::new(frame, row.as_ref()[component])
+                            }));
+                            let curve = create_fcurve(e, container.namespace_owner, path, component as i32, &keys)?;
+                            link_curve(e, curve)?;
                         }
                     }
                 }
@@ -4356,6 +4404,24 @@ mod tests {
     fn action_curves(engine: &NativeEngine, slot: i32) -> Vec<ba_blend::rig::FCurve> {
         let action = engine.document().actions().next().expect("action exists");
         action.slot_fcurves(slot).cloned().collect()
+    }
+
+    #[test]
+    fn parallel_keyframe_batch_has_serial_save_bytes() -> Result<()> {
+        let write = |threads| {
+            rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap().install(|| -> Result<Vec<u8>> {
+                let mut engine = NativeEngine::new()?;
+                let object = engine.create_object("Probe", None)?;
+                let keys = (1..=1400).map(|frame| {
+                    let f = frame as f32;
+                    (f64::from(frame), [f * 0.125, -(f % 23.), f % 3.])
+                }).collect();
+                engine.keyframes_insert_batch(object, &[("location".to_owned(), keys)])?;
+                Ok(engine.exact_save().to_vec())
+            })
+        };
+        assert_eq!(write(2)?, write(1)?);
+        Ok(())
     }
 
     #[test]

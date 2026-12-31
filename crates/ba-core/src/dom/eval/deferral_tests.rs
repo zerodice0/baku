@@ -613,6 +613,24 @@ fn keyed_bevel_child_seeks_without_relowering_static_geometry() -> Result<()> {
 }
 
 #[test]
+fn validated_static_frame_command_waits_for_snapshot_consumer() -> Result<()> {
+    let mut engine = NativeEngine::from_bytes(&ResetSpec { factory: true, ..Default::default() }.encode()?)?;
+    engine.flush_deferred_eval()?;
+    let checkpoint = engine.checkpoint();
+    engine.defer_edit_no_flush(|engine| {
+        for frame in 2..=5 {
+            engine.frame_set(frame)?;
+        }
+        Ok(())
+    })?;
+    engine.validate_command_edits(&checkpoint)?;
+    assert!(engine.has_deferred_eval());
+    assert!(engine.doc.lazy.flushed.get().is_none());
+    assert_eq!(engine.frame(), 5);
+    assert_cold(&engine, 0, &[(Edit::Frame, 5)])
+}
+
+#[test]
 fn frame_seek_keeps_the_published_ngon_binding() -> Result<()> {
     let mut engine = NativeEngine::from_bytes(&ResetSpec { factory: true, ..Default::default() }.encode()?)?;
     engine.mesh_upload(

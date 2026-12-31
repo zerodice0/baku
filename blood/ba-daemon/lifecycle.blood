@@ -259,15 +259,9 @@ pub fn lifecycle_watcher_thread(arg: u64) needs { Os, ba_bridge.Bridge, std.sys.
         .None => "",
     }
     let retry = false
-    let first = true
     while Os.atomic_load(ctx.watcher_stop) == 0u64 && !ctx_is_shutdown(ctx) {
         if native {
-            if !first {
-                let checked: Vec<u8> = [2u8, if retry { 0u8 } else { 1u8 }]
-                let _ = ba_bridge.Bridge.eng_runtime(ba_bridge.RT_SESSION_FILE_WATCH, checked)
-            }
-            first = false
-            let wait: Vec<u8> = [1u8]
+            let wait: Vec<u8> = [1u8, if retry { 1u8 } else { 0u8 }]
             if ba_bridge.Bridge.eng_runtime(ba_bridge.RT_SESSION_FILE_WATCH, wait) != 0 {
                 break
             }

@@ -21,6 +21,7 @@ struct CachedMesh {
     face_sources: Vec<eevee::attributes::FaceSource>,
     media: RefCell<Option<MediaCache>>,
     capture: OnceLock<eevee::CaptureGeometry>,
+    raster: eevee::RasterCache,
 }
 
 struct EeveeShaderCache {
@@ -193,6 +194,7 @@ fn refresh_translations(entry: &mut CachedMesh, snapshot: &Arc<ba_scene_graph::S
         }
     }
     entry.capture = OnceLock::new();
+    entry.raster = eevee::RasterCache::default();
     *entry.media.get_mut() = None;
     entry.snapshot = Arc::clone(snapshot);
     Ok(true)
@@ -239,7 +241,7 @@ fn realtime_mesh(snapshot: &Arc<ba_scene_graph::Snapshot>, sidecar: &crate::blen
         let entry = Arc::new(CachedMesh { snapshot:Arc::clone(snapshot),grouped,color,eevee,texture_space,
             point_view:assets.as_ref().and_then(|assets| assets.view),native_assets:assets.is_some(),native_groups,
             position_ranges:Vec::new(),mesh,materials,groups,colors,normals,face_sources,
-            media:RefCell::new(None),capture:OnceLock::new() });
+            media:RefCell::new(None),capture:OnceLock::new(),raster:eevee::RasterCache::default() });
         *cache = Some(Arc::clone(&entry));
         Ok(entry)
     })
@@ -578,7 +580,7 @@ impl NativeEngine {
                 || (workbench && background.is_none()),
             hash_stroke_alpha:false,
             background: background.unwrap_or(Vec3::ZERO), aperture, studio_environment, vertex_colors:&geometry.colors, normals:&geometry.normals,face_sources:&geometry.face_sources,
-            object_media:&media,capture:&geometry.capture,textures:&textures,
+            object_media:&media,capture:&geometry.capture,raster_cache:Some(&geometry.raster),textures:&textures,
             trace:(!workbench).then(|| eevee::TraceOptions::read(scene)).flatten(),
             passes,
             motion,shutter,

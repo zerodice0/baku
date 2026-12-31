@@ -507,6 +507,7 @@ fn obj_payload_bytes(
             .saturating_add(compiled_regexp_bytes(&r.compiled, seen_shared)),
         Kind::Bytes(_) => size_of::<crate::builtins::bytes::Bytes>(),
         Kind::Storage(data) => vec_bytes(data),
+        Kind::SmallStorage(..) => 0,
         Kind::TextDecoder(d) => {
             size_of::<crate::builtins::bytes::Decoder>().saturating_add(vec_bytes(&d.queued))
         }

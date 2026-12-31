@@ -1460,7 +1460,8 @@ pub(super) fn object_mesh_counts<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Re
         let object = run.refs.record(vm_number(&args, 0)?)?;
         let layer = args.get(1).as_f64().map(|id| run.refs.record(id)).transpose()?;
         let mut mesh = false;
-        let counted = run.apidata_graphs.polygon_count_read(run.engine, layer, |engine| {
+        let bulk = run.refs.scanned_objects(run.engine);
+        let counted = run.apidata_graphs.polygon_count_read(run.engine, layer, object, bulk, |engine| {
             if layer.is_some() {
                 // Defer non-mesh data and invalid handles to the ordinary
                 // RNA getter, including its property-specific error context.
@@ -1471,7 +1472,8 @@ pub(super) fn object_mesh_counts<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Re
                     return Ok(None);
                 }
             }
-            engine.object_polygon_count_columns(object)
+            Ok(engine.object_polygon_count_columns(object)?
+                .or_else(|| engine.object_authored_cage_count_columns(object)))
         })?;
         let Some((counts, reader)) = counted else {
             return Ok(if mesh { Val::bool(false) } else { Val::undefined() });

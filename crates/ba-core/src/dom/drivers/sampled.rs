@@ -27,26 +27,23 @@ impl DriverOwners {
         if file.id_block_meta(old).is_none_or(|meta| meta.code[2] != 0 || meta.old == 0) {
             return [false; 2];
         }
+        file.get(old).map_or([false; 2], Self::driver_bits)
+    }
+
+    fn driver_bits(id: Value<'_>) -> [bool; 2] {
         let has_drivers = |id: Value<'_>| id.follow("adt").is_some_and(|adt| adt.ptr("drivers.first") != 0);
-        let Some(id) = file.get(old) else { return [false; 2]; };
         [has_drivers(id), id.follow("nodetree").filter(|tree| tree.ty() == "bNodeTree").is_some_and(has_drivers)]
     }
 
     fn discover(file: &Blend<'_>) -> Self {
         let Some(driver_dna) = file.dna().find("ChannelDriver") else { return Self::default(); };
-        let mut has_driver_records = false;
-        file.visit_file_owners(|_, mut records| {
-            has_driver_records |= !has_driver_records && (&mut records).any(|(row, _)| row.sdna == driver_dna);
-        });
+        let has_driver_records = file.has_block_sdna(driver_dna);
         let mut ordered = Vec::new();
         if has_driver_records {
-            file.visit_file_owners(|block, _| {
-                if block.code[2] != 0 || block.old == 0 {
-                    return;
-                }
-                for (is_tree, has_drivers) in [false, true].into_iter().zip(Self::owner_bits(file, block.old)) {
+            file.visit_ids_with_any_pointer(["adt", "nodetree"], |id| {
+                for (is_tree, has_drivers) in [false, true].into_iter().zip(Self::driver_bits(id)) {
                     if has_drivers {
-                        ordered.push((block.old, is_tree));
+                        ordered.push((id.old(), is_tree));
                     }
                 }
             });
@@ -259,9 +256,25 @@ impl DriverState {
     #[cfg(test)]
     pub(in crate::dom) fn check_owner_index(&self, file: &Blend<'_>) {
         let indexed = self.owners.get_or_init(|| DriverOwners::discover(file));
-        let full = DriverOwners::discover(file);
-        assert_eq!(indexed.has_driver_records, full.has_driver_records);
-        assert_eq!(indexed.ordered, full.ordered);
+        let driver_sdna = file.dna().find("ChannelDriver");
+        let mut has_driver_records = false;
+        file.visit_file_owners(|_, mut records| {
+            has_driver_records |= !has_driver_records && (&mut records).any(|(row, _)| Some(row.sdna) == driver_sdna);
+        });
+        let mut ordered = Vec::new();
+        if has_driver_records {
+            file.visit_file_owners(|block, _| {
+                if block.code[2] == 0 && block.old != 0 {
+                    for (is_tree, has_drivers) in [false, true].into_iter().zip(DriverOwners::owner_bits(file, block.old)) {
+                        if has_drivers {
+                            ordered.push((block.old, is_tree));
+                        }
+                    }
+                }
+            });
+        }
+        assert_eq!(indexed.has_driver_records, has_driver_records);
+        assert_eq!(indexed.ordered, ordered);
     }
 
     #[cfg(test)]

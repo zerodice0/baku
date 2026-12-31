@@ -633,6 +633,8 @@ fn read_material_slots(blend: &Blend<'_>, v: Value<'_>, fields: &ObjectFields) -
 pub struct ModifierSummary {
     /// Address of the modifier record.
     pub old: u64,
+    /// Address of the object owning the modifier's DATA record.
+    pub owner: u64,
     pub name: String,
     /// Modifier type name, e.g. `SUBSURF`, `ARRAY`, `MIRROR`.
     pub kind: String,
@@ -786,7 +788,14 @@ fn modifier_ptr(v: Value<'_>, name: &str) -> Option<u64> {
     if p == 0 { None } else { Some(p) }
 }
 
-fn modifier_summary(v: Value<'_>) -> ModifierSummary {
+impl ModifierSummary {
+    /// Look up this modifier in its object's DATA namespace.
+    pub fn value<'a>(&self, file: &'a Blend<'_>) -> Option<Value<'a>> {
+        file.get_id(self.owner)?.owned_at(self.old, 0)
+    }
+}
+
+fn modifier_summary(v: Value<'_>, owner: u64) -> ModifierSummary {
     let base = v.field("modifier").unwrap_or(v);
     let name = base.string("name").to_string();
     let type_id = base.int("type") as i32;
@@ -865,6 +874,7 @@ fn modifier_summary(v: Value<'_>) -> ModifierSummary {
     };
     ModifierSummary {
         old: v.old(),
+        owner,
         name,
         kind: kind.clone(),
         ty: kind,
@@ -896,7 +906,7 @@ fn read_modifiers(v: Value<'_>, fields: &ObjectFields) -> Vec<ModifierSummary> {
     let first = fields.modifiers.and_then(|f| v.member(f))
         .and_then(|list| fields.first_modifier.and_then(|f| list.member(f)))
         .and_then(Value::follow_pointer);
-    Value::linked_list(first).map(modifier_summary).collect()
+    Value::linked_list(first).map(|modifier| modifier_summary(modifier, v.old())).collect()
 }
 
 /// Typed object record copied from an `OB` block.

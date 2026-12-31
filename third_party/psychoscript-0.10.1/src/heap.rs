@@ -590,8 +590,10 @@ pub(crate) fn measure(vm: &Vm) -> u64 {
             }
             w.bytes += object_bytes(vm, o);
             // A typed array's storage counts once, whole, however many views and `ArrayBuffer`s share it.
-            if let Kind::Storage(data) = &o.kind {
-                w.bytes += data.len() as u64;
+            match &o.kind {
+                Kind::Storage(data) => w.bytes += data.len() as u64,
+                Kind::SmallStorage(_, len) => w.bytes += u64::from(*len),
+                _ => {}
             }
             // An error's `stack` text counts as part of the error, a function's `name` and `length` as part of it.
             let skip: &[Option<Atom>] = match &o.kind {
@@ -685,7 +687,7 @@ fn object_bytes(vm: &Vm, o: &Obj) -> u64 {
     match &o.kind {
         // An accessor's own object is part of its property; a buffer's storage counts as its bytes.
         // A BigInt is counted in `measure` before the built-in skip.
-        Kind::Accessor(_) | Kind::Storage(_) | Kind::BigInt(_) => 0,
+        Kind::Accessor(_) | Kind::Storage(_) | Kind::SmallStorage(..) | Kind::BigInt(_) => 0,
         // The program's body, which the reference runs with no function object.
         Kind::Closure(c) if vm.protos.first().is_some_and(|p| Arc::ptr_eq(p, &c.proto)) => 0,
         Kind::Array(items) | Kind::Arguments(items) => own + ELEMENT_BYTES * items.len() as u64,

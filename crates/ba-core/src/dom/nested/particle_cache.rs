@@ -778,7 +778,13 @@ fn pack_hair_rna(
         Some((rest, frames, coords, by_parent, count))
     });
     // Hair paths are rebuilt from the keys, but RNA reads ParticleData::state.
-    let states = ps.array("particles").take(parent_count).map(|p| p.floats::<3>("state.co")).collect::<Vec<_>>();
+    // The fixed-stride array can supply those rows directly, in strand order.
+    let states = ps.array("particles");
+    let state_position = states.clone().next().and_then(|row| {
+        row.field("state.co")?;
+        row.path_layout("state.co").filter(|&(_, size, pointer)| size == 12 && !pointer)
+            .map(|(offset, _, _)| offset)
+    });
     let birth = part.float("sta");
     let lifetime = part.float("lifetime");
     let seed = ps.int("seed");
@@ -791,10 +797,11 @@ fn pack_hair_rna(
     for (i, info) in strands.dupli.iter().enumerate() {
         let index = info.particle_index;
         if index >= parent_count { continue; }
-        let [x, y, z] = states.get(index).copied().unwrap_or_else(|| {
+        let [x, y, z] = states.clone().nth(index).map_or_else(|| {
             let last = strands.offsets[i + 1] as usize - 1;
             world.transform_point3(strands.positions[last].into()).to_array()
-        });
+        }, |row| state_position.map_or_else(|| row.floats::<3>("state.co"),
+            |offset| std::array::from_fn(|i| f32::from_bits(row.u32_at(offset + i * 4)))));
         let visible = if psys_frand(seed, index as u32) <= fraction { 1. } else { 0. };
         let key_count = if let Some((rest, frames, coords, by_parent, _)) = &mut rest
             && let Some((i, offset)) = by_parent[index].take()

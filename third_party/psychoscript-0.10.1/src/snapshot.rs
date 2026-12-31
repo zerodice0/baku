@@ -1497,6 +1497,7 @@ impl Enc<'_> {
             Kind::Date(t) => json!(["d", num(*t)]),
             Kind::Bytes(b) => json!(["y", b.store, b.start, b.len, b.buffer, b.elem.code()]),
             Kind::Storage(data) => json!(["st", bytes_hex(data)]),
+            Kind::SmallStorage(data, len) => json!(["st", bytes_hex(&data[..*len as usize])]),
             // Hexadecimal converts in linear time either way; decimal is quadratic for large values.
             Kind::BigInt(n) => json!(["bi", n.to_big().to_str_radix(16)]),
             #[cfg(feature = "labels")]

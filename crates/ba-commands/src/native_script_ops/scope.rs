@@ -38,6 +38,8 @@ pub(super) struct Refs {
     records: rustc_hash::FxHashMap<Handle, (u32, u8)>,
     object_layout: Option<(Arc<ba_blend::dna::Dna>, u16, ObjectLayout)>,
     pub(super) location_x_probe: Option<(f64, u64, usize, f32)>,
+    object_columns: Vec<([f32; 3], Option<i16>)>,
+    object_column_source: Option<(u64, std::sync::Weak<ba_blend::Blend<'static>>)>,
     ids: HashMap<Kind, u32>,
     children: HashMap<(Handle, String), u32>,
     pub(super) record_names: HashMap<Handle, Cow<'static, str>>,
@@ -73,6 +75,39 @@ impl Refs {
         };
         self.object_layout = Some((file.dna_arc(), sdna, layout));
         layout
+    }
+
+    pub(super) fn location_stamp(engine: &NativeEngine) -> (u64, usize) {
+        (engine.doc_generation(), std::ptr::from_ref(engine.document()) as usize)
+    }
+
+    pub(super) fn prepare_object_columns(&mut self, engine: &NativeEngine) {
+        if !self.scanned_objects(engine) {
+            self.object_columns.clear();
+            self.object_column_source = Some((engine.doc_generation(), Arc::downgrade(&engine.document_arc())));
+        }
+    }
+
+    pub(super) fn set_object_columns(&mut self, id: f64, location: [f32; 3], ty: Option<i16>) {
+        let slot = id as usize;
+        if self.object_columns.len() <= slot {
+            self.object_columns.resize(slot + 1, ([f32::NAN; 3], None));
+        }
+        self.object_columns[slot] = (location, ty);
+    }
+
+    pub(super) fn scanned_objects(&self, engine: &NativeEngine) -> bool {
+        let (rev, file) = Self::location_stamp(engine);
+        self.object_column_source.as_ref().is_some_and(|(source_rev, source)| {
+            *source_rev == rev && source.as_ptr() as usize == file
+        })
+    }
+
+    pub(super) fn object_columns(&self, engine: &NativeEngine, id: f64) -> Option<([f32; 3], Option<i16>)> {
+        if !self.scanned_objects(engine) || id < 0. || id.fract() != 0. {
+            return None;
+        }
+        self.object_columns.get(id as usize).copied()
     }
 
     pub(super) fn reserve_records(&mut self, count: usize) {

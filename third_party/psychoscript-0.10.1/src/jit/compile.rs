@@ -1410,9 +1410,38 @@ impl Comp<'_> {
                 .load(I64, flags(), b, offset_of!(Bytes, len) as i32);
             (store, start, len)
         };
-        let v = offset_of!(Obj, kind) as i32 + PAYLOAD;
-        let bytes = self.b.ins().load(I64, flags(), store, v + self.lay.vec_ptr);
-        let have = self.b.ins().load(I64, flags(), store, v + self.lay.vec_len);
+        let kind_offset = offset_of!(Obj, kind) as i32;
+        // A host borrow may promote inline bytes to movable Vec storage.
+        // Guard the representation before interpreting either layout.
+        let sampled = &self.vm.heap[now.store as usize].kind;
+        let stored_as = i64::from(tag(sampled));
+        let inline = match sampled {
+            Kind::Storage(_) => None,
+            Kind::SmallStorage(data, len) => {
+                let base = std::ptr::from_ref(sampled) as usize;
+                Some((
+                    kind_offset + (std::ptr::from_ref(data) as usize - base) as i32,
+                    kind_offset + (std::ptr::from_ref(len) as usize - base) as i32,
+                ))
+            }
+            _ => return None,
+        };
+        let actual = self.b.ins().load(I8, flags(), store, kind_offset);
+        let ok = self.b.ins().icmp_imm_u(IntCC::Equal, actual, stored_as);
+        self.guard(ok);
+        let (bytes, have) = match inline {
+            None => {
+                let v = kind_offset + PAYLOAD;
+                (
+                    self.b.ins().load(I64, flags(), store, v + self.lay.vec_ptr),
+                    self.b.ins().load(I64, flags(), store, v + self.lay.vec_len),
+                )
+            }
+            Some((data, len)) => (
+                self.b.ins().iadd_imm_s(store, i64::from(data)),
+                self.b.ins().uload8(I64, flags(), store, len),
+            ),
+        };
         let size = elem.size().trailing_zeros() as i64;
         let end = self.b.ins().ishl_imm_u(len, size);
         let end = self.b.ins().iadd(start, end);

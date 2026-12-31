@@ -160,9 +160,7 @@ pub fn capture_cloud_keys() {
 pub fn cli_init(globals: &Globals) {
     globals.extensions.clone().set_process();
     #[cfg(unix)]
-    if globals.native {
-        ba_protocol::resident::init(output::cli_build());
-    }
+    ba_protocol::resident::init(output::cli_build());
     ba_supervisor::liveness::prune_stale_scratch_dirs(&session::runtime_root(globals));
     let gate = globals.clone();
     ba_core::dom::gpu_gate::install(move |workload| {

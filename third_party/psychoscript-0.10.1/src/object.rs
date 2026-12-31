@@ -2359,6 +2359,7 @@ pub enum Kind {
     /// A typed array buffer's bytes, which its views and its `ArrayBuffer` (`Bytes`) reference by id. Programs never
     /// see it. Its prototype slot holds its `ArrayBuffer` object once one is made, so every view gives the same one.
     Storage(Vec<u8>),
+    SmallStorage([u8; 16], u8),
     TextDecoder(Box<crate::builtins::bytes::Decoder>),
     WeakMap(Box<OrderedMap>),
     WeakSet(Box<OrderedSet>),
@@ -2722,6 +2723,7 @@ impl Obj {
             Kind::Date(t) => Kind::Date(*t),
             Kind::Bytes(b) => Kind::Bytes(b.clone()),
             Kind::Storage(v) => Kind::Storage(v.clone()),
+            Kind::SmallStorage(data, len) => Kind::SmallStorage(*data, *len),
             Kind::TextDecoder(d) => Kind::TextDecoder(d.clone()),
             Kind::IterHelper(h) => Kind::IterHelper(h.clone()),
             // Cloned field by field so `builtins/web.rs` needs no extra derives.

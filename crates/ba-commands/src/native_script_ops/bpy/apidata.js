@@ -348,7 +348,13 @@ function __adEvalView(value, graph, original, lease, frame) {
   const proto={};
   if(typeof value[Symbol.iterator]==="function")__method(proto,Symbol.iterator,function(){
     const iter=__adInGraph(graph,()=>value[Symbol.iterator]());
-    return {next(){const n=__adInGraph(graph,()=>iter.next());return n.done?n:{done:false,value:__adEvalValue(n.value,graph)};}};
+    return {next(){
+      if (math && !__adInGraph.active) {
+        const v=__host.snapshotIteratorNext(iter);
+        if (v!==undefined) return v===null ? {value:undefined,done:true} : {value:v,done:false};
+      }
+      const n=__adInGraph(graph,()=>iter.next());return n.done?n:{done:false,value:__adEvalValue(n.value,graph)};
+    }};
   });
   const isID=original!==undefined && __AD_ID_TYPES.has(original.__type);
   const math=!isID && typeof value.toArray==="function" && value.__type===undefined;
@@ -378,8 +384,16 @@ function __adEvalRead(proxy,view,k,computed) {
     const access=fn=>__adInGraph(graph,fn);
     const socketFlag = __adEvaluatedSocketFlag(target, k, access);
     if (socketFlag !== undefined) return socketFlag;
-    const evaluatedDefault=__AD_EVAL_DEFAULTS[target.__rnaTypeName??target.__type]?.[k];
+    const type=target.__rnaTypeName??target.__type;
+    const evaluatedDefault=__AD_EVAL_DEFAULTS[type]?.[k];
     if(evaluatedDefault!==undefined)return evaluatedDefault;
+    // Particle snapshots hold evaluated values already. Accessors and
+    // methods, including emitter queries, still use the active graph.
+    if (!__adInGraph.active && (type==="Particle" || type==="ParticleHairKey")
+        && typeof k==="string" && !k.startsWith("__") && k!=="rna_type" && k!=="bl_rna") {
+      const value=__host.snapshotData(target,k);
+      if (value!==undefined && typeof value!=="function") return __adEvalValue(value,graph);
+    }
     if(k==="copy"&&isID)return ()=>{
       access(()=>undefined);
       return __adInGraph(undefined,()=>__wrap(__ad("graph_copy_id",original,graph.__layer)));

@@ -48,18 +48,26 @@ function __prim(hint) { if (hint === "number") throw new TypeError(this.__mu + "
 function __rgb_to_hsv(r, g, b) { const mx = Math.max(r, g, b), mn = Math.min(r, g, b), d = mx - mn; let h = 0; if (d !== 0) { if (mx === r) h = ((g - b) / d) % 6; else if (mx === g) h = (b - r) / d + 2; else h = (r - g) / d + 4; h /= 6; if (h < 0) h += 1; } return [h, mx === 0 ? 0 : d / mx, mx]; }
 function __hsv_to_rgb(h, s, v) { const i = Math.floor(h * 6), f = h * 6 - i, p = v * (1 - s), q = v * (1 - f * s), t = v * (1 - (1 - f) * s); switch (i % 6) { case 0: return [v, t, p]; case 1: return [q, v, p]; case 2: return [p, v, t]; case 3: return [p, q, v]; case 4: return [t, p, v]; default: return [v, p, q]; } }
 
-// Psychoscript supplies the argument array. For positional coordinates and
-// plain arrays, copy it directly into float32 storage. Preserve the constructor's
-// accessors and diagnostics for owned vectors, live RNA and other inputs.
+const __Float32Array = Float32Array;
+let __vectorStorage;
+function __plainVectorInput(a) {
+  return Array.isArray(a) && a.v === undefined && typeof a.toArray !== "function";
+}
+function __copyVector(source) {
+  const v = Object.create(__Vector.prototype);
+  v.v = (Float32Array === __Float32Array ? __vectorStorage(source) : undefined)
+    ?? new Float32Array(source);
+  return v;
+}
+// The common single-sequence call needs neither an arguments object nor a
+// rest array. Positional inputs and the fallback keep their normal coercions.
+function __makeVectorOne(a) {
+  return __plainVectorInput(a) ? __copyVector(a) : new __Vector(a);
+}
 function __makeVector(...args) {
   const a = args[0];
-  const numbers = typeof a === "number" && args.length >= 2 && args.length <= 4;
-  if (!numbers && !(Array.isArray(a) && a.v === undefined && typeof a.toArray !== "function")) {
-    return new __Vector(...args);
-  }
-  const v = Object.create(__Vector.prototype);
-  v.v = new Float32Array(numbers ? args : a);
-  return v;
+  if (typeof a === "number" && args.length >= 2 && args.length <= 4) return __copyVector(args);
+  return __plainVectorInput(a) ? __copyVector(a) : new __Vector(...args);
 }
 
 class __Vector {
@@ -438,6 +446,8 @@ let __mathutilsBound = false;
 function __initialize_mathutils(rna) {
   if (__mathutilsBound) throw new Error("mathutils is already bound");
   Object.defineProperty(rna, "makeVector", { value: __makeVector });
+  Object.defineProperty(rna, "makeVectorOne", { value: __makeVectorOne });
+  __vectorStorage = rna.vectorStorage;
   __mathutilsBound = true;
   return { Vector: __callable(__Vector, rna.Vector), ...__MU_STATIC };
 }

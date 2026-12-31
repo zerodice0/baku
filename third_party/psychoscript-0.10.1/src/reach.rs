@@ -640,7 +640,7 @@ impl<F: FnMut(Ref)> Tracer<'_, F> {
             Kind::StrIter { s, .. } => self.val(&Value::Str(*s)),
             Kind::Bytes(b) => self.id(b.store),
             // Its prototype slot, traced above, is its `ArrayBuffer`.
-            Kind::Storage(_) => {}
+            Kind::Storage(_) | Kind::SmallStorage(..) => {}
             Kind::HostItems(hooks, state) => {
                 self.val(&hooks[0]);
                 self.val(&hooks[1]);

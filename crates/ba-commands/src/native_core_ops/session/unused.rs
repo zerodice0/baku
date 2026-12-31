@@ -40,38 +40,46 @@ fn index_stream(
     known: &mut [Option<Record>],
     groups: &mut Vec<Group>,
     weak: &mut Vec<usize>,
+    mut visit_owner: impl FnMut(usize, usize, &Block, Option<&Record>),
 ) {
     groups.clear();
     weak.clear();
     let weak_sdna = dna.find("IDOverrideLibraryPropertyOperation");
     let mut within = Vec::new();
     for (index, block) in blocks.iter().enumerate() {
-        match groups.last_mut() {
-            Some(group) if block.code == *b"DATA" => group.end = index + 1,
-            _ => groups.push(Group { head: index, end: index + 1 }),
-        }
+        let owner = match groups.last_mut() {
+            Some(group) if block.code == *b"DATA" => {
+                group.end = index + 1;
+                false
+            }
+            _ => {
+                groups.push(Group { head: index, end: index + 1 });
+                true
+            }
+        };
         if weak_sdna == Some(block.sdna) {
             weak.push(index);
         }
-        if block.sdna == 0 {
-            continue;
-        }
-        let Some(slot) = known.get_mut(block.sdna) else { continue };
-        slot.get_or_insert_with(|| {
-            let structure = &dna.structures()[block.sdna];
-            let size = structure.size;
-            let placeholder = structure.name == "ID";
-            let mut pointers = Vec::new();
-            if !placeholder && size != 0 {
-                flatten(dna, block.sdna, 0, &mut within, size, &mut pointers);
-            }
-            Record {
-                size,
-                pointers,
-                id: IdLayout::new(dna, block.sdna, placeholder),
-                shape: dna.field(block.sdna, "from").copied().filter(|f| f.pointer),
-            }
+        let record = (block.sdna != 0).then(|| known.get_mut(block.sdna)).flatten().map(|slot| {
+            &*slot.get_or_insert_with(|| {
+                let structure = &dna.structures()[block.sdna];
+                let size = structure.size;
+                let placeholder = structure.name == "ID";
+                let mut pointers = Vec::new();
+                if !placeholder && size != 0 {
+                    flatten(dna, block.sdna, 0, &mut within, size, &mut pointers);
+                }
+                Record {
+                    size,
+                    pointers,
+                    id: IdLayout::new(dna, block.sdna, placeholder),
+                    shape: dna.field(block.sdna, "from").copied().filter(|f| f.pointer),
+                }
+            })
         });
+        if owner {
+            visit_owner(groups.len() - 1, index, block, record);
+        }
     }
 }
 
@@ -616,38 +624,35 @@ pub(super) struct Graph {
     pub(super) group_scans: usize,
 }
 
-fn inspect(file: &Blend<'_>, blocks: &[Block], head: usize, layouts: &[Option<Record>]) -> (bool, Option<Datablock>) {
-    let block = &blocks[head];
-    layouts.get(block.sdna).and_then(Option::as_ref)
-        .filter(|record| record.id.is_some())
+fn inspect(file: &Blend<'_>, head: usize, block: &Block, record: Option<&Record>) -> (bool, Option<Datablock>) {
+    record.filter(|record| record.id.is_some())
         .map_or((false, None), |record| record.datablock(block, file.block_payload_at(head).unwrap_or_default()))
 }
 
 impl Graph {
     pub(super) fn new(file: &Blend<'_>) -> Self {
         let blocks = file.blocks();
-        let mut groups = Vec::new();
+        let owners = file.owner_count_hint();
+        let mut groups = Vec::with_capacity(owners);
         let mut weak = Vec::new();
         let mut layouts: Vec<_> = (0..file.dna().structures().len()).map(|_| None).collect();
-        index_stream(file.dna(), blocks, &mut layouts, &mut groups, &mut weak);
-        let mut ids = FxHashMap::with_capacity_and_hasher(groups.len(), Default::default());
-        let mut local = Vec::with_capacity(groups.len());
-        let mut linked_candidates = Vec::with_capacity(groups.len());
+        let mut ids = FxHashMap::with_capacity_and_hasher(owners, Default::default());
+        let mut local = Vec::with_capacity(owners);
+        let mut linked_candidates = Vec::with_capacity(owners);
         let mut special = FxHashMap::default();
         let mut candidate_count = 0;
-        for (group, range) in groups.iter().enumerate() {
-            let head = &blocks[range.head];
+        index_stream(file.dna(), blocks, &mut layouts, &mut groups, &mut weak, |group, index, head, record| {
             if head.old != 0 && is_id(head) {
                 ids.insert(head.old, group);
             }
-            let (candidate, data) = inspect(file, blocks, range.head, &layouts);
+            let (candidate, data) = inspect(file, index, head, record);
             linked_candidates.push(candidate);
             candidate_count += usize::from(candidate);
             local.push(Local::from_id(data));
             if let Some(data) = data.filter(Datablock::follows_written) {
                 special.insert(group, data);
             }
-        }
+        });
         let targets = Targets::new(file, &groups, &ids, &layouts);
         let mut users = vec![0; groups.len()];
         for target in targets.shards.iter().flat_map(|shard| shard.edges.iter().copied()) {
@@ -678,7 +683,7 @@ impl Graph {
             // DATA edits move serialized positions but preserve all owner indices.
             // Rebuild only the block ranges, not the untouched groups' edges or counts.
             let old_len = self.groups.len();
-            index_stream(file.dna(), blocks, &mut self.layouts, &mut self.groups, &mut self.weak);
+            index_stream(file.dna(), blocks, &mut self.layouts, &mut self.groups, &mut self.weak, |_, _, _, _| {});
             if self.groups.len() != old_len {
                 return None;
             }
@@ -706,7 +711,8 @@ impl Graph {
                 }
             }
             if head_changed {
-                let (candidate, data) = inspect(file, file.blocks(), range.head, &self.layouts);
+                let head = &file.blocks()[range.head];
+                let (candidate, data) = inspect(file, range.head, head, self.layouts.get(head.sdna).and_then(Option::as_ref));
                 // A linked candidate may have edited the ID.name used by linked_ids.
                 changed |= candidate || self.linked_candidates[group];
                 self.candidate_count -= usize::from(std::mem::replace(&mut self.linked_candidates[group], candidate));

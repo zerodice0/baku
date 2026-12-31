@@ -440,6 +440,29 @@ pub(super) fn sync_object_to_mesh(edit: &mut Edit, object_id: u64, mesh_id: u64)
     write_object_table(edit, object_id, &materials, &bits, actcol)
 }
 
+/// Install slots on a newly created mesh and its first and only object.
+pub(super) fn install_import_slots(edit: &mut Edit, mesh: u64, object: u64, materials: &[Option<Handle>]) -> Result<()> {
+    if materials.is_empty() {
+        return Ok(());
+    }
+    validate_import_slots(materials.len())?;
+    // Each old append allocated these three arrays afresh. Leave the same
+    // address gaps for the intermediate tables, none of which survives.
+    edit.take_addresses((materials.len() - 1) * 3)?;
+    let mut pointers: Vec<_> = materials.iter().map(|material| material.map_or(0, Handle::old)).collect();
+    write_mesh_table(edit, mesh, &pointers)?;
+    pointers.fill(0);
+    let bits = vec![0; materials.len()];
+    write_object_table(edit, object, &pointers, &bits, 1)
+}
+
+pub(super) fn validate_import_slots(count: usize) -> Result<()> {
+    if count > MAX_MATERIAL_SLOTS {
+        return Err(ShimError::range("too many material slots"));
+    }
+    Ok(())
+}
+
 fn append_mesh_slot_edit(edit: &mut Edit, mesh_id: u64, material: u64) -> Result<()> {
     let mut materials = mesh_slots_edit(edit, mesh_id)?;
     if materials.len() >= MAX_MATERIAL_SLOTS {
