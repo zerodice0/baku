@@ -566,7 +566,7 @@ impl BlendSidecar {
 
     pub fn material_names(&self) -> impl Iterator<Item = (Id, String)> + '_ {
         self.blend.ids("MA").map(|material| {
-            (key(self.namespace, b"MA", material.old()), material.id_name().to_owned())
+            (key(self.namespace(), b"MA", material.old()), material.id_name().to_owned())
         })
     }
 }

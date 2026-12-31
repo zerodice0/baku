@@ -2194,7 +2194,7 @@ mod tests {
     fn workbench_view_change_reuses_prepared_meshes_without_a_scene_walk() -> Result<()> {
         let engine = NativeEngine::from_bytes(&ResetSpec { factory: true, ..Default::default() }.encode()?)?;
         let (snapshot, sidecar) = engine.preview_snapshot_and_sidecar();
-        let scene = preview_scene_with_sidecar(&snapshot, Some(&sidecar), &engine.preview_cache)?;
+        let _scene = preview_scene_with_sidecar(&snapshot, Some(&sidecar), &engine.preview_cache)?;
         let before = engine.preview_cache_stats();
         assert!(before.1 > 0);
 

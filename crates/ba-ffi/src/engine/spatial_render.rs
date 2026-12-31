@@ -1111,7 +1111,7 @@ fn render_ruler_views(
         None
     };
     if let Some(parent) = out_png.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent).map_err(io_err)?;
+        std::fs::create_dir_all(parent).map_err(crate::io_at(parent))?;
     }
     let dir = crate::worker::scratch()?;
     let mut tiles = Vec::with_capacity(prepared.frames.len());
