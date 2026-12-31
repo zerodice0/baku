@@ -2488,12 +2488,10 @@ impl NativeEngine {
         Self::open_blend(blend, path, frame, original, false)
     }
 
-    /// Inspect the library graph a saved file will reopen with, without evaluating
-    /// its meshes. Resolve and resync libraries exactly as on a regular open.
+    /// Inspect the saved state before resync drops the edits we need to report.
     pub fn inspect_written_libraries(path: &Path, limit: usize) -> Result<serde_json::Value> {
-        let (blend, original) = read_blend(path)?;
-        let engine = Self::open_blend(blend, path, None, original, true)?;
-        Ok(library::reopen_losses(&engine, limit))
+        let (blend, _) = read_blend(path)?;
+        Ok(library::reopen_losses(&blend, &path.to_string_lossy(), limit))
     }
     pub(crate) fn from_parsed_at(blend: Blend<'static>, path: &Path, frame: Option<i32>) -> Result<Self> {
         let raw = blend.as_bytes();

@@ -60,9 +60,11 @@ fn bpy_app_is_frozen_and_session_stays_parkable() {
             json!("string")
         );
 
+        assert_eq!(s.run("return Object.isFrozen(bpy.app);"), json!(true));
+        assert_eq!(s.run("bpy.app.debug_value = 7; return bpy.app.debug_value;"), json!(7));
         for write in [
             "bpy.app.version_string = '9.9';",
-            "bpy.app.debug_value = 7;",
+            "bpy.app.new_member = 7;",
         ] {
             let refused = s.call("script.run", json!({ "code": write }));
             assert!(

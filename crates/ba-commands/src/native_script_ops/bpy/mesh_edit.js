@@ -375,12 +375,16 @@ function __snapshotLeaseError(frame, graph, type) {
     : `${invalidated.call} invalidated this evaluated mesh; reacquire it via ob.evaluated_get(depsgraph) or read D.meshes[...]`;
   return __err(ReferenceError, message, "RNA_REMOVED");
 }
-const __meshCountedState = {
-  release() { this.snapshot?.release(); this.snapshot = undefined; },
+class __MeshCountedState {
+  constructor(base, graph, frame, lease, counts, mesh) {
+    this.base = base; this.graph = graph; this.frame = frame; this.lease = lease;
+    this.counts = counts; this.mesh = mesh; this.views = []; this.snapshot = undefined;
+  }
+  release() { this.snapshot?.release(); this.snapshot = undefined; }
   check() {
     const error = __snapshotLeaseError(this.frame, this.lease);
     if (error) { this.release(); throw error; }
-  },
+  }
   materialize() {
     if (!this.snapshot) {
       const raw = __adInGraph(this.graph, () => __host.objectmeshsnapshot(this.base.__h, true, this.counts[4]));
@@ -388,7 +392,7 @@ const __meshCountedState = {
       this.snapshot = __meshSnapshot(raw, this.frame, this.lease);
     }
     return this.snapshot.mesh;
-  },
+  }
   view(index) {
     if (this.views[index]) return this.views[index];
     const template = __meshCountedViewTemplates[index] ??= __meshCountedViewTemplate(index);
@@ -397,7 +401,7 @@ const __meshCountedState = {
     if (index < 4) this.views[index] = view;
     return view;
   }
-};
+}
 function __meshCountedViewTemplate(index) {
   const name = __meshCountedCollections[index], triangleRows = index === 4 ? new WeakMap() : undefined;
   const inner = self => {
@@ -436,35 +440,36 @@ function __meshCountedViewTemplate(index) {
 function __meshCountedSnapshot(base, graph, frame, lease, counts) {
   if (!__meshCountedTemplate) {
     const p = {};
-    __hidden(p, "__temporary_mesh", true);
     __adRna(p, "Mesh");
     function contents(self) {
       const state = __meshCountedMeshes.get(self);
       state.check();
       return state.materialize();
     }
-    const addContent = key => __member(p, key, function () { return contents(this)[key]; });
-    const addView = index => __member(p, __meshCountedCollections[index], function () {
-      const state = __meshCountedMeshes.get(this);
-      state.check();
-      return state.view(index);
-    });
-    addContent("attributes");
-    addContent("name");
-    for (let i=0; i<4; i++) addView(i);
-    __member(p, "calc_loop_triangles", function () { return contents(this).calc_loop_triangles; });
-    addView(4);
-    addContent("materials");
-    addContent("uv_layers");
+    for (let i = 0; i < __meshCountedCollections.length; i++) {
+      __member(p, __meshCountedCollections[i], function () {
+        const state = __meshCountedMeshes.get(this);
+        state.check();
+        return state.view(i);
+      });
+    }
     __member(p, "original", function () { return __adInGraph(undefined, () => __meshCountedMeshes.get(this).base.data); });
     __member(p, "is_evaluated", () => true);
     __member(p, "is_runtime_data", () => true);
     __member(p, "session_uid", () => 0);
     __member(p, "shape_keys", function () { return __adInGraph(undefined, () => __meshCountedMeshes.get(this).base.data.shape_keys); });
-    __meshCountedTemplate = p;
+    // Counts come without geometry. Every other mesh member belongs to the same snapshot as to_mesh().
+    const template = __host.hi(p, function (key) {
+      if (key === "then" || key === "toJSON" || key.startsWith("__")) return undefined;
+      const mesh = contents(this), value = mesh[key];
+      return typeof value === "function" ? value.bind(mesh) : value;
+    }, function (key, value) {
+      contents(this)[key] = value;
+    });
+    __meshCountedTemplate = __hidden(template, "__temporary_mesh", true);
   }
   const mesh = __host.cloneTemplate(__meshCountedTemplate);
-  const state = {__proto__: __meshCountedState, base, graph, frame, lease, counts, mesh, views: [], snapshot: undefined};
+  const state = new __MeshCountedState(base, graph, frame, lease, counts, mesh);
   __meshCountedMeshes.set(mesh, state);
   return state;
 }

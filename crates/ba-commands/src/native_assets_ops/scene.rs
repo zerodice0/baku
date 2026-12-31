@@ -2535,6 +2535,7 @@ pub fn build(
                 let slot_index = engine.value(slot)?.int("handle") as i32;
                 let bag = engine.action_channelbag(strip, slot, true)?
                     .ok_or_else(|| ShimError::missing("channelbag"))?;
+                engine.animation_data_create(object)?;
                 engine.bind_action(object, Some((action, slot_index)))?;
                 Some(bag)
             } else {

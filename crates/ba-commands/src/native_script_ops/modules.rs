@@ -73,6 +73,56 @@ fn compiled(id: &str) -> Result<&'static (CompiledModule, bool), String> {
 static RUNTIME: OnceLock<Result<Runtime, String>> = OnceLock::new();
 
 #[cfg(test)]
+pub(super) fn prelude_private_dependencies() -> std::collections::BTreeSet<String> {
+    use psychoscript::Extension;
+    struct Builtins;
+    impl ModuleLoader for Builtins {
+        fn load(&self, _: Option<&str>, id: &str) -> Result<Option<LoadedModule>, String> {
+            if !BUILTINS.contains(&id) {
+                return Ok(None);
+            }
+            let (module, has_tla) = compiled(id)?;
+            Ok(Some(LoadedModule::Compiled { id: id.to_owned(), module: module.clone(), has_tla: *has_tla }))
+        }
+    }
+
+    let modules = Modules::new(Builtins);
+    let mut globals = std::collections::BTreeSet::new();
+    let add = |globals: &mut std::collections::BTreeSet<String>, name: &str| {
+        if name.starts_with("__") {
+            globals.insert(name.to_owned());
+        }
+    };
+
+    let source = format!("{STUB} {}\nreturn 0;", super::shape::BIND);
+    let entry = modules.prepare_entry(&source, "<prelude audit>", false)
+        .unwrap().compile(&Runtime::make()).unwrap();
+    for name in entry.global_identifiers() {
+        add(&mut globals, name);
+    }
+    for id in BUILTINS {
+        for name in compiled(id).unwrap().0.global_identifiers() {
+            add(&mut globals, name);
+        }
+    }
+    let factories = [
+        include_bytes!(concat!(env!("OUT_DIR"), "/mathutils.boot.psbc")).as_slice(),
+        include_bytes!(concat!(env!("OUT_DIR"), "/bpy.boot.psbc")).as_slice(),
+        include_bytes!(concat!(env!("OUT_DIR"), "/bl_ops.boot.psbc")).as_slice(),
+        include_bytes!(concat!(env!("OUT_DIR"), "/shape.psbc")).as_slice(),
+        include_bytes!(concat!(env!("OUT_DIR"), "/native_compat.psbc")).as_slice(),
+    ];
+    for module in factories.into_iter().map(|bytes| CompiledModule::from_bytes(bytes).unwrap())
+        .chain(modules.boot_modules())
+    {
+        for name in module.global_identifiers() {
+            add(&mut globals, name);
+        }
+    }
+    globals
+}
+
+#[cfg(test)]
 pub(super) fn boot_heap_bytes() -> usize {
     RUNTIME.get().and_then(|runtime| runtime.as_ref().ok())
         .map_or(0, |runtime| runtime.retained_bytes_dedup(&mut Default::default()))

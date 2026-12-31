@@ -91,8 +91,9 @@ function __idprop_set(h, key, v) {
     throw __err(TypeError, "an ID property cannot refer to a temporary or evaluated data-block", "RNA_TYPE");
   }
   const checked = __idpropCheck(v);
-  if (v !== null && typeof v === "object" && __WC[v.__h] === v) {
-    __host.ps(h, key, undefined, v.__h);
+  const target = v !== null && typeof v === "object" ? v.__h : undefined;
+  if (typeof target === "number" && __host.cached(0, target) === v) {
+    __host.ps(h, key, undefined, target);
   } else {
     __host.ps(h, key, checked);
   }
@@ -509,6 +510,14 @@ function __iter(len, item) {
     return i < len ? { value: item(i++), done: false } : { value: undefined, done: true };
   } };
 }
+function __collection_keys() {
+  const out = [];
+  for (const item of this) {
+    const name = item?.name;
+    if (typeof name === "string") out.push(name);
+  }
+  return out;
+}
 function __collection_protocol(p) {
   const add = (name, f) => { if (!(name in p)) __method(p, name, f); };
   add("get", function (k, d = null) {
@@ -517,11 +526,7 @@ function __collection_protocol(p) {
   });
   add("at", function (i) { return this.get(i); });
   add("values", function () { return Array.from(this); });
-  add("keys", function () {
-    const out = [];
-    for (const item of this) { if (typeof item?.name === "string") out.push(item.name); }
-    return out;
-  });
+  add("keys", __collection_keys);
   add("items", function () { return Array.from(this, (item, i) => [item?.name ?? i, item]); });
   add("slice", function (start, end) {
     const len = this.length;
@@ -1361,6 +1366,13 @@ __method(__CB, Symbol.iterator, function () {
   }
   return __iter(len, i => __noted(__wrap(items[i]), owner, i, false));
 });
+__method(__CB, "keys", function () {
+  if (__origins === null && this[Symbol.iterator] === __CB[Symbol.iterator] && this.values === __CB.values) {
+    const names = __host.idkeys(this.__h);
+    if (names !== undefined) return names;
+  }
+  return __collection_keys.call(this);
+});
 __collection_protocol(__CB);
 __method(__CB, "new", function (...args) { return __wrap(__host.make(this.__h, ...args.map(__unwrap))); });
 __method(__CB, "remove", function (item, opts) { if (item === null || item === undefined || item.__h === undefined) { throw __err(TypeError, this.__type + ".remove(item): item is a member of the collection", "RNA_TYPE"); } let do_unlink = true; if (typeof opts === "boolean") { do_unlink = opts; } else if (opts !== undefined && opts !== null && typeof opts === "object" && opts.do_unlink !== undefined) { do_unlink = !!opts.do_unlink; } __host.remove(this.__h, __unwrap(item), do_unlink); });
@@ -1383,7 +1395,8 @@ function __wrapper_template(type) {
   if (type === "Mesh") __hidden(value, "__rna_label", type);
   return __hidden(value, "__h", 0);
 }
-function __wrap(h) {
+let __wrap;
+function __wrapUncached(h) {
   if (h >= 0x100000000 && h < 0x200000000) {
     return __host.typed(h - 0x100000000, __OBJECT_TEMPLATE ??= __wrapper_template("Object"));
   }
@@ -1391,7 +1404,6 @@ function __wrap(h) {
   if (h >= 0x200000000) {
     return __host.typed(h - 0x200000000, __MESH_TEMPLATE ??= __wrapper_template("Mesh"));
   }
-  const known = __host.cached(0, h); if (known !== undefined) return known;
   const info = __host.info(h, true);
   if (info === "Mesh") return __host.typed(h, __MESH_TEMPLATE ??= __wrapper_template("Mesh"));
   if (info === "Object") return __host.typed(h, __OBJECT_TEMPLATE ??= __wrapper_template("Object"));
@@ -1855,6 +1867,8 @@ function __fsGet(k) {
 function __initialize_bpy(rna, fs) {
   // Copy the run's host functions; reassigning a global must not redirect RNA.
   __host = Object.freeze({...rna});
+  __host.cached(0xffffffff, 2, __wrapUncached);
+  __wrap = __host.wrap;
   __host.global("__wrap", __wrap);
   __DH = __host.root(0);
   __CH = __host.root(1);

@@ -1839,6 +1839,12 @@ class __Layout {
         return this.__panel({ owner: __ref(data), id: property }, __t(data[property]));
     }
 
+    __drawLegacyBlenderKeyConfig(prefs) {
+        this.use_property_split = true;
+        this.use_property_decorate = false;
+        this.column().row().prop(prefs, "select_mouse", __kw({text: "Select with Mouse Button", expand: true}));
+    }
+
     // scripts/presets/keyconfig/Blender.py: Prefs.draw.
     __drawBlenderKeyConfig(prefs, input) {
         this.use_property_split = true;

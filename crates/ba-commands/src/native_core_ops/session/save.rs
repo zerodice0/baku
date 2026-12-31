@@ -972,7 +972,22 @@ mod tests {
                 let before = std::fs::read(&path).unwrap();
                 h.ok("session.open", json!({"path": path}));
                 h.ok("session.save", json!({"path": path, "copy": true, "compress": override_}));
-                assert!(std::fs::read(&path).unwrap() == before, "copy changed the linked file");
+                let after = std::fs::read(&path).unwrap();
+                if after != before {
+                    let (a, b) = (Blend::parse(&before).unwrap(), Blend::parse(&after).unwrap());
+                    let first_difference = a.blocks().iter().zip(b.blocks()).find_map(|(a_block, b_block)| {
+                        if (a_block.code, a_block.old) != (b_block.code, b_block.old) {
+                            Some((a_block.code, a_block.old, b_block.code, b_block.old, None))
+                        } else if a.payload(a_block) != b.payload(b_block) {
+                            let offset = a.payload(a_block).iter().zip(b.payload(b_block))
+                                .position(|(a, b)| a != b);
+                            Some((a_block.code, a_block.old, b_block.code, b_block.old, offset))
+                        } else {
+                            None
+                        }
+                    });
+                    panic!("copy changed the linked file (override: {override_}, bytes: {} -> {}, first changed block: {first_difference:?})", before.len(), after.len());
+                }
             }
         }
     }

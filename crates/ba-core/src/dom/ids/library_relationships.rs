@@ -1,6 +1,9 @@
 use super::{Edit, Handle, Key, Kind, NativeEngine, Result, ShimError, all_collection_keys,
     relationships::{local, replace_collection_objects, update_scene_bases}, unlink::{pointer_uses,rewrite_pointers}};
-use crate::dom::{authoring::{read_uint_slice,write_uint_slice},library::{LIBOVERRIDE_OP_FLAG_IDPOINTER_MATCH_REFERENCE,LINKABLE,stored_library_path}};
+use crate::dom::{authoring::{read_uint_slice,write_uint_slice},library::{
+    IDOVERRIDE_LIBRARY_OP_REPLACE, LIBOVERRIDE_OP_FLAG_IDPOINTER_MATCH_REFERENCE, LINKABLE,
+    material_slot_property, scalar_override_ranges, stored_library_path,
+}};
 use ba_blend::{Blend,Value};
 use std::collections::{HashMap,HashSet};
 
@@ -457,6 +460,8 @@ impl NativeEngine {
             Value(String, serde_json::Value),
             Pointer(String, Option<Handle>),
             Members(String, Vec<Handle>),
+            Material(usize, Option<Handle>),
+            MaterialLink(usize, &'static str),
         }
         let originals = self.override_hierarchy(root);
         let over = self.value(root)?.follow("id.override_library")
@@ -481,7 +486,9 @@ impl NativeEngine {
             file, reference, &path, &original_ids, standalone,
         )?;
         if let Some(file) = fresh { self.replace_blend(file, None)?; }
-        let unchanged = ba_blend::linker::unchanged_override_members(self.document(), &replacement_ids)?;
+        let unchanged = ba_blend::linker::unchanged_override_members(self.document(), &replacement_ids, |value| {
+            if enforce { Vec::new() } else { scalar_override_ranges(value) }
+        })?;
         let mut mapped = HashMap::new();
         let mut replay = Vec::new();
         for (old, reference, over, flags) in originals {
@@ -522,6 +529,45 @@ impl NativeEngine {
                 }) {
                     if record.ty() == "Collection" && matches!(path, "objects" | "children") {
                         values.push(Replay::Members(path.to_owned(), self.collection_items(target, path)?));
+                    } else if record.ty() == "Object" && let Some((index, field)) = material_slot_property(path) {
+                        match field {
+                            "link" => values.push(Replay::MaterialLink(index, self.material_slot_link(target, index)?)),
+                            "material" => if let Some(&material) = self.material_slots(target)?.get(index) {
+                                values.push(Replay::Material(index, material));
+                            },
+                            _ => return Err(ShimError::unsupported(format!("cannot resync the overridden property '{path}'"))),
+                        }
+                    } else if record.ty() == "Object" && path == "active_material" {
+                        if let Ok(index) = usize::try_from(record.int("actcol") - 1)
+                            && !values.iter().any(|value| matches!(value, Replay::Material(slot, _) if *slot == index))
+                            && let Some(&material) = self.material_slots(target)?.get(index)
+                        {
+                            values.push(Replay::Material(index, material));
+                        }
+                    } else if path == "materials" && matches!(record.ty(), "Mesh" | "Curve" | "MetaBall") {
+                        let local = self.material_slots(target)?;
+                        let reference = self.material_slots(source)?;
+                        for op in prop.list("operations").filter(|op| {
+                            op.int("operation") != 0
+                                && op.int("flag") & LIBOVERRIDE_OP_FLAG_IDPOINTER_MATCH_REFERENCE == 0
+                        }) {
+                            if op.int("operation") != IDOVERRIDE_LIBRARY_OP_REPLACE {
+                                return Err(ShimError::unsupported("cannot resync the overridden material operation"));
+                            }
+                            let index = |role: &str, table: &[Option<Handle>]| {
+                                let index = usize::try_from(op.int(&format!("subitem_{role}_index"))).ok();
+                                let address = op.ptr(&format!("subitem_{role}_id"));
+                                if address == 0 {
+                                    return index.filter(|&index| index < table.len());
+                                }
+                                let matches = |slot: &Option<Handle>| slot.is_some_and(|id| id.old() == address);
+                                index.filter(|&index| table.get(index).is_some_and(matches))
+                                    .or_else(|| table.iter().position(matches)).or(index.filter(|&index| index < table.len()))
+                            };
+                            if let Some((from, to)) = index("local", &local).zip(index("reference", &reference)) {
+                                values.push(Replay::Material(to, local[from]));
+                            }
+                        }
                     } else if pointer {
                         values.push(Replay::Pointer(path.to_owned(), self.operator_path_pointer(target, path)?));
                     } else if let Ok(value) = self.operator_path_get(target, path) {
@@ -569,6 +615,13 @@ impl NativeEngine {
             })?;
         }
         for (target, values) in replay {
+            // Material pointers must write to the slot's final owner (object or data).
+            // Open separately clears stale object assignments according to rule order.
+            for value in &values {
+                if let Replay::MaterialLink(index, link) = *value {
+                    self.set_material_slot_link(target, index, link)?;
+                }
+            }
             let target_for = |engine: &NativeEngine, h: Handle| match mapped.get(&h.old()) {
                 Some(&new) => engine.handle(Key::id(new)),
                 None => Ok(h),
@@ -580,6 +633,11 @@ impl NativeEngine {
                         let pointer = pointer.map(|h| target_for(self, h)).transpose()?;
                         self.outliner_override_rebind(target, &path, pointer)?;
                     }
+                    Replay::Material(index, material) => {
+                        let material = material.map(|h| target_for(self, h)).transpose()?;
+                        self.set_material_slot(target, index, material)?;
+                    }
+                    Replay::MaterialLink(_, _) => {}
                     Replay::Members(path, previous) => {
                         let mut current: HashSet<_> = self.collection_items(target, &path)?.into_iter().collect();
                         for member in previous {

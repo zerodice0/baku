@@ -674,31 +674,30 @@ impl HostBindings {
     }
 }
 
-type CachedBindings = (Cow<'static, [String]>, ScriptOrigin, Arc<HostBindings>);
+type CachedBindings = (Cow<'static, [String]>, Arc<HostBindings>);
 
-thread_local! {
-    // Only Rust function descriptors are shared. Each run receives new JS objects,
-    // and each callback looks up its own Run instead of closing over session state.
-    static HOST_BINDINGS: std::cell::RefCell<Option<CachedBindings>> = const { std::cell::RefCell::new(None) };
-}
+// Rust descriptors carry no session state. Share one command inventory per
+// authority across threads; each VM still receives fresh JavaScript objects.
+static HOST_BINDINGS: [std::sync::Mutex<Option<CachedBindings>>; 2] =
+    [const { std::sync::Mutex::new(None) }; 2];
 
 fn host_bindings(commands: &Cow<'static, [String]>, origin: ScriptOrigin) -> Arc<HostBindings> {
-    HOST_BINDINGS.with_borrow_mut(|slot| {
-        if let Some((names, cached_origin, bindings)) = slot
-            && *cached_origin == origin
-            && (std::ptr::eq(names.as_ref(), commands.as_ref()) || names.as_ref() == commands.as_ref())
-        {
-            return Arc::clone(bindings);
-        }
-        // Omit commands that recurse, need a socket, or are not allowed for this origin.
-        let names = commands.iter().filter(|name| {
-            *name != "script.run" && *name != "program.run" && !name.starts_with("job.")
-                && origin.permits_command(name)
-        }).cloned().collect();
-        let bindings = Arc::new(HostBindings::new(names, origin.is_file_carried()));
-        *slot = Some((commands.clone(), origin, Arc::clone(&bindings)));
-        bindings
-    })
+    let file_carried = origin.is_file_carried();
+    let mut slot = HOST_BINDINGS[usize::from(file_carried)].lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some((names, bindings)) = slot.as_ref()
+        && (std::ptr::eq(names.as_ref(), commands.as_ref()) || names.as_ref() == commands.as_ref())
+    {
+        return Arc::clone(bindings);
+    }
+    // Omit commands that recurse, need a socket, or are not allowed for this origin.
+    let names = commands.iter().filter(|name| {
+        *name != "script.run" && *name != "program.run" && !name.starts_with("job.")
+            && origin.permits_command(name)
+    }).cloned().collect();
+    let bindings = Arc::new(HostBindings::new(names, file_carried));
+    *slot = Some((commands.clone(), Arc::clone(&bindings)));
+    bindings
 }
 
 /// A failed fs call as the Error the program catches.
@@ -930,7 +929,9 @@ pub(super) fn reclaim_idle_caches() {
         });
     }
     COMPILED_CACHE.with(|slot| drop(slot.take()));
-    HOST_BINDINGS.with(|slot| drop(slot.take()));
+    for slot in &HOST_BINDINGS {
+        drop(slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take());
+    }
 }
 
 impl WatchWorker {

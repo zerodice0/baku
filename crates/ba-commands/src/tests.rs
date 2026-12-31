@@ -278,8 +278,9 @@ mod script {
             light.location.x = 13;
             return x;
         "}));
+        // An evaluated transform read observes the edit without rebuilding the unrelated cube mesh.
         assert_eq!(value["result"], 12);
-        assert_eq!(count.load(Ordering::Relaxed), 3);
+        assert_eq!(count.load(Ordering::Relaxed), 2);
     }
 
     #[test]

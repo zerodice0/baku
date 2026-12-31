@@ -197,7 +197,8 @@ for (const [name, frame, cam] of [["s1", 1, "CamR"], ["s2", 11, "CamG"], ["s3", 
         fresh(&mut call, "mat_fresh").as_raw()
     );
 
-    // Editing an image file on disk re-renders every shot.
+    // Unacknowledged changes fail instead of reusing stale tiles. Reloading the
+    // changed image accepts its new contents and invalidates every shot.
     let tex = dir.join("texture.png");
     image::RgbImage::from_pixel(2, 2, image::Rgb([255, 0, 0]))
         .save(&tex)
@@ -212,10 +213,13 @@ for (const [name, frame, cam] of [["s1", 1, "CamR"], ["s2", 11, "CamG"], ["s3", 
     ok!("render.contact_sheet", sheet_args("tex", true));
     let tex_warm = ok!("render.contact_sheet", sheet_args("tex", true));
     assert_eq!(tex_warm["cache"]["tiles_reused"], 3, "{tex_warm}");
-    std::thread::sleep(std::time::Duration::from_millis(20));
     image::RgbImage::from_pixel(2, 2, image::Rgb([0, 255, 0]))
         .save(&tex)
         .unwrap();
+    let stale = call("render.contact_sheet", sheet_args("tex", true)).unwrap_err();
+    assert_eq!(stale.code, ba_protocol::ErrorCode::InvalidState);
+    assert!(stale.message.contains("image:texture.png"), "{stale:?}");
+    ok!("script.run", json!({"code": "D.images.get('texture.png').reload()"}));
     let tex_edit = ok!("render.contact_sheet", sheet_args("tex", true));
     assert_eq!(tex_edit["cache"]["tiles_rendered"], 3, "{tex_edit}");
 

@@ -3231,21 +3231,15 @@ impl<'a> Blend<'a> {
 
     fn owned_data_blocks(&self, owner: u64) -> impl Iterator<Item = &Block> {
         let ov = self.overlay.as_deref().filter(|ov| ov.structural);
-        let live = !ov.is_some_and(|ov| ov.deleted_ids.contains(&owner));
-        let base = live
-            .then(|| self.layout.index.get(&owner))
-            .flatten()
-            .filter(|_| !ov.is_some_and(|ov| ov.added_ids.contains_key(&owner)))
+        // A materialized library ID replaces its placeholder at the same address.
+        // The deletion hides only the base block, not the replacement or its DATA.
+        let base = self.layout.index.get(&owner)
+            .filter(|_| !ov.is_some_and(|ov| ov.deleted_ids.contains(&owner) || ov.added_ids.contains_key(&owner)))
             .map_or(&[][..], |&index| &self.layout.blocks[index + 1..]);
         let base = base.iter().take_while(|b| b.code == *b"DATA").filter(move |b| {
             !ov.is_some_and(|ov| ov.deleted_data.contains(&(owner, b.old)))
         });
-        let added = ov.into_iter().filter(move |_| live).flat_map(move |ov| {
-            ov.added_data_order.get(&owner).into_iter().flat_map(|slots| slots.iter()).filter_map(|&slot| {
-                ov.added.get(slot)?.as_ref().map(|entry| &entry.block)
-            })
-        });
-        base.chain(added)
+        base.chain(ov.into_iter().flat_map(move |ov| ov.data_blocks(owner)))
     }
 
     /// Address and revision of the original mesh arrays retained by this copy.

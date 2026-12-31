@@ -84,9 +84,15 @@ fn frustum_fast_paths_match_full_plane_clipping() -> Result<()> {
         ..Default::default()
     };
     let settings = Settings { width: 41, height: 23, preset: Preset::Wireframe, ..Default::default() };
-    let fast = super::render_clipped(&mesh, Camera::default(), settings, &[])?;
-    // The always-inside user plane forces full clipping without altering the polygon.
-    let full = super::render_clipped(&mesh, Camera::default(), settings, &[Vec4::W])?;
+    let (n, width, height) = pixels(settings.width, settings.height, settings.ssaa)?;
+    let render = |planes: &[Vec4]| {
+        let view = View::new(Camera::default(), width, height)?;
+        super::render_prepared(&mesh, view, settings, n, planes)
+    };
+    // Compare the two clipping paths in the same surface rasterizer. The generic
+    // preview entry point uses a separate tile rasterizer for an empty plane list.
+    let fast = render(&[])?;
+    let full = render(&[Vec4::W])?;
     assert!(full.depth.iter().any(|z| z.is_finite()));
     assert_eq!(fast, full);
     Ok(())

@@ -317,6 +317,15 @@ impl Bench {
 }
 
 #[test]
+fn script_prelude_binds_every_private_bytecode_dependency() {
+    let globals = super::modules::prelude_private_dependencies();
+    // Read the bindings in a regular script: typeof alone would hide missing globals.
+    let identifiers = globals.iter().map(String::as_str).collect::<Vec<_>>().join(",");
+    let mut bench = Bench::new();
+    assert_eq!(bench.result(&format!("return [{identifiers}].length;")), json!(globals.len()));
+}
+
+#[test]
 fn hair_particle_rna_matches_original_frame_and_key_values() {
     let mut bench = Bench::new();
     bench.result(r#"

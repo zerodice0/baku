@@ -553,7 +553,7 @@ fn decode(
         root.remove("extensionsRequired");
     }
     // `scene.nodes` is optional in glTF; gltf-json requires the array.
-    for scene in json["scenes"].as_array_mut().into_iter().flatten() {
+    for scene in json.get_mut("scenes").and_then(Value::as_array_mut).into_iter().flatten() {
         if let Some(scene) = scene.as_object_mut() {
             scene.entry("nodes").or_insert_with(|| json!([]));
         }
@@ -2987,7 +2987,10 @@ mod import_tests {
             let file = h.path("scene.glb");
             std::fs::write(&file, glb(interleaved)).unwrap();
             let lowers = bsg_lower_calls();
-            let receipt = h.ok("asset.import", json!({"path": file}));
+            let receipt = crate::HandlerRegistry::shared().dispatch(
+                "asset.import", &json!({"path": file}), &mut h.engine, &mut h.state,
+                &mut h.config, &h.specs,
+            ).unwrap();
             assert_eq!(receipt["datablocks"]["objects"], json!(["Second", "First"]));
             assert_eq!(bsg_lower_calls(), lowers);
             assert!(h.engine.has_deferred_eval());

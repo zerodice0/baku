@@ -1277,6 +1277,8 @@ mod tests {
         engine.set_ptr(scene, "camera", Some(camera)).unwrap();
         engine.set_vec(camera, "location", &[0., 0., 5.]).unwrap();
         engine.set_bool(scene, "render.use_motion_blur", true).unwrap();
+        // The stand-in draw below returns only a beauty image, not Cycles denoising passes.
+        engine.set_bool(scene, "cycles.use_denoising", false).unwrap();
         engine.set_bool(layer, "use_pass_vector", true).unwrap();
         let products = render(
             &mut engine, None, "CYCLES", [2, 2], Duration::from_secs(1), true, None, None,

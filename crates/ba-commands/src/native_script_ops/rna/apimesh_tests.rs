@@ -362,13 +362,16 @@ return [i.active_index,i.active.name,m.blend_method,m.surface_render_method];"#,
 }
 
 #[test]
-fn rna_persistence_disabled_socket_is_addressable_by_name() {
+fn rna_persistence_disabled_socket_is_only_addressable_by_index() {
     let actual = js(r#"
 const m=D.materials.new("Sockets");m.use_nodes=true;
-const s=m.node_tree.nodes["Principled BSDF"].inputs["Weight"];
-return [s.name,s.enabled,s.is_icon_visible,s.label,s.bl_label,s.rna_type.identifier,s.inferred_structure_type];
+const sockets=m.node_tree.nodes["Principled BSDF"].inputs;
+const index=Array.from(sockets).findIndex(s=>s.name==="Weight");
+if(index<0) throw Error("missing Weight socket");
+const s=sockets[index];
+return [sockets.get("Weight"),sockets["Weight"]===undefined,s.name,s.enabled,s.is_icon_visible,s.label,s.bl_label,s.rna_type.identifier,s.inferred_structure_type];
 "#);
-    assert_eq!(actual, json!(["Weight", false, false, "Weight", "Float", "NodeSocketFloat", "DYNAMIC"]));
+    assert_eq!(actual, json!([null, true, "Weight", false, false, "Weight", "Float", "NodeSocketFloat", "DYNAMIC"]));
 }
 
 #[test]

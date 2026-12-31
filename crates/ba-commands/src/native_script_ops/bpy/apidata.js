@@ -2229,12 +2229,9 @@ function __adKeyconfigs(){
         if(type!=="ENUM"&&type!=="BOOLEAN")continue;
         __member(prefs,key,()=>__host.apidata("keyconfig_preference",name,key),v=>__host.apidata("keyconfig_preference",name,key,v));
       }
-      __method(prefs,"draw",layout=>{
-        if(!legacy)return layout.__drawBlenderKeyConfig(prefs,__C.preferences.inputs);
-        layout.use_property_split=true;
-        layout.use_property_decorate=false;
-        layout.column().row().prop(prefs,"select_mouse",__kw({text:"Select with Mouse Button",expand:true}));
-      });
+      __method(prefs,"draw",layout=>legacy
+        ? layout.__drawLegacyBlenderKeyConfig(prefs)
+        : layout.__drawBlenderKeyConfig(prefs,__C.preferences.inputs));
       return prefs;
     });
     __member(c,"keymaps",()=>{

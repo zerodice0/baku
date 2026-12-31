@@ -20,7 +20,10 @@ pub fn resident_override_hierarchy(
     let mut dependents = HashMap::<usize, Vec<usize>>::new();
     if !standalone {
         for &owner in &owners {
-            if matches!(&file.blocks()[owner].code[..2], b"OB" | b"GR") {
+            // Keep existing local overrides of dependencies still reachable in the hierarchy.
+            // Not every editable dependency has a back-reference to an object or collection.
+            let block = &file.blocks()[owner];
+            if previous.contains_key(&block.old) || matches!(&block.code[..2], b"OB" | b"GR") {
                 selected.insert(owner);
             }
             local_id_references(&mut plan, owner, |_, _, target| {
@@ -75,7 +78,10 @@ pub fn resident_override_hierarchy(
 
 /// Compare payloads without copying them. DATA addresses are local to an ID;
 /// normalized ID references point to the matching override in the hierarchy.
-pub fn unchanged_override_members(file: &Blend<'_>, members: &HashMap<u64, u64>) -> Result<HashSet<u64>> {
+pub fn unchanged_override_members(
+    file: &Blend<'_>, members: &HashMap<u64, u64>,
+    local_scalar_ranges: impl Fn(crate::Value<'_>) -> Vec<std::ops::Range<usize>>,
+) -> Result<HashSet<u64>> {
     let mut equal = HashSet::new();
     let mut layouts = HashMap::new();
     let mut addresses = HashMap::new();
@@ -119,7 +125,8 @@ pub fn unchanged_override_members(file: &Blend<'_>, members: &HashMap<u64, u64>)
         if ["id.properties", "id.system_properties"].into_iter().any(|path| map(src.ptr(path), false) != dst.ptr(path)) {
             continue;
         }
-        let mut compare = |meta: BlockMeta, a: &[u8], b: &[u8], skip| -> Result<bool> {
+        let ranges = local_scalar_ranges(dst);
+        let mut compare = |meta: BlockMeta, a: &[u8], b: &[u8], skip, masked: &[std::ops::Range<usize>]| -> Result<bool> {
             let width = meta.len / meta.count.max(1);
             if width == 0 { return Ok(a == b); }
             let fields = match layouts.entry(meta.sdna) {
@@ -131,10 +138,23 @@ pub fn unchanged_override_members(file: &Blend<'_>, members: &HashMap<u64, u64>)
                 }
             };
             for (a, b) in a.chunks_exact(width).zip(b.chunks_exact(width)) {
+                let same = |start: usize, end: usize| {
+                    if a[start..end] == b[start..end] { return true; }
+                    let mut at = start;
+                    for range in masked {
+                        if range.start >= end { break; }
+                        if range.end <= at { continue; }
+                        if at < range.start && a[at..range.start] != b[at..range.start] {
+                            return false;
+                        }
+                        at = range.end.min(end);
+                    }
+                    a[at..end] == b[at..end]
+                };
                 let mut last = skip;
                 for p in fields.iter().filter(|p| p.offset >= skip) {
                     let end = p.offset + header.pointer_size;
-                    if a[last..p.offset] != b[last..p.offset] { return Ok(false); }
+                    if !same(last, p.offset) { return Ok(false); }
                     let from = read_ptr(&a[p.offset..end], header.pointer_size, header.endian);
                     let to = read_ptr(&b[p.offset..end], header.pointer_size, header.endian);
                     if !p.clear && map(from, p.global && !p.array) != to { return Ok(false); }
@@ -143,13 +163,13 @@ pub fn unchanged_override_members(file: &Blend<'_>, members: &HashMap<u64, u64>)
                     }
                     last = end;
                 }
-                if a[last..] != b[last..] { return Ok(false); }
+                if !same(last, width) { return Ok(false); }
             }
             Ok(true)
         };
-        if !compare(sm, src.bytes(), dst.bytes(), id.size)? { continue; }
+        if !compare(sm, src.bytes(), dst.bytes(), id.size, &ranges)? { continue; }
         for &(meta, a, b) in pairs.iter().filter(|(meta, _, _)| meta.sdna != 0) {
-            if !compare(meta, a, b, 0)? { compatible = false; break; }
+            if !compare(meta, a, b, 0, &[])? { compatible = false; break; }
         }
         if !compatible { continue; }
         for &(meta, a, b) in pairs.iter().filter(|(meta, _, _)| meta.sdna == 0) {

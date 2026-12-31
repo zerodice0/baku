@@ -305,6 +305,9 @@ mod tests {
         let tree = engine.node_tree(material)?.unwrap();
         let range = engine.create_node_at(tree, "ShaderNodeMapRange", "Range", [0., 0.])?;
         let noise = engine.create_node_at(tree, "ShaderNodeTexNoise", "Noise", [0., 0.])?;
+        for node in [range, noise] {
+            engine.populate_stock_node_sockets(tree, node)?;
+        }
         engine.set_json(range, "data_type", json!("FLOAT_VECTOR"))?;
         engine.set_json(range, "interpolation_type", json!("STEPPED"))?;
         engine.set_json(noise, "noise_dimensions", json!("1D"))?;

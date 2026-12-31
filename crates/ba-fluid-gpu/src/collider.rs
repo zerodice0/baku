@@ -252,6 +252,11 @@ pub(crate) mod packed {
 }
 
 impl TriangleMeshData {
+    /// Whether the oriented surface has a boundary after welding seams.
+    pub(crate) fn is_open(&self) -> bool {
+        !mesh_rim(&self.vertices, &self.triangles).is_empty()
+    }
+
     /// Strictly validates this mesh before it is uploaded or voxelized.
     ///
     /// Rejects: empty vertex/triangle lists, oversized meshes, non-finite or
@@ -507,7 +512,14 @@ impl ColliderShape {
                 radius,
                 half_height,
             } => sdf_cylinder(p, *center, *radius, *half_height),
-            Self::TriangleMesh(mesh) => mesh_sdf_point(mesh, p),
+            Self::TriangleMesh(mesh) => {
+                let (n, d) = mesh_sdf_point(mesh, p);
+                if d < 0.0 && mesh.is_open() {
+                    (scale(n, -1.0), -d)
+                } else {
+                    (n, d)
+                }
+            }
             Self::DeformingMesh(mesh) => {
                 let f0 = mesh.frames.first().map_or(0.0, |f| f64::from(f.frame));
                 let (n, d, _) = mesh.evaluate_sdf_and_velocity(p, f0, 1.0);
@@ -1121,7 +1133,7 @@ fn solid_angle(a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> f32 {
     if angle.is_finite() { angle } else { 0.0 }
 }
 
-/// Brute-force point query used by [`ColliderShape::evaluate_sdf`] for meshes.
+/// Brute-force distance with sign from the generalized winding number.
 fn mesh_sdf_point(mesh: &TriangleMeshData, p: [f32; 3]) -> ([f32; 3], f32) {
     let mut best_dist2 = f32::INFINITY;
     let mut best_point = p;
@@ -1160,8 +1172,7 @@ fn mesh_sdf_point(mesh: &TriangleMeshData, p: [f32; 3]) -> ([f32; 3], f32) {
     }
 
     let dist = best_dist2.sqrt();
-    let inside = winding / (4.0 * std::f32::consts::PI) > 0.5
-        && !deforming::mesh_is_open(&mesh.triangles);
+    let inside = winding / (4.0 * std::f32::consts::PI) > 0.5;
     if dist <= 1.0e-7 {
         let n = normalize_or(best_normal, [0.0, 1.0, 0.0]);
         return (n, if inside { -dist } else { dist });
@@ -1326,8 +1337,60 @@ pub(crate) fn mesh_bvh(vertices: &[[f32; 3]], triangles: &[[u32; 3]]) -> Vec<Nod
     nodes
 }
 
+/// Unpaired directed edges of the surface after welding coincident positions.
+fn mesh_rim(vertices: &[[f32; 3]], triangles: &[[u32; 3]]) -> Vec<(u32, u32, i32)> {
+    let mut first = std::collections::HashMap::new();
+    let welded: Vec<_> = vertices
+        .iter()
+        .zip(0u32..)
+        .map(|(v, i)| *first.entry(v.map(|x| (x + 0.0).to_bits())).or_insert(i))
+        .collect();
+    let mut edges = Vec::with_capacity(triangles.len() * 3);
+    for &[i, j, k] in triangles {
+        if [i, j, k].into_iter().any(|i| i as usize >= vertices.len()) {
+            continue;
+        }
+        let [a, b, c] = [i, j, k].map(|i| welded[i as usize]);
+        if a == b || b == c || c == a {
+            continue;
+        }
+        let [pa, pb, pc] = [a, b, c].map(|i| vertices[i as usize]);
+        let area = len(cross(sub(pb, pa), sub(pc, pa)));
+        let has_area = area.is_finite() && area > 0.0;
+        for (u, v) in [(a, b), (b, c), (c, a)] {
+            let (lo, hi, weight) = if u < v { (u, v, 1) } else { (v, u, -1) };
+            edges.push((lo, hi, weight, has_area));
+        }
+    }
+    edges.sort_unstable_by_key(|&(a, b, _, _)| (a, b));
+    let mut surface_has_rim = false;
+    let mut rim = Vec::new();
+    for run in edges.chunk_by(|a, b| (a.0, a.1) == (b.0, b.1)) {
+        let (i, j, _, _) = run[0];
+        let (mut weight, mut surface_weight) = (0, 0);
+        for &(_, _, sign, has_area) in run {
+            weight += sign;
+            if has_area {
+                surface_weight += sign;
+            }
+        }
+        if weight != 0 {
+            rim.push((i, j, weight));
+        }
+        surface_has_rim |= surface_weight != 0;
+    }
+    // A collinear face can stitch a split edge, but must not open a
+    // geometrically closed surface when attached to it as a loose sliver.
+    if !surface_has_rim {
+        rim.clear();
+    }
+    rim
+}
+
 /// Mark two-sided mesh descriptors in the GPU primitive flags.
 pub(crate) const OPEN_MESH_FLAG: u32 = 1 << 2;
+// The sign bit in the packed grid wall material marks stencil-expanded distances.
+const OPEN_WALL_MATERIAL_BIT: u32 = 1 << 31;
 
 /// Reuse the immutable tail of the primitive binding: drift already uses
 /// all eight portable storage slots. Each node is one 128-byte record.
@@ -1431,9 +1494,7 @@ impl MeshAccel {
 
         edge_entries.sort_by_key(|(key, _)| *key);
         let mut edges: Vec<(u64, [f32; 3])> = Vec::with_capacity(edge_entries.len());
-        let mut open = false;
         for run in edge_entries.chunk_by(|a, b| a.0 == b.0) {
-            open |= run.len() != 2;
             let (key, mut normal) = run[0];
             for &(_, n) in &run[1..] {
                 accumulate(&mut normal, n);
@@ -1442,6 +1503,7 @@ impl MeshAccel {
         }
 
         let centroid = mesh.area_weighted_centroid();
+        let open = mesh.is_open();
         Self {
             positions,
             indices,
@@ -2054,11 +2116,14 @@ pub fn voxelize_triangle_meshes_cpu(
             ang: collider.angular_velocity,
             pivot: accel.centroid,
         };
-        let wall_mat = pack_wall_material_cpu(
+        let mut wall_mat = pack_wall_material_cpu(
             collider.sticky,
             collider.adhesion_override,
             collider.friction_override,
         );
+        if accel.open {
+            wall_mat = f32::from_bits(wall_mat.to_bits() | OPEN_WALL_MATERIAL_BIT);
+        }
 
         // 1) This mesh's own narrow band.
         band.reset();

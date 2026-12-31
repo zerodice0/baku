@@ -95,7 +95,7 @@ pub enum Stamp {
 
 impl Stamp {
     /// The same content: size and hash (the time a tool may keep or change).
-    fn same(&self, other: &Stamp) -> bool {
+    pub(crate) fn same(&self, other: &Stamp) -> bool {
         match (self, other) {
             (Stamp::Absent, Stamp::Absent) | (Stamp::Directory, Stamp::Directory) => true,
             (
@@ -1123,7 +1123,7 @@ pub fn rebase_inputs(inputs: &mut crate::render_inputs::Inputs, changed: &[PathB
         .map(Path::to_path_buf)
         .collect();
     for input in affected {
-        inputs.loaded(&input);
+        inputs.restamp_restored(&input);
     }
 }
 /// The same file: both canonical when both exist, else the same absolute path.

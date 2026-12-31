@@ -3864,7 +3864,9 @@ mod tests {
             }
             Ok(())
         })?;
-        assert_eq!((counts.full_lowers, counts.mesh_lowers), (0, 0));
+        // Each new geometry needs one local cage read, reused by validation.
+        // Neither path constructs the render graph.
+        assert_eq!((counts.full_lowers, counts.mesh_lowers), (0, 100));
         let actual = engine.evaluated_mesh_named("Cube")?;
         let expected = NativeEngine::from_bytes(engine.exact_save())?.evaluated_mesh_named("Cube")?;
         assert_ne!(actual.positions, first.positions);

@@ -2013,6 +2013,9 @@ mod tests {
         let dot = engine.create_node_at(tree, "ShaderNodeVectorMath", "Dot", [0., 0.])?;
         let compare = engine.create_node_at(tree, "ShaderNodeMath", "Compare", [0., 0.])?;
         let emission = engine.create_node_at(tree, "ShaderNodeEmission", "Emit", [0., 0.])?;
+        for node in [dot, compare, emission] {
+            engine.populate_stock_node_sockets(tree, node)?;
+        }
         let output = engine.nodes(tree)?.iter().copied().find(|&node| {
             engine.value(node).unwrap().string("idname") == "ShaderNodeOutputMaterial"
         }).unwrap();

@@ -128,6 +128,11 @@ impl Compiled {
         self.0.source.line_offset
     }
 
+    /// Global bindings referenced by the program's bytecode.
+    pub fn global_identifiers(&self) -> impl Iterator<Item = &str> {
+        self.0.program.globals.iter().map(|&atom| self.0.atoms.text(atom))
+    }
+
     /// Approximate heap bytes retained by this compiled program (source text, bytecode
     /// prototypes, metadata, constants, and interned atoms), deduplicating shared `Arc`
     /// allocations against `seen_shared` using the same pointer keys as
@@ -213,6 +218,11 @@ impl CompiledModule {
     /// Whether this module's JavaScript source text was stripped via [`CompiledModule::to_bytes_stripped`].
     pub fn is_source_stripped(&self) -> bool {
         self.0.source.source_stripped
+    }
+
+    /// Global bindings referenced by the module's bytecode.
+    pub fn global_identifiers(&self) -> impl Iterator<Item = &str> {
+        self.0.program.globals.iter().map(|&atom| self.0.atoms.text(atom))
     }
 
     pub(crate) fn source_arc(&self) -> Arc<ModuleSource> {

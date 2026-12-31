@@ -263,7 +263,7 @@ fn read_object_location<'a>(
     Ok(value)
 }
 
-const OBJECT_GETTERS: u32 = u32::MAX;
+const WRAPPER_INTERNALS: u32 = u32::MAX;
 
 fn object_get<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'a>> {
     if args.get(1).as_bool() == Some(false) {
@@ -273,7 +273,7 @@ fn object_get<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'
             _ => 0,
         }) {
             Some(1) => {
-                if let Some(template) = cx.weak_object(OBJECT_GETTERS, 1) {
+                if let Some(template) = cx.weak_object(WRAPPER_INTERNALS, 1) {
                     let handle = cx.get(args.this(), "__h")?;
                     return read_object_location(cx, handle, -2, template);
                 }
@@ -285,7 +285,7 @@ fn object_get<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'
             _ => {}
         }
     }
-    let fallback = cx.weak_object(OBJECT_GETTERS, 0).ok_or_else(|| cx.error("missing Object RNA getter"))?;
+    let fallback = cx.weak_object(WRAPPER_INTERNALS, 0).ok_or_else(|| cx.error("missing Object RNA getter"))?;
     cx.call(fallback, args.this(), &[args.get(0), args.get(1)])
 }
 
@@ -1467,6 +1467,15 @@ fn items<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'a>> {
             }))
         };
         Ok(values)
+    })
+}
+
+fn id_keys<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'a>> {
+    step_vm(cx, |cx, run| {
+        let reference = run.refs.get_ref(vm_number(&args, 0)?)?;
+        let RnaRef::Ids(kind) = *reference else { return Ok(Val::undefined()); };
+        let names = RnaRef::map_ids(run.engine, kind, |_, value| cx.string(value.id_name()));
+        Ok(cx.array(&names))
     })
 }
 
@@ -3050,6 +3059,25 @@ fn cached_wrapper<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, V
     Ok(value)
 }
 
+fn wrap_rna<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'a>> {
+    let arg = args.get(0);
+    if let Some(handle) = arg.as_f64().filter(|&h| h >= 0.) {
+        let handle = if handle >= 2. * REF_TAG {
+            handle - 2. * REF_TAG
+        } else if handle >= REF_TAG {
+            handle - REF_TAG
+        } else {
+            handle
+        };
+        if let Some(value) = cx.weak_object(0, handle as u32) {
+            return Ok(value);
+        }
+    }
+    let make = cx.weak_object(WRAPPER_INTERNALS, 2)
+        .ok_or_else(|| cx.error("missing RNA wrapper factory"))?;
+    cx.call(make, Val::undefined(), &[arg])
+}
+
 fn typed_wrapper<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'a>> {
     let handle = vm_number(&args, 0).map_err(|error| cx.type_error(&error.message))?;
     wrap_typed(cx, handle, args.get(1))
@@ -3605,6 +3633,7 @@ pub(super) fn functions() -> HostValue {
         ("cvforeach", curves_foreach),
         ("hi", host_items),
         ("cached", cached_wrapper),
+        ("wrap", wrap_rna),
         ("typed", typed_wrapper),
         ("nextObject", next_object),
         ("cloneTemplate", clone_template),
@@ -3629,6 +3658,7 @@ pub(super) fn functions() -> HostValue {
         ("intProperty", int_property),
         ("plainFloat", plain_float_property),
         ("items", items),
+        ("idkeys", id_keys),
     ];
     let plain: &[(&str, Plain)] = &[
         ("opbegin", operator_begin),
@@ -3698,7 +3728,7 @@ pub(super) fn functions() -> HostValue {
             // `new Vector(...)` makes one as `Vector(...)` does.
             let function = match name {
                 // Scalar accessors publish their pending edits when switching targets.
-                "hi" | "cached" | "typed" | "nextObject" | "cloneTemplate" | "Vector" | "global" | "gget" | "gset" | "meshFloatValue" | "vco"
+                "hi" | "cached" | "wrap" | "typed" | "nextObject" | "cloneTemplate" | "Vector" | "global" | "gget" | "gset" | "meshFloatValue" | "vco"
                 | "intProperty" | "plainFloat" | "obloc" | "obtype" | "obget" | "locx" | "locy" | "locz" => host::pure_direct(f),
                 _ => host::direct(f),
             };
