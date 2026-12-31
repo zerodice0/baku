@@ -16,14 +16,12 @@ fn shade(mut n: Vec3, s: &Settings) -> [u8; 4] {
 }
 
 pub(super) struct Triangle {
-    pub(super) min: [usize; 2],
-    pub(super) max: [usize; 2],
+    min: [usize; 2],
+    max: [usize; 2],
     pub(super) dx: Vec3,
     pub(super) dy: Vec3,
     pub(super) base: Vec3,
     pub(super) depth: Vec3,
-    threshold: Vec3,
-    flat: [u8; 4],
     pub(super) normals: [Vec3; 3],
     pub(super) smooth: bool,
     pub(super) material: u32,
@@ -33,9 +31,7 @@ impl Triangle {
         p: [Vec2; 3],
         z: [f32; 3],
         n: [Vec3; 3],
-        wire: [bool; 3],
         smooth: bool,
-        s: &Settings,
         material: u32,
     ) -> Option<Self> {
         let area = (p[1] - p[0]).perp_dot(p[2] - p[0]);
@@ -49,27 +45,27 @@ impl Triangle {
         let dy = Vec3::from_array(grad.map(|g| g.y));
         let base =
             Vec3::from_array([0, 1, 2].map(|i| grad[i].dot(Vec2::splat(0.5) - p[(i + 1) % 3])));
+        Some(Self { min, max, dx, dy, base, depth: Vec3::from_array(z), normals: n, smooth, material })
+    }
+
+    pub(super) fn bounds(&self) -> ([usize; 2], [usize; 2]) {
+        (self.min, self.max)
+    }
+}
+
+pub(super) struct Shade {
+    threshold: Vec3,
+    flat: [u8; 4],
+}
+
+impl Shade {
+    pub(super) fn new(tri: &Triangle, wire: [bool; 3], s: &Settings) -> Self {
         let width = if s.ssaa { 2.5 } else { 1.25 };
         let threshold = Vec3::from_array([0, 1, 2].map(|i| {
-            if wire[i] {
-                grad[i].length() * width
-            } else {
-                -1.
-            }
+            if wire[i] { Vec2::new(tri.dx[i], tri.dy[i]).length() * width } else { -1. }
         }));
-        Some(Self {
-            min,
-            max,
-            dx,
-            dy,
-            base,
-            depth: Vec3::from_array(z),
-            threshold,
-            flat: shade(n[0], s),
-            normals: n,
-            smooth,
-            material,
-        })
+        let flat = if tri.smooth { [0; 4] } else { shade(tri.normals[0], s) };
+        Self { threshold, flat }
     }
 }
 
@@ -81,16 +77,17 @@ struct Band<'a> {
 }
 
 impl Band<'_> {
-    fn paint(&mut self, triangles: &[Triangle], s: &Settings) {
+    fn paint(&mut self, triangles: &[Triangle], shades: &[Shade], s: &Settings) {
         self.z.fill(f32::NEG_INFINITY);
         let [r, g, b] = s.ink;
         let ink = [r, g, b, 255];
-        for t in triangles {
-            let end = t.max[1].min(self.y + self.z.len() / self.width);
-            for y in t.min[1].max(self.y)..end {
+        for (t, style) in triangles.iter().zip(shades) {
+            let (min, max) = t.bounds();
+            let end = max[1].min(self.y + self.z.len() / self.width);
+            for y in min[1].max(self.y)..end {
                 let row = (y - self.y) * self.width;
                 let start = t.base + t.dy * y as f32;
-                for x in t.min[0]..t.max[0].min(self.width) {
+                for x in min[0]..max[0].min(self.width) {
                     let bary = start + t.dx * x as f32;
                     if bary.min_element() < -0.000001 {
                         continue;
@@ -101,14 +98,14 @@ impl Band<'_> {
                         continue;
                     }
                     self.z[i] = d;
-                    self.rgba[i] = if s.preset == Preset::Wireframe && bary.cmplt(t.threshold).any()
+                    self.rgba[i] = if s.preset == Preset::Wireframe && bary.cmplt(style.threshold).any()
                     {
                         ink
                     } else if t.smooth {
                         let [a, b, c] = t.normals;
                         shade(a * bary.x + b * bary.y + c * bary.z, s)
                     } else {
-                        t.flat
+                        style.flat
                     };
                 }
             }
@@ -116,7 +113,7 @@ impl Band<'_> {
     }
 }
 pub(super) fn band(
-    tris: &[Triangle],
+    tris: (&[Triangle], &[Shade]),
     s: &Settings,
     perspective: bool,
     y: usize,
@@ -139,7 +136,7 @@ pub(super) fn band(
             rgba: color,
             z: depth,
         }
-        .paint(tris, s);
+        .paint(tris.0, tris.1, s);
         depth.iter_mut().for_each(|d| *d = axial(*d));
         return;
     }
@@ -152,7 +149,7 @@ pub(super) fn band(
         rgba: &mut samples,
         z: &mut z,
     }
-    .paint(tris, s);
+    .paint(tris.0, tris.1, s);
     for (i, p) in color.iter_mut().enumerate() {
         let k = (i / s.width) * 2 * w + (i % s.width) * 2;
         let ids = [k, k + 1, k + w, k + w + 1];

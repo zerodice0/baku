@@ -495,7 +495,7 @@ fn obj_payload_bytes(
             gen_state_bytes(g, seen_shared)
         }
         Kind::ListIter { items, .. } => arc_slice_bytes(items, seen_shared, false),
-        Kind::HostItems(hooks) => {
+        Kind::HostItems(hooks, _) => {
             if Arc::strong_count(hooks) == 1 || seen_shared.insert(arc_addr(hooks)) {
                 arc_overhead().saturating_add(size_of::<[Value; 3]>())
             } else {

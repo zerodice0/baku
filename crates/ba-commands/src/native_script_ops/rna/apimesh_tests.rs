@@ -587,16 +587,23 @@ const object = D.objects.get("Cube");
 C.evaluated_depsgraph_get();
 object.data.vertices[0].co.z = 0.125;
 const graph = C.evaluated_depsgraph_get();
-const mesh = object.evaluated_get(graph).data;
+const evaluated = object.evaluated_get(graph);
+const mesh = evaluated.data;
+const polygons = mesh.polygons;
+const counts = [polygons.length, mesh.vertices.length];
 const vertex = mesh.vertices[0];
-const same = object.evaluated_get(C.evaluated_depsgraph_get()).data === mesh;
+const again = object.evaluated_get(C.evaluated_depsgraph_get());
+const same = [again === evaluated, again.data === mesh, again.data.polygons === polygons,
+  polygons.length === counts[0], Object.keys(evaluated).length];
 const originalZ = vertex.co.z;
 object.data.vertices[0].co.z = 0.25;
 C.view_layer.update();
 const next = object.evaluated_get(graph).data;
-return [same, next !== mesh, next.vertices.length, originalZ, next.vertices[0].co.z];
+let removed;
+try { void polygons.length; } catch (error) { removed = error.code; }
+return [same, counts, next !== mesh, next.vertices.length, originalZ, next.vertices[0].co.z, removed];
 "#);
-    assert_eq!(actual, json!([true, true, 8, 0.125, 0.25]));
+    assert_eq!(actual, json!([[true, true, true, true, 0], [6, 8], true, 8, 0.125, 0.25, "RNA_REMOVED"]));
 }
 
 #[test]

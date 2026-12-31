@@ -43,22 +43,21 @@ impl Block {
     /// header and no payload; the cold parser reports the same field-specific errors.
     #[inline]
     pub(crate) fn scan(bytes: &[u8], offset: usize) -> Option<Self> {
-        let head = bytes.get(offset..)?.first_chunk::<32>()?;
+        let (head, payload) = bytes.get(offset..)?.split_first_chunk::<32>()?;
         let [prefix, old, len, count] = *head.as_chunks::<8>().0.first_chunk::<4>().unwrap();
         let [code, sdna] = *prefix.as_chunks::<4>().0.first_chunk::<2>().unwrap();
         let sdna = u32::from_le_bytes(sdna);
         let len = u64::from_le_bytes(len);
         let count = u64::from_le_bytes(count);
-        let start = offset + head.len();
         if sdna > i32::MAX as u32
             || (len | count) > (i64::MAX as u64).min(usize::MAX as u64)
-            || len as usize > bytes.len() - start
+            || len as usize > payload.len()
         {
             return None;
         }
         Some(Self {
             code, old: u64::from_le_bytes(old), sdna: sdna as usize,
-            count: count as usize, len: len as usize, start,
+            count: count as usize, len: len as usize, start: offset + head.len(),
         })
     }
 

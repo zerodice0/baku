@@ -345,6 +345,30 @@ fn hair_particle_rna_matches_original_frame_and_key_values() {
     assert_eq!(value, json!([3, [0.7644227743148804,0.8473173379898071,1.399999976158142], 6,
         [0.7644227743148804,0.8473173379898071,1.0800000429153442], [0,0,0.08000000566244125],
         20,0.800000011920929,true,"DEAD"]));
+    let bulk = bench.result(r#"
+        const o=D.objects.get('Cube');
+        const rows=o.evaluated_get(C.evaluated_depsgraph_get()).particle_systems[0].particles;
+        const positions=new Float32Array(rows.length*3);
+        rows.foreach_get('location', positions);
+        function same(a,b) { return a.length === b.length && a.every((v,i) => Object.is(v,b[i])); }
+        const snapshot=rows.map(p=>p.location.toArray()).flat();
+        // Read a late strand before its predecessors; offsets and wrapper identity
+        // must be independent of the order in which the caller reads the snapshot.
+        const last=rows.at(-1), strand=last.hair_keys, key=strand[1];
+        const coords=new Array(strand.length*3);
+        strand.foreach_get('co', coords);
+        const times=new Float32Array(strand.length);
+        strand.foreach_get('time', times);
+        return [
+            same(snapshot,positions),
+            same([...strand].map(k=>k.co.toArray()).flat(),coords),
+            same(strand.map(k=>k.time),times),
+            last===rows[2] && strand!==last.hair_keys && key===last.hair_keys[1],
+            rows[0].hair_keys[0]!==strand[0] && rows[0].hair_keys[0].co.x!==strand[0].co.x,
+            Array.isArray(rows) && Array.isArray(strand) && !Object.isFrozen(strand) && !Object.isFrozen(rows),
+        ];
+    "#);
+    assert_eq!(bulk, json!([true, true, true, true, true, true]));
 }
 
 #[test]
@@ -2095,7 +2119,7 @@ fn the_budget_and_a_cancel_stop_a_run_and_roll_it_back() {
     assert_eq!(details["timeout_from"], "timeout_ms");
     assert_eq!(details["rolled_back"], true);
     assert_eq!(bench.engine.exact_save(), before);
-    // A synchronous host call cannot be suspended: the next one ends the run.
+    // The watchdog must also stop a loop that repeatedly makes synchronous host calls.
     let error = bench
         .request(json!({"timeout_ms": 200, "code": "const ob = D.objects.get('Cube'); while (true) { ob.location.x; }"}))
         .unwrap_err();

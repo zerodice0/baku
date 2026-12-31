@@ -2344,7 +2344,7 @@ pub enum Kind {
     /// `computed` is `false` for a static name (`ob.k`) and `true` for a bracket key (`ob['k']`, `ob[expr]`,
     /// `ob[0]`). Made only by [`HostCtx::host_items`](crate::HostCtx::host_items) and its sibling
     /// [`HostCtx::host_items_with_delete`](crate::HostCtx::host_items_with_delete).
-    HostItems(Arc<[Value; 3]>),
+    HostItems(Arc<[Value; 3]>, Slot),
     /// Shared state of a promise's resolve/reject pair: the promise, and whether either already ran.
     Resolvers {
         promise: Id,
@@ -2712,7 +2712,7 @@ impl Obj {
                 pos: *pos,
             },
             Kind::Namespace(n) => Kind::Namespace(*n),
-            Kind::HostItems(hooks) => Kind::HostItems(hooks.clone()),
+            Kind::HostItems(hooks, state) => Kind::HostItems(hooks.clone(), *state),
             Kind::Resolvers { promise, done } => Kind::Resolvers {
                 promise: *promise,
                 done: *done,

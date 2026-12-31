@@ -35,6 +35,25 @@ impl Source {
         Ok(None)
     }
 
+    /// Compressed inputs must be read into the decoder, not cloned and mapped.
+    pub(crate) fn clone_raw_blend(file: &mut File, path: &Path) -> io::Result<Option<Self>> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            use std::io::{Read, Seek};
+            if file.metadata()?.len() >= MAP_MIN {
+                let mut magic = [0; 7];
+                let raw = file.read_exact(&mut magic).is_ok() && magic == *b"BLENDER";
+                file.rewind()?;
+                if raw {
+                    return Self::clone_of(file, path);
+                }
+            }
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let _ = (file, path);
+        Ok(None)
+    }
+
     /// [`Self::open`] for a file already open at `path`, so that what was checked on
     /// `original` is what gets mapped.
     #[cfg(target_os = "linux")]
@@ -211,6 +230,22 @@ impl std::ops::Deref for Source {
     }
 }
 
+/// Release clean mapping entries faulted in by the header and dependency
+/// scans. The private file and its kernel cache remain available on demand.
+pub fn discard_open_pages(document: &Blend<'_>) {
+    #[cfg(not(target_os = "linux"))]
+    let _ = document;
+    #[cfg(target_os = "linux")]
+    if let Some(source) = document.mapping()
+        .and_then(|mapped| (mapped.as_ref() as &dyn Any).downcast_ref::<Source>())
+        .filter(|source| source.len >= 64 << 20)
+    {
+        // SAFETY: this read-only MAP_SHARED mapping covers an unlinked,
+        // immutable clone. Linux drops its PTEs, not the backing file bytes.
+        let _ = unsafe { source.map.unchecked_advise(memmap2::UncheckedAdvice::DontNeed) };
+    }
+}
+
 /// Smaller slices cost less to write than to splice.
 #[cfg(target_os = "linux")]
 const SPLICE_MIN: usize = 64 << 10;
@@ -218,7 +253,7 @@ const SPLICE_MIN: usize = 64 << 10;
 /// Writes to a file. Slices of the document's mapped source are copied by the kernel, which
 /// shares their extents where it can, so unchanged ranges are never faulted into this process.
 pub struct SpliceFile<'a> {
-    file: &'a mut File,
+    file: BufWriter<&'a mut File>,
     #[cfg_attr(not(target_os = "linux"), expect(dead_code))]
     source: Option<Arc<Source>>,
 }
@@ -235,7 +270,13 @@ impl<'a> SpliceFile<'a> {
             let mapping: Arc<dyn Any + Send + Sync> = mapping.clone();
             mapping.downcast::<Source>().ok()
         });
-        Self { file, source }
+        // Coalesce scalar writes (including the compressed and linked writers).
+        // Raw batches use writev below and keep their payload slices in place.
+        #[cfg(target_os = "linux")]
+        let capacity = SPLICE_MIN;
+        #[cfg(not(target_os = "linux"))]
+        let capacity = 128 * 1024;
+        Self { file: BufWriter::with_capacity(capacity, file), source }
     }
 }
 
@@ -277,10 +318,30 @@ impl Write for SpliceFile<'_> {
             && let Some(source) = &self.source
             && let Some(offset) = source.offset_of(data)
         {
-            splice(self.file, source, offset, data)?;
+            self.file.flush()?;
+            splice(self.file.get_mut(), source, offset, data)?;
             return Ok(data.len());
         }
         self.file.write(data)
+    }
+
+    fn write_vectored(&mut self, slices: &[io::IoSlice<'_>]) -> io::Result<usize> {
+        self.file.flush()?;
+        #[cfg(target_os = "linux")]
+        if let Some(source) = &self.source {
+            // Never pass an extent to writev that a scalar write would share.
+            let start = slices.iter().take_while(|slice| slice.is_empty()).count();
+            for (index, data) in slices[start..].iter().enumerate() {
+                if data.len() >= SPLICE_MIN && let Some(offset) = source.offset_of(data) {
+                    if index == 0 {
+                        splice(self.file.get_mut(), source, offset, data)?;
+                        return Ok(data.len());
+                    }
+                    return self.file.get_mut().write_vectored(&slices[start..start + index]);
+                }
+            }
+        }
+        self.file.get_mut().write_vectored(slices)
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -359,7 +420,7 @@ pub fn replace_file<E: From<io::Error>>(
     path: &Path,
     document: &Blend<'_>,
     versions: u32,
-    write: impl FnOnce(&mut BufWriter<SpliceFile<'_>>) -> Result<(), E>,
+    write: impl FnOnce(&mut SpliceFile<'_>) -> Result<(), E>,
 ) -> Result<u64, E> {
     let folder = path
         .parent()
@@ -370,15 +431,7 @@ pub fn replace_file<E: From<io::Error>>(
     #[cfg(unix)]
     builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o666));
     let mut pending = builder.tempfile_in(folder)?;
-    // Structural overlays emit many small headers and medium payloads.
-    // Combine them rather than writing each mesh array separately.
-    // Match the splice threshold so BufWriter never copies a range that
-    // SpliceFile would otherwise hand directly to the kernel.
-    #[cfg(target_os = "linux")]
-    let capacity = SPLICE_MIN;
-    #[cfg(not(target_os = "linux"))]
-    let capacity = 128 * 1024;
-    let mut out = BufWriter::with_capacity(capacity, SpliceFile::new(pending.as_file_mut(), document));
+    let mut out = SpliceFile::new(pending.as_file_mut(), document);
     write(&mut out)?;
     out.flush()?;
     drop(out);

@@ -1,4 +1,26 @@
 /* The evaluated particle collection is a frame snapshot, not authored SDNA. */
+const __PARTICLE_FOREACH = new WeakMap();
+function __particleForeach(rows, copy) {
+  __PARTICLE_FOREACH.set(rows, copy);
+  __method(rows, "foreach_get", copy);
+}
+function __particleColumn(buffer, attr, count, data, start, stride, width, boolean = false) {
+  if (!Array.isArray(buffer) && (!ArrayBuffer.isView(buffer) || typeof buffer.length !== "number")) {
+    throw __err(TypeError, "collection column requires an array or typed array", "RNA_TYPE");
+  }
+  const length = count * width;
+  if (buffer.length !== length) throw __err(RangeError, "collection column buffer must have length " + length, "RNA_RANGE");
+  let offset = 0;
+  for (let i = 0; i < count; ++i, start += stride) {
+    for (let j = 0; j < width; ++j) {
+      const v = data[start + j];
+      if (typeof v !== "boolean" && !Number.isFinite(v)) {
+        throw __err(TypeError, "unsupported collection column '" + attr + "'", "RNA_TYPE");
+      }
+      buffer[offset++] = boolean ? !!v : v;
+    }
+  }
+}
 function __particleMembers(p, type) {
   if (type === "ParticleSettingsTextureSlot") {
     __member(p, "name", function () { return this.texture?.name ?? ""; });
@@ -49,15 +71,27 @@ function __particleMembers(p, type) {
         __adRna(hair, "ParticleHairKey");
         return Object.freeze(hair);
       };
-      const make = (p, index, keys) => {
+      const make = (p, index, readKeys) => {
         const particle = {
           ...p, location: __Vector(p.location), velocity: __Vector(p.velocity),
           angular_velocity: __Vector(p.angular_velocity), rotation: __Quaternion(p.rotation),
           prev_location: __Vector(p.prev_location), prev_velocity: __Vector(p.prev_velocity),
           prev_angular_velocity: __Vector(p.prev_angular_velocity), prev_rotation: __Quaternion(p.prev_rotation),
           particle_keys: Object.freeze([]),
-          hair_keys: keys ?? Object.freeze([]),
+          hair_keys: readKeys === undefined ? Object.freeze([]) : undefined,
         };
+        if (readKeys !== undefined) {
+          let keys;
+          Object.defineProperty(particle, "hair_keys", {
+            enumerable: true, get() {
+              if (keys === undefined) {
+                keys = readKeys();
+                readKeys = undefined;
+              }
+              return keys;
+            },
+          });
+        }
         __adRna(particle, "Particle");
         __member(particle, "__particle_index", () => index);
         __method(particle, "uv_on_emitter", function (modifier) {
@@ -74,23 +108,53 @@ function __particleMembers(p, type) {
         const xyz = (words, at) => [finite(words[at]), finite(words[at + 1]), finite(words[at + 2])];
         const birth = finite(parents[0]), death = finite(parents[1]), lifetime = finite(parents[2]);
         const zero = [0, 0, 0], identity = [1, 0, 0, 0], prev_rotation = [0, 0, 0, 0];
+        const makeKeys = (first, end) => {
+          const rows = new Array(end - first);
+          for (let i = first; i < end; ++i) {
+            const k = 8 * i;
+            rows[i - first] = makeHairKey(xyz(keys, k), xyz(keys, k + 3), finite(keys[k + 6]), finite(keys[k + 7]));
+          }
+          __particleForeach(rows, function (attr, buffer) {
+            const spec = attr === "co" ? [0, 3] : attr === "co_local" ? [3, 3]
+              : attr === "time" ? [6, 1] : attr === "weight" ? [7, 1] : null;
+            if (spec === null) return __collection_column(rows, attr, buffer, false);
+            __particleColumn(buffer, attr, rows.length, keys, first * 8 + spec[0], 8, spec[1]);
+          });
+          return Object.freeze(rows);
+        };
         const rows = [];
-        let key = 0;
+        let first = 0;
         for (let at = 3; at < parents.length; at += 7) {
           const n = parents[at + 5] + 65536 * parents[at + 6];
-          const hair_keys = [];
-          for (let k = 0; k < n; ++k, key += 8) {
-            hair_keys.push(makeHairKey(xyz(keys, key), xyz(keys, key + 3), finite(keys[key + 6]), finite(keys[key + 7])));
-          }
+          const begin = first, end = begin + Math.max(n, 0);
           const particle = {
             alive_state: "DEAD", angular_velocity: zero, birth_time: birth, die_time: death,
-            ...(n >= 0 ? {hair_keys} : {}), is_exist: true, is_visible: !!parents[at + 4],
-            lifetime, location: xyz(parents, at), particle_keys: [], prev_angular_velocity: zero,
+            ...(n >= 0 ? {hair_keys: undefined} : {}), is_exist: true, is_visible: !!parents[at + 4],
+            lifetime, location: xyz(parents, at), particle_keys: undefined, prev_angular_velocity: zero,
             prev_location: zero, prev_rotation, prev_velocity: zero, rotation: identity,
             size: finite(parents[at + 3]), velocity: zero,
           };
-          rows.push(make(particle, rows.length, Object.freeze(hair_keys)));
+          rows.push(make(particle, rows.length, () => makeKeys(begin, end)));
+          first = end;
         }
+        __particleForeach(rows, function (attr, buffer) {
+          const copy = (data, start, stride, width, boolean) =>
+            __particleColumn(buffer, attr, rows.length, data, start, stride, width, boolean);
+          switch (attr) {
+            case "location": return copy(parents, 3, 7, 3);
+            case "size": return copy(parents, 6, 7, 1);
+            case "birth_time": return copy(parents, 0, 0, 1);
+            case "die_time": return copy(parents, 1, 0, 1);
+            case "lifetime": return copy(parents, 2, 0, 1);
+            case "velocity": case "angular_velocity": case "prev_velocity":
+            case "prev_angular_velocity": case "prev_location": return copy(zero, 0, 0, 3);
+            case "rotation": return copy(identity, 0, 0, 4);
+            case "prev_rotation": return copy(prev_rotation, 0, 0, 4);
+            case "is_visible": return copy(parents, 7, 7, 1, true);
+            case "is_exist": return copy([true], 0, 0, 1);
+            default: return __collection_column(rows, attr, buffer, false);
+          }
+        });
         return Object.freeze(rows);
       }
       if (!(data instanceof Float32Array)) return Object.freeze(data.particles.map((p, i) => make(p, i)));

@@ -631,18 +631,18 @@ impl Blend<'_> {
     /// Check raw, ordinary mesh columns without decoding any vertex-sized arrays.
     /// A rejected mesh must still take the regular reader to diagnose its error.
     pub fn plain_mesh_columns_valid(&self) -> bool {
-        self.ids("ME").all(|mesh| mesh.ptr("key") == 0 && self.validated_mesh_counts(mesh).is_some())
+        self.ids("ME").all(|mesh| mesh.ptr("key") == 0
+            && raw_mesh_counts(mesh).is_some_and(|counts| {
+                validate_mesh_columns(self, mesh, counts, true).is_ok_and(|proof| proof.is_some())
+            }))
     }
 
-    /// The counts of a validated ordinary mesh, without allocating columns.
-    pub fn validated_mesh_counts(&self, mesh: Value<'_>) -> Option<[usize; 4]> {
-        let counts = [
-            optional_count(mesh, "verts_num", "totvert").ok()??,
-            optional_count(mesh, "edges_num", "totedge").ok()??,
-            optional_count(mesh, "faces_num", "totpoly").ok()??,
-            optional_count(mesh, "corners_num", "totloop").ok()??,
-        ];
-        plain_mesh_columns_valid(self, mesh, counts).ok()?.then_some(counts)
+    /// Validate the packed cage without allocating columns or deriving normals.
+    /// An uncertain or malformed cage must go through the normal reader, which
+    /// owns error precedence and diagnostics.
+    pub fn validated_mesh_counts(&self, mesh: Value<'_>) -> Option<([usize; 4], bool)> {
+        let counts = raw_mesh_counts(mesh)?;
+        Some((counts, validate_mesh_columns(self, mesh, counts, false).ok()??))
     }
 
     /// Extract every mesh ID in file order. A malformed mesh yields one
@@ -2437,12 +2437,23 @@ fn has_distinct_face(column: &[u8], offsets: &[[u8; 4]]) -> bool {
     })
 }
 
-fn plain_mesh_columns_valid(blend: &Blend<'_>, mesh: Value<'_>, [verts, edges, faces, corners]: [usize; 4]) -> Result<bool> {
+fn raw_mesh_counts(mesh: Value<'_>) -> Option<[usize; 4]> {
+    Some([
+        optional_count(mesh, "verts_num", "totvert").ok()??,
+        optional_count(mesh, "edges_num", "totedge").ok()??,
+        optional_count(mesh, "faces_num", "totpoly").ok()??,
+        optional_count(mesh, "corners_num", "totloop").ok()??,
+    ])
+}
+
+fn validate_mesh_columns(
+    blend: &Blend<'_>, mesh: Value<'_>, [verts, edges, faces, corners]: [usize; 4], render: bool,
+) -> Result<Option<bool>> {
     if verts > i32::MAX as usize || faces > corners / 3
         || corners - 2 * faces > i32::MAX as usize / 3
         || !plain_weights_valid(blend, mesh, verts)?
     {
-        return Ok(false);
+        return Ok(None);
     }
 
     const POSITION: u8 = 1 << 0;
@@ -2456,6 +2467,7 @@ fn plain_mesh_columns_valid(blend: &Blend<'_>, mesh: Value<'_>, [verts, edges, f
     let mut found = 0;
     let mut face_shading = (false, false);
     let mut sharp_edges = false;
+    let mut custom_normals = false;
     let mut corner_vertices: &[u8] = &[];
     if !visit_storage_attrs(mesh, |attr| {
         let (flag, rows) = match (attr.name, attr.domain, attr.data_type) {
@@ -2467,6 +2479,18 @@ fn plain_mesh_columns_valid(blend: &Blend<'_>, mesh: Value<'_>, [verts, edges, f
             ("sharp_edge", 1, DT_BOOL) => (SHARP_EDGE, edges),
             (_, 3, DT_FLOAT2) => (UV, corners),
             ("material_index", 2, DT_INT32) => (MATERIAL_INDEX, faces),
+            ("custom_normal", domain @ 0..=3, DT_FLOAT3 | DT_INT16_2D) if !render => {
+                custom_normals = true;
+                return attr.len(Some([verts, edges, faces, corners][domain as usize])).is_ok();
+            }
+            ("crease_edge", 1, DT_FLOAT) if !render => return attr.len(Some(edges)).is_ok(),
+            ("crease_vert", 0, DT_FLOAT) | ("velocity", 0, DT_FLOAT3) if !render => {
+                return attr.len(Some(verts)).is_ok();
+            }
+            (_, domain, DT_FLOAT2 | DT_COLOR_BYTE | DT_COLOR_FLOAT) if !render => {
+                let rows = domain_count(MeshDomain::from_attr(domain), verts, edges, faces, corners);
+                return attr.len(rows).is_ok();
+            }
             (".select_vert" | ".hide_vert", 0, DT_BOOL) => return attr.len(Some(verts)).is_ok(),
             (".select_edge" | ".hide_edge" | ".uv_seam", 1, DT_BOOL) => return attr.len(Some(edges)).is_ok(),
             (".select_poly" | ".hide_poly" | ".uv_select_face", 2, DT_BOOL) => return attr.len(Some(faces)).is_ok(),
@@ -2474,7 +2498,10 @@ fn plain_mesh_columns_valid(blend: &Blend<'_>, mesh: Value<'_>, [verts, edges, f
             (_, domain @ 0..=3, DT_COLOR_BYTE | DT_COLOR_FLOAT) => {
                 return attr.len(Some([verts, edges, faces, corners][domain as usize])).is_ok();
             }
-            _ => return false,
+            ("custom_normal", _, _) if !render => return false,
+            // Other attribute records have already passed the storage checks
+            // above this visitor. The cage reader does not decode their values.
+            _ => return !render,
         };
         if (flag != UV && found & flag != 0) || attr.len(Some(rows)).is_err() {
             return false;
@@ -2482,41 +2509,41 @@ fn plain_mesh_columns_valid(blend: &Blend<'_>, mesh: Value<'_>, [verts, edges, f
         found |= flag;
         let words = || &attr.bytes[..attr.count * attr.stride];
         match flag {
-            POSITION => all_words(words(), |word| safe_local_position(f32::from_bits(word))),
+            POSITION => !render || all_words(words(), |word| safe_local_position(f32::from_bits(word))),
             EDGE_VERTS | CORNER_VERT | CORNER_EDGE => {
-                if flag == CORNER_VERT {
+                if flag == CORNER_VERT && render {
                     corner_vertices = words();
                 }
                 let bound = if flag == CORNER_EDGE { edges } else { verts };
                 all_words(words(), |index| (index as usize) < bound)
             }
-            SHARP_FACE => {
+            SHARP_FACE if render => {
                 let data = &attr.bytes[..attr.count];
                 face_shading = (data.contains(&0), data.iter().any(|&value| value != 0));
                 true
             }
-            SHARP_EDGE => {
+            SHARP_EDGE if render => {
                 sharp_edges = attr.bytes[..attr.count].iter().any(|&value| value != 0);
                 true
             }
-            UV => all_words(words(), |word| f32::from_bits(word).is_finite()),
+            UV if render => all_words(words(), |word| f32::from_bits(word).is_finite()),
             _ => true,
         }
     })? {
-        return Ok(false);
+        return Ok(None);
     }
     let (smooth, flat) = face_shading;
-    if (smooth || found & SHARP_FACE == 0) && (flat || sharp_edges) {
-        return Ok(false);
+    if render && (smooth || found & SHARP_FACE == 0) && (flat || sharp_edges) {
+        return Ok(None);
     }
     let corner_flags = CORNER_VERT | CORNER_EDGE;
     if (verts != 0 && found & POSITION == 0) || (edges != 0 && found & EDGE_VERTS == 0)
         || (corners != 0 && found & corner_flags != corner_flags)
     {
-        return Ok(false);
+        return Ok(None);
     }
     if faces == 0 {
-        return Ok(corners == 0);
+        return Ok((corners == 0).then_some(custom_normals));
     }
 
     let ptr = match mesh.ptr("poly_offset_indices") {
@@ -2524,23 +2551,26 @@ fn plain_mesh_columns_valid(blend: &Blend<'_>, mesh: Value<'_>, [verts, edges, f
         ptr => ptr,
     };
     let Some(rows) = mesh.local_payload(ptr).and_then(|data| data.get(..(faces + 1) * 4)) else {
-        return Ok(false);
+        return Ok(None);
     };
     let offsets = rows.as_chunks::<4>().0;
     if offsets[0] != [0; 4] || i32::from_le_bytes(offsets[faces]) as usize != corners {
-        return Ok(false);
+        return Ok(None);
     }
     let mut prior = 0;
     for offset in &offsets[1..] {
         let next = i32::from_le_bytes(*offset) as i64;
         if next - prior < 3 {
-            return Ok(false);
+            return Ok(None);
         }
         prior = next;
     }
-    // Flat faces need corner normals, which lowering cannot provide when every
-    // triangle is degenerate.
-    Ok(!flat || has_distinct_face(corner_vertices, offsets))
+    // In the split-normal reader each paired edge links next(a) -> b and
+    // next(b) -> a. Each corner can occur on only one paired edge, and next
+    // is a permutation over the validated faces. The links are disjoint
+    // paths/cycles, so their traversal cannot encounter an invalid fan.
+    // Rendering additionally requires normals for a nondegenerate triangle.
+    Ok((!flat || has_distinct_face(corner_vertices, offsets)).then_some(custom_normals))
 }
 
 // Implement only native-layout numeric types with no invalid bit patterns.

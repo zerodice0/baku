@@ -1,5 +1,5 @@
 use super::*;
-use surface_draw::Triangle;
+use surface_draw::{Shade, Triangle};
 use super::surfaces::TriangleSource;
 use glam::Vec4;
 
@@ -98,16 +98,19 @@ fn frustum_fast_paths_match_full_plane_clipping() -> Result<()> {
     Ok(())
 }
 
-pub(super) fn prepare(mesh: &Mesh, view: &View, s: &Settings, clipping: &[Vec4]) -> Result<Vec<Triangle>> {
-    prepare_with_varying(mesh,view,s,false,&[],&[],clipping,&mut Vec::new(),None,None,None)
+pub(super) fn prepare(mesh: &Mesh, view: &View, s: &Settings, clipping: &[Vec4]) -> Result<(Vec<Triangle>, Vec<Shade>)> {
+    let mut shades = Vec::new();
+    let triangles = prepare_with_varying(mesh,view,s,false,&[],&[],clipping,&mut Vec::new(),None,None,None,Some(&mut shades))?;
+    Ok((triangles, shades))
 }
 
 pub(super) fn prepare_with_varying(
     mesh: &Mesh, view: &View, s: &Settings, uv: bool, colors: &[[Vec4;3]], corners: &[[Vec3;3]],
     clipping: &[Vec4], varyings: &mut Vec<[Vec4;3]>, mut projected: Option<&mut Vec<[Vec2;3]>>,
     mut sources: Option<&mut Vec<TriangleSource>>,
-    face_forward: Option<&dyn Fn(u32) -> bool>,
+    face_forward: Option<&dyn Fn(u32) -> bool>, mut shades: Option<&mut Vec<Shade>>,
 ) -> Result<Vec<Triangle>> {
+    let wireframe = shades.is_some() && s.preset == Preset::Wireframe;
     let planes = if clipping.is_empty() { Vec::new() } else {
         let world_from_view_t = view.world_to_view.inverse().transpose();
         let unscale_t = view.scale.inverse().transpose();
@@ -173,8 +176,10 @@ pub(super) fn prepare_with_varying(
             poly.clear();
             for (i, &j) in tri.iter().enumerate() {
                 let v = f.corners[j].vertex;
-                let prev = tri[(i + 2) % 3];
-                let wire = (prev + 1) % count == j || (j + 1) % count == prev;
+                let wire = if wireframe {
+                    let prev = tri[(i + 2) % 3];
+                    (prev + 1) % count == j || (j + 1) % count == prev
+                } else { false };
                 poly.push(Vertex {
                     p: positions[v].p,
                     normal: if smooth {
@@ -204,17 +209,16 @@ pub(super) fn prepare_with_varying(
                 let corners = [poly[0], poly[j - 1], poly[j]];
                 let xy = corners.map(|v| view.project(v.p));
                 let z = corners.map(|v| if view.perspective { 1. / v.p.z } else { -v.p.z });
-                let wire = [
-                    corners[2].wire,
-                    j + 1 == poly.len() && corners[0].wire,
-                    j == 2 && corners[1].wire,
-                ];
                 let back = face_forward && (xy[1] - xy[0]).perp_dot(xy[2] - xy[0]) > 0.;
                 let n = corners.map(|v| {
                     let n = v.normal / view.w(v.p);
                     if back { -n } else { n }
                 });
-                if let Some(t) = Triangle::new(xy, z, n, wire, smooth, s, f.material) {
+                if let Some(t) = Triangle::new(xy, z, n, smooth, f.material) {
+                    if let Some(shades) = shades.as_deref_mut() {
+                        let wire = [corners[2].wire, j + 1 == poly.len() && corners[0].wire, j == 2 && corners[1].wire];
+                        shades.push(Shade::new(&t, wire, s));
+                    }
                     if has_varyings { varyings.push(corners.map(|v| v.varying / view.w(v.p))); }
                     if let Some(projected) = projected.as_deref_mut() { projected.push(xy); }
                     if let Some(sources) = sources.as_deref_mut() {

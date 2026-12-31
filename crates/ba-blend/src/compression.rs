@@ -9,6 +9,7 @@ use ruzstd::{
 };
 use std::{
     borrow::Cow,
+    cell::RefCell,
     io::{self, Read, Write},
     panic::{AssertUnwindSafe, catch_unwind},
 };
@@ -534,6 +535,11 @@ fn seekable(input: &[u8], limit: usize) -> Option<Result<Vec<u8>>> {
     Some(results.into_iter().collect::<Result<()>>().map(|_| out))
 }
 
+thread_local! {
+    // DCtx's destructor only frees its own native context.
+    static SEEK_DECODER: RefCell<Option<zstd_safe::DCtx<'static>>> = const { RefCell::new(None) };
+}
+
 fn decode_seek_frame(frame: &[u8], target: &mut [u8], scratch: &mut DecodeScratch) -> Result<()> {
     let descriptor = *frame.get(4).ok_or(Error::Invalid("short seekable frame"))?;
     let window = if descriptor & 0x20 != 0 {
@@ -541,6 +547,23 @@ fn decode_seek_frame(frame: &[u8], target: &mut [u8], scratch: &mut DecodeScratc
     } else {
         window_size(*frame.get(5).ok_or(Error::Invalid("short seekable frame"))?)
     };
+    let size = target.len();
+    // One-shot zstd otherwise also accepts concatenation and trailing skippable
+    // frames. The seek table must describe exactly one frame per entry.
+    if zstd_safe::find_frame_compressed_size(frame) == Ok(frame.len())
+        && (descriptor & 0xe0 == 0 || zstd_safe::get_frame_content_size(frame).ok().flatten() == Some(size as u64))
+        && SEEK_DECODER.with(|decoder| {
+            let mut decoder = decoder.borrow_mut();
+            if decoder.is_none() {
+                *decoder = zstd_safe::DCtx::try_create();
+            }
+            decoder.as_mut().is_some_and(|decoder| decoder.decompress(target, frame) == Ok(size))
+        })
+    {
+        return Ok(());
+    }
+
+    // Preserve the public format, size and checksum errors from the reader.
     let mut stream = StreamingDecoder::new_with_decoder(frame, scratch.decoder(window))
         .map_err(|_| Error::Invalid("invalid seekable frame"))?;
     stream.read_exact(target)?;
@@ -548,4 +571,26 @@ fn decode_seek_frame(frame: &[u8], target: &mut [u8], scratch: &mut DecodeScratc
         return Err(Error::Invalid("inconsistent zstd seek table"));
     }
     scratch.verify(descriptor, window, target.len())
+}
+
+#[cfg(test)]
+#[test]
+fn seek_frame_keeps_output_and_reports_bad_checksum_or_table() {
+    let raw = b"serialized block stream";
+    let mut frame = ruzstd::encoding::compress_to_vec(raw.as_slice(), CompressionLevel::Fastest);
+    assert_ne!(frame[4] & 4, 0);
+    let mut target = [0; b"serialized block stream".len()];
+    let mut scratch = DecodeScratch::default();
+    decode_seek_frame(&frame, &mut target, &mut scratch).unwrap();
+    assert_eq!(&target, raw);
+
+    *frame.last_mut().unwrap() ^= 1;
+    assert!(matches!(decode_seek_frame(&frame, &mut target, &mut scratch),
+        Err(Error::Invalid("zstd checksum mismatch"))));
+    *frame.last_mut().unwrap() ^= 1;
+    // The same output length is possible if the trailing bytes are a
+    // skippable frame, but the seek table may describe only one frame.
+    frame.extend_from_slice(&[0x5e, 0x2a, 0x4d, 0x18, 0, 0, 0, 0]);
+    assert!(matches!(decode_seek_frame(&frame, &mut target, &mut scratch),
+        Err(Error::Invalid("inconsistent zstd seek table"))));
 }

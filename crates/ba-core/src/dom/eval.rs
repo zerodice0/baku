@@ -616,7 +616,7 @@ impl NativeEngine {
     /// saved mesh caches. Other diagnostics belong to their first consumer.
     pub fn mesh_cache_open_warnings(&self, warnings: &mut Vec<String>) {
         let doc = &self.doc;
-        let objects = doc.blend().ids("OB").filter(|o| {
+        let objects = doc.blend().objects_with_any_pointer(["modifiers.first"]).filter(|o| {
             o.list("modifiers").any(|m| matches!(
                 m.ty(), "MeshCacheModifierData" | "MeshSeqCacheModifierData"
             ))
@@ -626,10 +626,10 @@ impl NativeEngine {
             return;
         }
         if let Ok(sampled) = doc.sampled_blend() {
-            let actions = doc.eval_cache.actions(sampled);
+            let actions = doc.eval_cache.actions_for_rev(doc.plan_rev);
             let frame = blend_bridge::PolygonFrame::new(
                 sampled.clone_shared(), &doc.path, doc.file.namespace(),
-                Some((actions.actions.as_slice(), actions.stacks.as_ref())), None,
+                actions.as_ref().map(|(actions, stacks)| (actions.as_slice(), stacks.as_ref())), None,
             );
             frame.mesh_cache_warnings(objects, &doc.eval_cache, warnings);
         }
@@ -649,17 +649,28 @@ impl NativeEngine {
         else { return Ok(None); };
         let from_packed = |mesh: ba_blend::Value<'_>| {
             if mesh.header().endian != ba_blend::Endian::Little { return None; }
-            let [vertices, edges, faces, corners] = mesh.file().validated_mesh_counts(mesh)?;
+            let ([vertices, edges, faces, corners], custom_normals) =
+                self.doc.eval_cache.validated_cage_counts(mesh)?;
             let columns = [vertices, edges, if faces == 0 { 0 } else { faces + 1 }, corners];
-            Some(PolygonCounts { columns, triangles: Some(corners - 2 * faces) })
+            Some((PolygonCounts { columns, triangles: Some(corners - 2 * faces) }, custom_normals))
         };
-        if self.doc.lazy.viewport_modifiers.get().and_then(Option::as_ref)
-            .is_some_and(|reads| reads.contains_key(&object.old()))
+        if let Some((read, _)) = self.doc.lazy.viewport_modifiers.get().and_then(Option::as_ref)
+            .and_then(|reads| reads.get(&object.old()))
         {
-            return Ok(None);
+            let cage = &read.mesh;
+            // Leave snapshots with an implicit edge domain to the lazy edge
+            // reader, which computes the edge count from the evaluated cage.
+            if cage.corner_edges.is_empty() && !cage.corner_verts.is_empty() {
+                return Ok(None);
+            }
+            return Ok(Some(PolygonCounts {
+                columns: [cage.positions.len(), cage.edges.len(), cage.face_offsets.len(), cage.corner_verts.len()],
+                triangles: None,
+            }));
         }
-        if undeformed_mesh(value, mesh) {
-            if let Some(counts) = from_packed(mesh) {
+        let authored = undeformed_mesh(value, mesh);
+        if authored {
+            if let Some((counts, _)) = from_packed(mesh) {
                 return Ok(Some(counts));
             }
             if let Some((_, columns)) = self.object_authored_polygon_columns(object, true)? {
@@ -671,7 +682,11 @@ impl NativeEngine {
         else { return Ok(None); };
         let Some(mesh) = value.follow("data").filter(|m| m.ty() == "Mesh")
         else { return Ok(None); };
-        let counts = if let Some(counts) = from_packed(mesh) {
+        let counts = if let Some((counts, custom_normals)) = from_packed(mesh) {
+            if custom_normals && mesh.ptr("key") != 0 {
+                // Shape evaluation can report errors when refreshing the layer.
+                return Ok(None);
+            }
             counts
         } else {
             // Reject unusual attributes or legacy cages whenever the regular
@@ -958,11 +973,12 @@ impl NativeEngine {
                 let prepare = || -> Result<_> {
                     let doc = &self.doc;
                     let sampled = doc.sampled_blend()?;
-                    let actions = doc.eval_cache.actions(sampled);
+                    let actions = doc.eval_cache.actions_for_rev(doc.plan_rev);
                     let programs = std::ptr::eq(sampled, doc.blend()).then_some((doc.plan_rev, doc.eval_cache.as_ref()));
                     let file = sampled.clone_shared().with_evaluation(ba_blend::scene::InstanceMode::Viewport);
                     Ok(blend_bridge::PolygonFrame::new(
-                        file, &doc.path, doc.file.namespace(), Some((actions.actions.as_slice(), actions.stacks.as_ref())), programs,
+                        file, &doc.path, doc.file.namespace(),
+                        actions.as_ref().map(|(actions, stacks)| (actions.as_slice(), stacks.as_ref())), programs,
                     ))
                 };
                 let lazy = &self.doc.lazy;
@@ -2102,12 +2118,8 @@ fn keys_object_patch(
                 .any(|curve| needs_object_patch(curve.path()))
         });
     }
-    file.action(action_id)
-        .is_some_and(|action| {
-            action
-                .all_fcurves()
-                .any(|curve| needs_object_patch(curve.path()))
-        })
+    file.id_block_meta(action_id).is_some_and(|block| block.code == *b"AC\0\0")
+        && file.get(action_id).is_some_and(|action| ba_blend::rig::action_has_path(action, needs_object_patch))
 }
 
 /// The object's address, the byte of its visibility flags that holds `bit` and whether to
@@ -2304,43 +2316,26 @@ fn collect_channel_patches(
     }
     let endian = file.header().endian;
     let frame = super::scene(file).map_or(1f32, |s| s.int("r.cfra") as f32 + s.float("r.subframe"));
-    let mut actions_cache: Option<(Vec<ba_blend::rig::Action>, ba_anim::fmodifier::Stacks)> = None;
+    let actions = ba_anim::action::ActionSampler::new(file, preloaded_actions.map(|(actions, _)| actions));
     let mut patching_actions = std::collections::HashMap::new();
     let mut patches: Vec<(super::Key, usize, Vec<u8>)> = Vec::new();
     let mut flags = Vec::new();
 
     let transient_drivers = super::drivers::DriverState::default();
     let driver_state = driver_state.unwrap_or(&transient_drivers);
-    let eval_adt =
-        |owner: ba_blend::Value<'_>,
-         sample_action: bool,
-         only_object_patches: bool,
-         cache: &mut Option<(Vec<ba_blend::rig::Action>, ba_anim::fmodifier::Stacks)>|
+    let mut eval_adt =
+        |owner: ba_blend::Value<'_>, only_object_patches: bool|
          -> Option<(ba_anim::action::Values, Option<Arc<ba_anim::action::Values>>)> {
             let adt = owner.follow("adt")?;
             let mut action_vals = ba_anim::action::Values::new();
-            if sample_action
-                && let Some(data) = ba_anim::action::anim_data(owner)
-                && (data.action != 0 || !data.tracks.is_empty())
+            if let Some(data) = ba_anim::action::anim_data(owner)
+                && (!data.tracks.is_empty()
+                    || data.action != 0 && (!only_object_patches
+                        || *patching_actions.entry(data.action).or_insert_with(|| {
+                            keys_object_patch(file, data.action, preloaded_actions.map(|(actions, _)| actions))
+                        })))
             {
-                let (actions, stacks): (&[ba_blend::rig::Action], &ba_anim::fmodifier::Stacks) =
-                    if let Some((acts, st)) = preloaded_actions {
-                        (acts, st)
-                    } else {
-                        let (acts, st) = cache.get_or_insert_with(|| {
-                            let acts: Vec<_> = file.actions().collect();
-                            let st = ba_anim::fmodifier::stacks(file, &acts);
-                            (acts, st)
-                        });
-                        (acts.as_slice(), st)
-                    };
-                if let Ok(mut sampled) = ba_anim::action::evaluate_with(
-                    &data,
-                    actions,
-                    frame,
-                    &ba_anim::action::Values::new(),
-                    stacks,
-                ) {
+                if let Ok(mut sampled) = actions.sample(&data, frame, &ba_anim::action::Values::new(), None) {
                     if only_object_patches {
                         sampled.retain(|(path, _), _| needs_object_patch(path));
                     }
@@ -2355,7 +2350,7 @@ fn collect_channel_patches(
     let mut process_id = |code: &str, id: ba_blend::Value<'_>| {
             if code == "NT" {
                 if let Some((action_vals, driver_vals)) =
-                    eval_adt(id, true, false, &mut actions_cache)
+                    eval_adt(id, false)
                 {
                     for ((path, index), &value) in action_vals.iter().chain(driver_vals.iter().flat_map(|v| v.iter())) {
                         if let Some(patch) = node_socket_patch(id.old(), id, path, *index, value, endian) {
@@ -2365,16 +2360,7 @@ fn collect_channel_patches(
                 }
                 return;
             }
-            let sample_action = code != "OB"
-                || ba_anim::action::anim_data(id).is_some_and(|data| {
-                    !data.tracks.is_empty()
-                        || data.action != 0 && *patching_actions.entry(data.action).or_insert_with(|| {
-                            keys_object_patch(file, data.action,
-                                preloaded_actions.map(|(a, _)| a).or_else(|| actions_cache.as_ref().map(|(a, _)| a.as_slice())))
-                        })
-                });
-            if let Some((action_vals, driver_vals)) =
-                eval_adt(id, sample_action, code == "OB", &mut actions_cache)
+            if let Some((action_vals, driver_vals)) = eval_adt(id, code == "OB")
             {
                 let embedded_tree = matches!(code, "MA" | "WO" | "LA")
                     .then(|| id.follow("nodetree").filter(|t| t.ty() == "bNodeTree"))
@@ -2454,7 +2440,7 @@ fn collect_channel_patches(
             if matches!(code, "MA" | "WO" | "LA")
                 && let Some(tree) = id.follow("nodetree").filter(|t| t.ty() == "bNodeTree")
                 && let Some((action_vals, driver_vals)) =
-                    eval_adt(tree, true, false, &mut actions_cache)
+                    eval_adt(tree, false)
             {
                 for ((path, index), &value) in action_vals.iter().chain(driver_vals.iter().flat_map(|v| v.iter())) {
                     if let Some(patch) = node_socket_patch(id.old(), tree, path, *index, value, endian) {
@@ -3268,6 +3254,8 @@ mod tests {
     fn evaluated_count_columns_do_not_lower_geometry() -> Result<()> {
         let mut engine = patch_eval_scene()?;
         let mesh = engine.find(crate::dom::Kind::Object, "Patch")?;
+        let data = engine.handle(Key::id(engine.value(mesh)?.ptr("data")))?;
+        engine.mesh_set_packed_corner_normals(data, &[[512, -256]; 6])?;
         engine.add_object_modifier(mesh, "ARMATURE", None)?;
         let data = engine.exact_save().to_vec();
         let engine = NativeEngine::from_bytes(&data)?;
@@ -3276,7 +3264,10 @@ mod tests {
         let counts = counts.unwrap();
         assert_eq!(counts.columns, [4, 5, 3, 6]);
         assert_eq!(counts.triangles, Some(2));
-        assert_eq!((work.full_lowers, work.mesh_lowers), (0, 0));
+        assert_eq!((work.full_lowers, work.mesh_lowers, work.mesh_count_validations), (0, 0, 1));
+        let (second, work) = count_eval(|| engine.object_polygon_count_columns(mesh))?;
+        assert_eq!(second.unwrap().columns, counts.columns);
+        assert_eq!(work.mesh_count_validations, 0);
         let (actual, work) = count_eval(|| engine.object_polygon_mesh(mesh, true, &mut Vec::new()))?;
         let actual = actual.unwrap();
         assert_eq!(work.mesh_lowers, 1);

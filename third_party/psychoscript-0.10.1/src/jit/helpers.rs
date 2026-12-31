@@ -185,7 +185,7 @@ const ARITH: [Arith; 11] = [
 /// compiled frame are not on the VM's stack.
 fn hooked(vm: &Vm, o: Slot) -> bool {
     o.obj()
-        .is_some_and(|id| matches!(vm.heap[id as usize].kind, Kind::HostItems(_)))
+        .is_some_and(|id| matches!(vm.heap[id as usize].kind, Kind::HostItems(..)))
 }
 
 /// `obj[key]` in general.

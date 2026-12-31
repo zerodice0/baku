@@ -2046,7 +2046,7 @@ fn is_opaque(vm: &Vm, v: &Value) -> bool {
     !matches!(
         vm.heap[*id as usize].kind,
         Kind::Ordinary
-            | Kind::HostItems(_)
+            | Kind::HostItems(..)
             | Kind::Error(_)
             | Kind::Arguments(_)
             | Kind::Array(_)

@@ -120,7 +120,7 @@ pub use mem_stats::AllocatedBytes;
 pub use module_bytes::DecodeError;
 pub use ops::DEFAULT_MAX_ARRAY_LENGTH;
 pub use positions::PositionMap;
-pub use program::{Program, RunOutcome, RunningCall, SuspendError, Suspended, Suspender};
+pub use program::{Interrupter, Program, RunOutcome, RunningCall, SuspendError, Suspended, Suspender};
 pub use providers::{
     ClockProvider, DisabledClock, DisabledRandom, FixedClock, RandomProvider, SeededRandom,
     SystemClock,

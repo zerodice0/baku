@@ -11,7 +11,7 @@
 use ba_blend::{Blend, Block, BlockDelta, Dna, Endian, codec::PayloadEdits, dna::Field};
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
-use std::{collections::BTreeSet, io::{self, Write}};
+use std::{collections::BTreeSet, io::Write};
 
 const ID_FLAG_FAKEUSER: i64 = 1 << 9;
 
@@ -166,12 +166,23 @@ fn targets(
     found: &mut Vec<usize>,
 ) {
     let header = file.header();
-    let read = |bytes: &[u8]| -> u64 {
-        match bytes.len() {
-            4 => u64::from(header.endian.u32(bytes.try_into().unwrap_or_default())),
-            _ => header.endian.u64(bytes.try_into().unwrap_or_default()),
-        }
-    };
+    match (header.pointer_size, header.endian) {
+        (4, Endian::Little) => targets_words(file, group, ids, layouts, arrays, found, |bytes| u64::from(u32::from_le_bytes(bytes))),
+        (4, Endian::Big) => targets_words(file, group, ids, layouts, arrays, found, |bytes| u64::from(u32::from_be_bytes(bytes))),
+        (_, Endian::Little) => targets_words(file, group, ids, layouts, arrays, found, u64::from_le_bytes),
+        (_, Endian::Big) => targets_words(file, group, ids, layouts, arrays, found, u64::from_be_bytes),
+    }
+}
+
+fn targets_words<const WIDTH: usize>(
+    file: &Blend<'_>,
+    group: &Group,
+    ids: &FxHashMap<u64, usize>,
+    layouts: &[Option<Record>],
+    arrays: &mut FxHashSet<u64>,
+    found: &mut Vec<usize>,
+    read: impl Fn([u8; WIDTH]) -> u64,
+) {
     let blocks = &file.blocks()[group.head..group.end];
     let own = blocks[0].old;
     arrays.clear();
@@ -182,11 +193,10 @@ fn targets(
             .chunks_exact(record.size).take(block.count)
         {
             for pointer in &record.pointers {
-                let Some(bytes) = element.get(pointer.offset..pointer.offset + header.pointer_size)
-                else {
+                let Some(bytes) = element.get(pointer.offset..).and_then(<[u8]>::first_chunk::<WIDTH>) else {
                     continue;
                 };
-                let address = read(bytes);
+                let address = read(*bytes);
                 if address == 0 {
                     continue;
                 }
@@ -205,8 +215,8 @@ fn targets(
             .filter(|(_, block)| block.sdna == 0 && arrays.contains(&block.old))
         {
             found.extend(file.block_payload_at(index).unwrap_or_default()
-                .chunks_exact(header.pointer_size)
-                .map(read)
+                .as_chunks::<WIDTH>().0.iter().copied()
+                .map(&read)
                 .filter(|&address| address != own)
                 .filter_map(|address| ids.get(&address).copied()));
         }
@@ -581,48 +591,10 @@ impl WritePlan {
     }
 
     pub(super) fn write(&self, file: &Blend<'_>, out: impl Write) -> ba_blend::Result<()> {
-        if self.unchanged() {
-            file.write(out, ba_blend::Compression::Raw)
-        } else {
-            file.write(SpliceWriter { out, splices: &self.0, offset: 0 }, ba_blend::Compression::Raw)
-        }
-    }
-}
-
-struct SpliceWriter<'a, W> {
-    out: W,
-    splices: &'a [Splice],
-    offset: usize,
-}
-
-impl<W: Write> Write for SpliceWriter<'_, W> {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        let mut rest = bytes;
-        while let Some((splice, tail)) = self.splices.split_first() {
-            let before = splice.start.saturating_sub(self.offset);
-            if before >= rest.len() {
-                break;
-            }
-            if self.offset <= splice.start {
-                self.out.write_all(&rest[..before])?;
-                self.out.write_all(&splice.replacement[..splice.len])?;
-            }
-            let next = (splice.end - self.offset).min(rest.len());
-            self.offset += next;
-            rest = &rest[next..];
-            if self.offset == splice.end {
-                self.splices = tail;
-            } else {
-                break;
-            }
-        }
-        self.out.write_all(rest)?;
-        self.offset += rest.len();
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.out.flush()
+        file.write_raw_spliced(
+            out,
+            self.0.iter().map(|s| (s.start..s.end, &s.replacement[..s.len])),
+        )
     }
 }
 
@@ -658,20 +630,16 @@ impl Graph {
         let mut weak = Vec::new();
         let mut layouts: Vec<_> = (0..file.dna().structures().len()).map(|_| None).collect();
         index_stream(file.dna(), blocks, &mut layouts, &mut groups, &mut weak);
-        let ids = groups.iter().enumerate().filter_map(|(index, group)| {
-            let head = &blocks[group.head];
-            (head.old != 0 && is_id(head)).then_some((head.old, index))
-        }).collect();
-        let targets = Targets::new(file, &groups, &ids, &layouts);
-        let mut users = vec![0; groups.len()];
-        for target in targets.shards.iter().flat_map(|shard| shard.edges.iter().copied()) {
-            users[target] += 1;
-        }
+        let mut ids = FxHashMap::with_capacity_and_hasher(groups.len(), Default::default());
         let mut local = Vec::with_capacity(groups.len());
         let mut linked_candidates = Vec::with_capacity(groups.len());
         let mut special = FxHashMap::default();
         let mut candidate_count = 0;
         for (group, range) in groups.iter().enumerate() {
+            let head = &blocks[range.head];
+            if head.old != 0 && is_id(head) {
+                ids.insert(head.old, group);
+            }
             let (candidate, data) = inspect(file, blocks, range.head, &layouts);
             linked_candidates.push(candidate);
             candidate_count += usize::from(candidate);
@@ -679,6 +647,11 @@ impl Graph {
             if let Some(data) = data.filter(Datablock::follows_written) {
                 special.insert(group, data);
             }
+        }
+        let targets = Targets::new(file, &groups, &ids, &layouts);
+        let mut users = vec![0; groups.len()];
+        for target in targets.shards.iter().flat_map(|shard| shard.edges.iter().copied()) {
+            users[target] += 1;
         }
         Self {
             #[cfg(test)]
@@ -697,14 +670,11 @@ impl Graph {
     /// Re-read only owners named by the payload journal. Return whether the
     /// previous plan must be replaced, or `None` when a global might have changed.
     pub(super) fn refresh(&mut self, file: &Blend<'_>, edits: PayloadEdits) -> Option<bool> {
-        if edits.owners.is_empty() && !edits.offsets_changed {
+        if edits.blocks.is_empty() && !edits.offsets_changed {
             return Some(false);
         }
-        if edits.owners.iter().any(|owner| !self.ids.contains_key(owner)) {
-            return None;
-        }
-        let blocks = file.blocks();
         if edits.offsets_changed {
+            let blocks = file.blocks();
             // DATA edits move serialized positions but preserve all owner indices.
             // Rebuild only the block ranges, not the untouched groups' edges or counts.
             let old_len = self.groups.len();
@@ -717,30 +687,52 @@ impl Graph {
         let mut arrays = FxHashSet::default();
         let mut edges = Vec::new();
         let mut dirty = FxHashSet::default();
-        for owner in edits.owners {
-            let group = self.ids[&owner];
-            #[cfg(test)]
-            { self.group_scans += 1; }
+        let weak_sdna = file.dna().find("IDOverrideLibraryPropertyOperation");
+        for touched in edits.blocks.chunk_by(|a, b| a.0 == b.0) {
+            let owner = touched[0].0;
+            let group = *self.ids.get(&owner)?;
             let range = &self.groups[group];
-            let (candidate, data) = inspect(file, blocks, range.head, &self.layouts);
-            // A linked candidate may have edited the ID.name used by linked_ids.
-            changed |= candidate || self.linked_candidates[group]
-                || self.weak.get(self.weak.partition_point(|&i| i < range.head)).is_some_and(|&i| i < range.end);
-            self.candidate_count -= usize::from(std::mem::replace(&mut self.linked_candidates[group], candidate));
-            self.candidate_count += usize::from(candidate);
-            let local = Local::from_id(data);
-            changed |= std::mem::replace(&mut self.local[group], local) != local;
-            let special = data.filter(Datablock::follows_written);
-            if self.special.get(&group) != special.as_ref() {
-                changed = true;
-                if let Some(data) = special {
-                    self.special.insert(group, data);
-                } else {
-                    self.special.remove(&group);
+            let head_changed = touched[0].1.is_none();
+            let mut edges_changed = head_changed || edits.offsets_changed;
+            if !edits.offsets_changed && !head_changed {
+                for &(_, old) in touched {
+                    let meta = file.local_block_meta(owner, old?)?;
+                    changed |= weak_sdna == Some(meta.sdna);
+                    // Raw arrays can contain pointers; a typed record without
+                    // pointer fields cannot alter any of this owner's edges.
+                    edges_changed |= meta.sdna == 0
+                        || self.layouts.get(meta.sdna).and_then(Option::as_ref)
+                            .is_some_and(|record| !record.pointers.is_empty());
                 }
             }
-            dirty.insert(group);
-
+            if head_changed {
+                let (candidate, data) = inspect(file, file.blocks(), range.head, &self.layouts);
+                // A linked candidate may have edited the ID.name used by linked_ids.
+                changed |= candidate || self.linked_candidates[group];
+                self.candidate_count -= usize::from(std::mem::replace(&mut self.linked_candidates[group], candidate));
+                self.candidate_count += usize::from(candidate);
+                let local = Local::from_id(data);
+                if std::mem::replace(&mut self.local[group], local) != local {
+                    changed = true;
+                    dirty.insert(group);
+                }
+                let special = data.filter(Datablock::follows_written);
+                if self.special.get(&group) != special.as_ref() {
+                    changed = true;
+                    if let Some(data) = special {
+                        self.special.insert(group, data);
+                    } else {
+                        self.special.remove(&group);
+                    }
+                }
+            }
+            if !edges_changed {
+                continue;
+            }
+            #[cfg(test)]
+            { self.group_scans += 1; }
+            // Weak selectors can change independently of counted edges.
+            changed |= self.weak.get(self.weak.partition_point(|&i| i < range.head)).is_some_and(|&i| i < range.end);
             edges.clear();
             targets(file, &self.groups[group], &self.ids, &self.layouts, &mut arrays, &mut edges);
             let old = self.targets.from(group);
@@ -772,16 +764,20 @@ impl Graph {
         Some(changed)
     }
 
-    pub(super) fn plan(&mut self, file: &Blend<'_>) -> WritePlan {
+    pub(super) fn plan(&mut self, file: &Blend<'_>, session_users: impl Fn(u64) -> usize) -> WritePlan {
         if self.special.is_empty() && self.weak.is_empty() {
             let omissions = self.local_omissions.get_or_insert_with(|| {
                 self.local.iter().zip(&self.users).enumerate().filter_map(|(group, (&kind, &users))| {
                     kind.unused(users, || 0).then_some(group)
                 }).collect()
             });
-            return WritePlan(omissions.iter().map(|&group| omit(file, &self.groups[group])).collect());
+            return WritePlan(omissions.iter().filter_map(|&group| {
+                let range = &self.groups[group];
+                (self.local[group] == Local::Drop || session_users(file.blocks()[range.head].old) == 0)
+                    .then(|| omit(file, range))
+            }).collect());
         }
-        plan_with_users(self, file, |_| 0)
+        plan_with_users(self, file, session_users)
     }
 }
 
@@ -993,6 +989,34 @@ mod tests {
         assert_eq!(kept.map(|block| file.payload(block)), Some(&[7u8; 8][..]));
         assert_eq!(file.ids("OB").count(), 3);
     }
+    #[test]
+    fn fixed_size_key_coordinates_do_not_rescan_save_graph_edges() {
+        let h = Harness::factory();
+        let source = h.engine.document();
+        let owner = source.ids("SC").next().unwrap().old();
+        let old = source.blocks().iter().map(|b| b.old).max().unwrap() + 8;
+        let sdna = source.dna().find("BezTriple").unwrap();
+        let size = source.dna().structure(sdna).unwrap().size;
+        let original = source.with_delta(BlockDelta {
+            added: vec![ba_blend::codec::AddedBlockSpec {
+                owner: Some(owner), code: *b"DATA", old, sdna, count: 1,
+                payload: vec![0; size].into(),
+            }],
+            ..Default::default()
+        }).unwrap();
+        let mut graph = Graph::new(&original);
+        let scans = graph.group_scans;
+        let edited = original.with_delta(BlockDelta {
+            changed_data: vec![(owner, old, vec![7; size])],
+            ..Default::default()
+        }).unwrap();
+        assert_eq!(graph.refresh(&edited, edited.payload_edits_since(original.payload_revision()).unwrap()), Some(false));
+        assert_eq!(graph.group_scans, scans);
+        let mut bytes = Vec::new();
+        graph.plan(&edited, |_| 0).write(&edited, &mut bytes).unwrap();
+        assert_eq!(bytes, written_stream(&edited));
+    }
+
     #[test]
     fn a_scene_whose_datablocks_are_all_used_is_written_as_it_is() {
         for h in [Harness::factory(), Harness::empty()] {

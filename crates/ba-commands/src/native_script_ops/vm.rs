@@ -12,8 +12,8 @@ use crate::handlers::script_modules::{Roots, SourceLimits, Stats as ImportStats}
 use crate::native_core_ops::mesh::buffers::with_columns;
 use ba_protocol::{CommandError, ErrorCode};
 use psychoscript::{
-    DiagnosticKind, HostError, HostFunction, HostValue, LimitNames, Limits, Outcome,
-    ProgramOptions, RunOutcome, Runtime, Suspender, TypedArray, TypedKind,
+    DiagnosticKind, HostError, HostFunction, HostValue, Interrupter, LimitNames, Limits, Outcome,
+    ProgramOptions, RunOutcome, Runtime, TypedArray, TypedKind,
 };
 use psychoscript_std::modules::ModuleError;
 use serde_json::{Map, Value, json};
@@ -898,7 +898,7 @@ fn fs_object() -> HostValue {
 struct WatchTask {
     cancel: Option<CancelCheck>,
     budget: Arc<Budget>,
-    suspender: Suspender,
+    interrupter: Interrupter,
     state: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
 }
 
@@ -961,7 +961,8 @@ impl WatchWorker {
                         drop(guard);
                         let due =
                             task.budget.spent() || task.cancel.as_ref().is_some_and(|check| check());
-                        if due && task.suspender.suspend(None).is_ok() {
+                        if due {
+                            task.interrupter.interrupt();
                             break;
                         }
                     }
@@ -988,7 +989,7 @@ impl Watch {
     fn start(
         cancel: Option<CancelCheck>,
         budget: Arc<Budget>,
-        suspender: Suspender,
+        interrupter: Interrupter,
     ) -> Result<Self, CommandError> {
         let state = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
         // The outer watchdog may still be waiting for its VM to return from this host call.
@@ -1001,7 +1002,7 @@ impl Watch {
             let send_res = opt.as_ref().unwrap().tx.send(WatchTask {
                 cancel,
                 budget,
-                suspender,
+                interrupter,
                 state: Arc::clone(&state),
             });
             if let Err(mpsc::SendError(task)) = send_res {
@@ -1112,10 +1113,10 @@ fn execute(
         let program = runtime.clone()
             .program_lines(compiled.line_offset() + STUB_LINES + 1, u32::MAX)
             .program(compiled, &ProgramOptions::new());
-        let _watch = Watch::start(cancel.clone(), Arc::clone(&budget), program.suspender())?;
+        let _watch = Watch::start(cancel.clone(), Arc::clone(&budget), program.interrupter())?;
         match program.run_resumable() {
             Ok(RunOutcome::Done(outcome)) => Ok(Some(outcome)),
-            // The budget or the cancel check explains an interrupt or a suspension.
+            // The caller uses its budget and cancel check to classify an interruption.
             Ok(RunOutcome::Suspended(_)) | Err(_) => Ok(None),
         }
     };

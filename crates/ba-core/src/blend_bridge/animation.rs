@@ -122,10 +122,8 @@ pub(super) fn parent_local(file: &Blend<'_>, raw: Value<'_>, frame: f32) -> Opti
     if let Some(data) = action::anim_data(raw)
         && (data.action != 0 || !data.tracks.is_empty())
     {
-        let actions: Vec<_> = file.actions().collect();
-        let stacks = fmodifier::stacks(file, &actions);
-        if let Ok(values) =
-            action::evaluate_with(&data, &actions, frame, &action::Values::new(), &stacks)
+        let actions = action::ActionSampler::new(file, None);
+        if let Ok(values) = actions.sample(&data, frame, &action::Values::new(), None)
             && let Some((m, _)) = local_matrix(raw, &o, Some(&values))
             && m.is_finite()
             && m.determinant().abs() > 1e-20
@@ -156,17 +154,8 @@ pub(super) fn eval_owner_channels_with_actions(
     if let Some(data) = action::anim_data(owner)
         && (data.action != 0 || !data.tracks.is_empty())
     {
-        let owned;
-        let (actions, stacks) = if let Some(pair) = cached_actions {
-            pair
-        } else {
-            let acts: Vec<_> = file.actions().collect();
-            let st = fmodifier::stacks(file, &acts);
-            owned = (acts, st);
-            (owned.0.as_slice(), &owned.1)
-        };
-        if let Ok(sampled) =
-            action::evaluate_with(&data, actions, frame, &action::Values::new(), stacks)
+        let actions = action::ActionSampler::new(file, cached_actions.map(|(actions, _)| actions));
+        if let Ok(sampled) = actions.sample(&data, frame, &action::Values::new(), None)
         {
             action_vals = sampled;
         }
@@ -418,7 +407,7 @@ pub(super) fn sample_actions(
     cached_actions: Option<(&[ba_blend::rig::Action], &fmodifier::Stacks)>,
 ) -> Influences {
     let mut influences = Influences::new();
-    let mut owned_actions = None;
+    let actions = action::ActionSampler::new(file, cached_actions.map(|(actions, _)| actions));
     let mut animated = HashMap::new();
     for o in objects.iter() {
         let Some(raw) = file.get(o.old) else { continue };
@@ -432,19 +421,8 @@ pub(super) fn sample_actions(
         if !has_action && !has_drivers {
             continue;
         }
-        let (actions, stacks): (&[ba_blend::rig::Action], &fmodifier::Stacks) =
-            if let Some(pair) = cached_actions {
-                pair
-            } else {
-                let (acts, st) = owned_actions.get_or_insert_with(|| {
-                    let actions: Vec<_> = file.actions().collect();
-                    let stacks = fmodifier::stacks(file, &actions);
-                    (actions, stacks)
-                });
-                (acts.as_slice(), st)
-            };
         let mut values = if has_action && let Some(data) = &data {
-            let Ok(values) = action::evaluate_with_warnings(data, actions, frame, &action::Values::new(), stacks, warnings) else {
+            let Ok(values) = actions.sample(data, frame, &action::Values::new(), Some(warnings)) else {
                 continue;
             };
             values

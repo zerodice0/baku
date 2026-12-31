@@ -2,7 +2,7 @@
 //! and it is driven to its end, or to a suspend, on the calling thread or as a future.
 
 use std::fmt;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
@@ -105,12 +105,15 @@ impl SuspendError {
     }
 }
 
-/// What a run shares with its suspenders: the pending request, the synchronous call in progress, and the answer.
+const SUSPEND: u8 = 1;
+const INTERRUPT: u8 = 2;
+
+/// The signals and waiting handles of one run.
 #[derive(Default)]
 pub struct Shared {
-    pub(crate) requested: AtomicBool,
-    /// Whether anyone can suspend the run, so synchronous calls only record themselves when it matters.
-    watched: AtomicBool,
+    signals: AtomicU8,
+    /// Only a suspender needs synchronous call attribution and a copy of the final outcome.
+    watchers: AtomicU8,
     inner: Mutex<Inner>,
     answered: Condvar,
 }
@@ -143,9 +146,23 @@ impl Shared {
     }
 
     fn set_waker(&self, waker: &Waker) {
-        if self.watched.load(Ordering::Relaxed) {
+        if self.watchers.load(Ordering::Relaxed) != 0 {
             self.lock().waker = Some(waker.clone());
         }
+    }
+
+    #[inline]
+    fn signaled(&self) -> bool {
+        self.signals.load(Ordering::Relaxed) != 0
+    }
+
+    fn interrupt_if_requested(&self, vm: &mut crate::vm::Vm) -> bool {
+        if self.signals.load(Ordering::Relaxed) & INTERRUPT == 0 {
+            return false;
+        }
+        crate::host::abandon_pending_block(vm);
+        crate::host::interrupt(vm);
+        true
     }
 
     /// The pending request, if any: its byte limit.
@@ -153,7 +170,7 @@ impl Shared {
         let mut inner = self.lock();
         let r = inner.request.take();
         if r.is_some() {
-            self.requested.store(false, Ordering::Relaxed);
+            self.signals.fetch_and(!SUSPEND, Ordering::Relaxed);
         }
         r
     }
@@ -164,12 +181,15 @@ impl Shared {
     }
 
     fn finish(&self, outcome: &RunOutcome) {
+        if self.watchers.load(Ordering::Relaxed) & SUSPEND == 0 {
+            return;
+        }
         let mut inner = self.lock();
         inner.finished = Some(outcome.clone());
         if inner.request.take().is_some() {
             inner.reply = Some(Ok(outcome.clone()));
         }
-        self.requested.store(false, Ordering::Relaxed);
+        self.signals.store(0, Ordering::Relaxed);
         drop(inner);
         self.answered.notify_all();
     }
@@ -177,11 +197,11 @@ impl Shared {
 
 impl crate::host::SuspendWatch for Shared {
     fn requested(&self) -> bool {
-        self.requested.load(Ordering::Relaxed)
+        self.signaled()
     }
 
     fn watched(&self) -> bool {
-        self.watched.load(Ordering::Relaxed)
+        self.watchers.load(Ordering::Relaxed) & SUSPEND != 0
     }
 
     fn enter_sync(&self, key: String, path: String) {
@@ -189,7 +209,7 @@ impl crate::host::SuspendWatch for Shared {
     }
 
     fn leave_sync(&self) {
-        if self.watched.load(Ordering::Relaxed) {
+        if self.watched() {
             self.lock().sync_call = None;
         }
     }
@@ -217,7 +237,7 @@ impl Suspender {
         }
         inner.request = Some(max_bytes);
         inner.reply = None;
-        shared.requested.store(true, Ordering::Relaxed);
+        shared.signals.fetch_or(SUSPEND, Ordering::Relaxed);
         if let Some(w) = inner.waker.take() {
             w.wake();
         }
@@ -231,7 +251,7 @@ impl Suspender {
             if let Some(call) = &inner.sync_call {
                 let call = call.clone();
                 inner.request = None;
-                shared.requested.store(false, Ordering::Relaxed);
+                shared.signals.fetch_and(!SUSPEND, Ordering::Relaxed);
                 return Err(SuspendError::running(vec![call]));
             }
             inner = shared
@@ -239,6 +259,24 @@ impl Suspender {
                 .wait_timeout(inner, Duration::from_millis(5))
                 .map(|(g, _)| g)
                 .unwrap_or_else(|e| e.into_inner().0);
+        }
+    }
+}
+
+/// Stops a program at a VM safe point without serializing a resumable snapshot.
+#[derive(Clone)]
+pub struct Interrupter(Arc<Shared>);
+
+impl Interrupter {
+    /// Request interruption. An in-progress synchronous host function must return first.
+    pub fn interrupt(&self) {
+        let waker = {
+            let mut inner = self.0.lock();
+            self.0.signals.fetch_or(INTERRUPT, Ordering::Relaxed);
+            inner.waker.take()
+        };
+        if let Some(waker) = waker {
+            waker.wake();
         }
     }
 }
@@ -468,8 +506,14 @@ impl Program {
 
     /// What suspends this run from another thread.
     pub fn suspender(&self) -> Suspender {
-        self.shared.watched.store(true, Ordering::Relaxed);
+        self.shared.watchers.fetch_or(SUSPEND, Ordering::Relaxed);
         Suspender(self.shared.clone())
+    }
+
+    /// A handle that can interrupt, but cannot suspend or inspect the run.
+    pub fn interrupter(&self) -> Interrupter {
+        self.shared.watchers.fetch_or(INTERRUPT, Ordering::Relaxed);
+        Interrupter(self.shared.clone())
     }
 
     /// Runs the program to its end on the calling thread, blocking on asynchronous host work. A host call can
@@ -559,6 +603,9 @@ impl Program {
             let State::Running(r) = &mut self.state else {
                 return Poll::Pending;
             };
+            if self.shared.interrupt_if_requested(&mut r.vm) {
+                break;
+            }
             if !computed {
                 // Between jobs no native frame of the run is on the stack, so it may continue from wherever it is polled.
                 r.vm.stack_base = &probe as *const u8 as usize;
@@ -672,6 +719,9 @@ impl Program {
                     o.at = None;
                 }
             }
+            if self.shared.interrupt_if_requested(&mut r.vm) {
+                break;
+            }
             // A synchronous `Returned::Block` future waiting cooperatively on the driving thread: poll it here without
             // checkpointing, round-tripping, or running microtasks until it resolves.
             if r.vm.pending_block.is_some() {
@@ -697,8 +747,11 @@ impl Program {
                         if let Some(pb) = r.vm.pending_block.as_deref_mut() {
                             pb.wall_since = Instant::now();
                         }
+                        self.shared.set_waker(cx.waker());
                         arm_timeout(r);
-                        if r.vm.host.tasks.has_ready() {
+                        if self.shared.signals.load(Ordering::Relaxed) & INTERRUPT != 0
+                            || r.vm.host.tasks.has_ready()
+                        {
                             continue;
                         }
                         return Poll::Pending;
@@ -728,7 +781,7 @@ impl Program {
                     .offload
                     .as_mut()
                     .is_some_and(|o| std::mem::take(&mut o.due))
-                && !self.shared.requested.load(Ordering::Relaxed)
+                && !self.shared.signaled()
             {
                 r.vm.suspended = false;
                 r.vm.suspend_wanted = false;
@@ -779,7 +832,7 @@ impl Program {
             };
             r.vm.host.tasks.set_parent(Some(cx.waker()));
             self.shared.set_waker(cx.waker());
-            if self.shared.requested.load(Ordering::Relaxed) {
+            if self.shared.signaled() {
                 continue;
             }
             arm_timeout(r);
@@ -972,7 +1025,7 @@ impl Drop for Program {
             return;
         };
         if let State::Away = self.state {
-            self.shared.requested.store(true, Ordering::Relaxed);
+            self.shared.signals.fetch_or(SUSPEND, Ordering::Relaxed);
             drop(worker.reclaim());
         }
     }
@@ -1108,7 +1161,7 @@ impl Running {
 /// Round-trip mode leaves alone a program that has a `Suspender` (its owner suspends it) and
 /// non-snapshotable `LiveSession` runs.
 fn round_trips(shared: &Shared, vm: &Vm) -> bool {
-    roundtrip() && !shared.watched.load(Ordering::Relaxed) && vm.live.is_none()
+    roundtrip() && shared.watchers.load(Ordering::Relaxed) == 0 && vm.live.is_none()
 }
 
 /// Whether the round-trip test mode is on: every run is saved to bytes and restored into a brand-new VM at every

@@ -207,7 +207,7 @@ pub fn remap_nla_keyframe_values(
     let mut stacks = CurveStacks { warnings: None };
     let target = if let Some(i) = active {
         let owner_action = action(data.action)?;
-        let Some(mut strip) = tweaked_strip(&data, slice::from_ref(&owner_action), &data.tracks[i])? else {
+        let Some(mut strip) = tweaked_strip(&data, &ActionSampler::loaded(slice::from_ref(&owner_action)), &data.tracks[i])? else {
             return Ok(Some(Vec::new()));
         };
         strip.extend_mode = NLASTRIP_EXTEND_HOLD;

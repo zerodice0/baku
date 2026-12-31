@@ -1475,15 +1475,15 @@ impl Enc<'_> {
             Kind::Cross(c) => self.cross(c),
             Kind::ListIter { items, pos } => json!(["li", self.vals(items), pos]),
             Kind::Namespace(ns) => json!(["t", (!ns.is_root()).then_some(ns.parent), ns.name]),
-            Kind::HostItems(hooks) => match hooks[2] {
-                Value::Undef => json!(["hi", self.val(&hooks[0]), self.val(&hooks[1])]),
-                del => json!([
-                    "hi",
-                    self.val(&hooks[0]),
-                    self.val(&hooks[1]),
-                    self.val(&del)
-                ]),
-            },
+            Kind::HostItems(hooks, state) => {
+                let get = self.val(&hooks[0]);
+                let set = self.val(&hooks[1]);
+                match (hooks[2], state.get()) {
+                    (Value::Undef, Value::Undef) => json!(["hi", get, set]),
+                    (del, Value::Undef) => json!(["hi", get, set, self.val(&del)]),
+                    (del, state) => json!(["hi", get, set, self.val(&del), self.val(&state)]),
+                }
+            }
             Kind::Resolvers { promise, done } => json!(["r", promise, done]),
             Kind::Combinator(c) => {
                 let kind = match c.kind {
@@ -3436,7 +3436,11 @@ impl Dec<'_> {
                     Some(v) => self.val(v)?,
                     None => Value::Undef,
                 };
-                Kind::HostItems(Arc::new([self.val(f(1)?)?, self.val(f(2)?)?, del]))
+                let state = match j.as_array().and_then(|a| a.get(4)) {
+                    Some(v) => self.val(v)?,
+                    None => Value::Undef,
+                };
+                Kind::HostItems(Arc::new([self.val(f(1)?)?, self.val(f(2)?)?, del]), Slot::pack(state))
             }
             "t" => Kind::Namespace(NsPath {
                 parent: match f(1)? {

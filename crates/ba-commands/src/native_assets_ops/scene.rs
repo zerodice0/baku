@@ -938,25 +938,30 @@ pub(super) fn unroll_euler(rotation: &mut [f32; 3], previous: &mut Option<[f32; 
 
 /// Weld only vertices with the same position, skin influences and morph deltas.
 /// Normals and UVs remain per corner.
-fn weld(mesh: &mut Mesh, point_weld: &mut rustc_hash::FxHashMap<[u32; 3], u32>) {
+fn weld(
+    mesh: &mut Mesh,
+    point_weld: &mut rustc_hash::FxHashMap<[u32; 3], u32>,
+    remap: &mut Vec<u32>,
+) {
     type WeldKey = ([u32; 3], Vec<(u32, u32)>, Vec<[u32; 3]>);
     let has_weights = mesh.weights.len() == mesh.positions.len();
     let bits = |v: f32| if v == 0. { 0 } else { v.to_bits() };
-    let mut positions = Vec::with_capacity(mesh.positions.len());
-    let remap: Vec<u32> = if !has_weights && mesh.morph_targets.is_empty() {
+    remap.clear();
+    let mut new_len = 0;
+    let mut next = || {
+        let index = new_len;
+        new_len += 1;
+        index as u32
+    };
+    if !has_weights && mesh.morph_targets.is_empty() {
         point_weld.clear();
         point_weld.reserve(mesh.positions.len());
-        mesh.positions.iter().map(|p| {
-            *point_weld.entry(p.map(bits)).or_insert_with(|| {
-                positions.push(*p);
-                positions.len() as u32 - 1
-            })
-        }).collect()
+        remap.extend(mesh.positions.iter().map(|p| *point_weld.entry(p.map(bits)).or_insert_with(&mut next)));
     } else {
         let mut seen = rustc_hash::FxHashMap::<WeldKey, u32>::with_capacity_and_hasher(
             mesh.positions.len(), Default::default(),
         );
-        mesh.positions.iter().enumerate().map(|(idx, p)| {
+        remap.extend(mesh.positions.iter().enumerate().map(|(idx, p)| {
             let mut w_key = if has_weights {
                 mesh.weights[idx].iter().map(|&(j, w)| (j, bits(w))).collect::<Vec<_>>()
             } else {
@@ -966,38 +971,39 @@ fn weld(mesh: &mut Mesh, point_weld: &mut rustc_hash::FxHashMap<[u32; 3], u32>) 
             let morph_key = mesh.morph_targets.iter()
                 .filter_map(|target| target.deltas.get(idx).map(|delta| delta.map(bits)))
                 .collect();
-            *seen.entry((p.map(bits), w_key, morph_key)).or_insert_with(|| {
-                positions.push(*p);
-                positions.len() as u32 - 1
-            })
-        }).collect()
-    };
-    let new_len = positions.len();
+            *seen.entry((p.map(bits), w_key, morph_key)).or_insert_with(&mut next)
+        }));
+    }
     if new_len == mesh.positions.len() {
         return;
     }
-    if has_weights {
-        let mut weights = vec![None; new_len];
-        for (old, held) in std::mem::take(&mut mesh.weights).into_iter().enumerate() {
-            weights[remap[old] as usize].get_or_insert(held);
+    let mut first = 0;
+    for (old, &dst) in remap.iter().enumerate() {
+        if dst as usize != first {
+            continue;
         }
-        mesh.weights = weights.into_iter().map(Option::unwrap_or_default).collect();
+        if first != old {
+            mesh.positions[first] = mesh.positions[old];
+            if has_weights {
+                mesh.weights.swap(first, old);
+            }
+            for target in &mut mesh.morph_targets {
+                if target.deltas.len() == remap.len() {
+                    target.deltas[first] = target.deltas[old];
+                }
+            }
+        }
+        first += 1;
+    }
+    mesh.positions.truncate(new_len);
+    if has_weights {
+        mesh.weights.truncate(new_len);
     }
     for target in &mut mesh.morph_targets {
         if target.deltas.len() == remap.len() {
-            let mut new_deltas = vec![[0.0; 3]; new_len];
-            let mut filled = vec![false; new_len];
-            for (old, delta) in target.deltas.iter().enumerate() {
-                let dst = remap[old] as usize;
-                if !filled[dst] {
-                    new_deltas[dst] = *delta;
-                    filled[dst] = true;
-                }
-            }
-            target.deltas = new_deltas;
+            target.deltas.truncate(new_len);
         }
     }
-    mesh.positions = positions;
     for corner in &mut mesh.corners {
         *corner = remap[*corner as usize];
     }
@@ -1020,6 +1026,27 @@ fn joint_roll(joint: &super::model::Joint) -> f32 {
     let zero = Mat3::from_cols_array(&NativeEngine::bone_rest_matrix(axis.to_array(), 0.));
     let z = zero.transpose() * (joint.rest_rotation * Vec3::Z);
     z.x.atan2(z.z)
+}
+
+struct PoseKey {
+    values: [f32; 4],
+    width: usize,
+}
+
+impl PoseKey {
+    fn xyz([x, y, z]: [f32; 3]) -> Self {
+        Self { values: [x, y, z, 0.], width: 3 }
+    }
+
+    fn quaternion(rotation: Quat) -> Self {
+        Self { values: [rotation.w, rotation.x, rotation.y, rotation.z], width: 4 }
+    }
+}
+
+impl AsRef<[f32]> for PoseKey {
+    fn as_ref(&self) -> &[f32] {
+        &self.values[..self.width]
+    }
 }
 
 fn pose_trs(basis: Mat4, name: &str) -> DomResult<(Vec3, Quat, Vec3)> {
@@ -1238,6 +1265,7 @@ type Shading = (Vec<bool>, Vec<bool>);
 #[derive(Default)]
 struct PrepareScratch {
     point_weld: rustc_hash::FxHashMap<[u32; 3], u32>,
+    remap: Vec<u32>,
     shading_edges: ShadingEdges,
 }
 
@@ -1251,7 +1279,7 @@ fn prepare(
         ([0.; 3], [0.; 3], [1.; 3])
     });
     if merge_vertices {
-        weld(mesh, &mut scratch.point_weld);
+        weld(mesh, &mut scratch.point_weld, &mut scratch.remap);
         // Welding can fold a face onto one vertex.
         mesh.sanitize()?;
     }
@@ -2527,7 +2555,7 @@ pub fn build(
                     unroll_euler(&mut rotation, &mut previous);
                     let frame = model.motion_frame(animation, motion.first_frame, i);
                     for (channel, value) in channels.iter_mut().zip([location, rotation, scale]) {
-                        channel.push((frame, value.to_vec()));
+                        channel.push((frame, PoseKey::xyz(value)));
                     }
                 }
                 batch.extend(["location", "rotation_euler", "scale"].into_iter().zip(channels)
@@ -2571,14 +2599,14 @@ pub fn build(
                     }
                     previous = Some(rotation);
                     let frame = model.motion_frame(animation, motion.first_frame, index);
-                    locations.push((frame, location.to_array().to_vec()));
-                    rotations.push((frame, vec![rotation.w, rotation.x, rotation.y, rotation.z]));
-                    scales.push((frame, scale.to_array().to_vec()));
+                    locations.push((frame, PoseKey::xyz(location.to_array())));
+                    rotations.push((frame, PoseKey::quaternion(rotation)));
+                    scales.push((frame, PoseKey::xyz(scale.to_array())));
                 }
                 let id = (animation, owner, joint);
                 let [translate, rotate, scale] = model.gltf.bone_channels.get(&id).copied().unwrap_or([true; 3]);
-                let nondefault = |keys: &[(f64, Vec<f32>)], default: &[f32]| {
-                    keys.iter().any(|(_, values)| values.iter().zip(default).any(|(a, b)| (a - b).abs() > 1e-5))
+                let nondefault = |keys: &[(f64, PoseKey)], default: &[f32]| {
+                    keys.iter().any(|(_, values)| values.as_ref().iter().zip(default).any(|(a, b)| (a - b).abs() > 1e-5))
                 };
                 let name = rig.names[joint].replace('\\', r"\\").replace('"', r#"\""#);
                 let path = |property| format!(r#"pose.bones["{name}"].{property}"#);
@@ -2602,10 +2630,10 @@ pub fn build(
                     ].into_iter().enumerate() {
                         if let Some(keys) = &keys[i] {
                             let property = path(property);
-                            for component in 0..values[0].1.len() {
+                            for component in 0..values[0].1.as_ref().len() {
                                 let points = keys.samples.iter().map(|&sample| {
                                     let (frame, value) = &values[sample];
-                                    [*frame as f32, value[component]]
+                                    [*frame as f32, value.as_ref()[component]]
                                 }).collect();
                                 exact_curves.push((property.clone(), component as i32,
                                     rig.names[joint].clone(), u8::from(!keys.step), points));

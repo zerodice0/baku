@@ -1251,8 +1251,30 @@ struct AuthoredCages(std::sync::Mutex<AuthoredCageEntries>);
 #[derive(Default)]
 struct AuthoredCageEntries {
     meshes: HashMap<u64, (u64, Arc<ba_blend::mesh::Mesh>, usize)>,
+    counts: HashMap<u64, (u64, Option<([usize; 4], bool)>)>,
     bytes: usize,
     shapes: Option<Arc<PolygonShapes>>,
+}
+
+impl EvalCache {
+    pub(crate) fn validated_cage_counts(
+        &self, mesh: ba_blend::Value<'_>,
+    ) -> Option<([usize; 4], bool)> {
+        let file = mesh.file();
+        let old = mesh.old();
+        let revision = file.id_revision(old)?;
+        let mut entries = self.2.0.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some((source, counts)) = entries.counts.get(&old)
+            && *source == revision
+        {
+            return *counts;
+        }
+        #[cfg(test)]
+        EVAL_COUNTS.with(|counts| counts.borrow_mut().mesh_count_validations += 1);
+        let counts = file.validated_mesh_counts(mesh);
+        entries.counts.insert(old, (revision, counts));
+        counts
+    }
 }
 
 struct PolygonShapes {
@@ -4495,6 +4517,7 @@ fn isolated_surface(material: &MaterialGraph) -> bool {
 pub(crate) struct EvalCounts {
     pub full_lowers: usize,
     pub mesh_lowers: usize,
+    pub mesh_count_validations: usize,
     pub material_patches: usize,
 }
 
@@ -7994,10 +8017,10 @@ impl TransformFrame {
             file.objects().collect()
         };
         let mut warnings = Vec::new();
-        let actions = cache.actions(file);
+        let actions = cache.actions_for_rev(revision);
         let influences = animation::sample_actions(
             file, &mut objects, time, &mut warnings, None,
-            Some((actions.actions.as_slice(), actions.stacks.as_ref())),
+            actions.as_ref().map(|(actions, stacks)| (actions.as_slice(), stacks.as_ref())),
         );
         let poses = rigs::transform_poses(file, dir, &objects, time);
         let mut scene = Scene { frame, subframe, ..Scene::default() };

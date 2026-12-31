@@ -215,7 +215,7 @@ impl ReferenceEdit<'_> {
     }
 
     fn known_data(&self, target: u64) -> bool {
-        !self.layout.index.contains_key(&target) && self.layout.unique_data.get(target).is_some()
+        !self.layout.index.contains_key(&target) && self.layout.unique_data().get(target).is_some()
     }
 
     fn added_source(&self, ov: &BlockOverlay, owner: u64, start: usize) -> Source {
@@ -265,11 +265,12 @@ impl References {
             // Most addresses near a DATA record on the heap are other DATA
             // records. A bitmap per 512-byte address range compresses that
             // membership test and reuses it for pointers into the same range.
-            let pages = (cx.layout.unique_data.len() > 1024).then(|| {
+            let data = cx.layout.unique_data();
+            let pages = (data.len() > 1024).then(|| {
                 let mut pages = HashMap::<_, u64, super::FxBuildHasher>::default();
                 let mut page = 0;
                 let mut bits = 0_u64;
-                cx.layout.unique_data.for_each_address(|old| {
+                data.for_each_address(|old| {
                     if old & 7 != 0 { return; }
                     let next = old >> 9;
                     if next != page {
@@ -981,7 +982,7 @@ mod tests {
         original_rows.extend((0..1025).map(|i| add_data(owner, fresh + 0x10000 + i * 8, 0)));
         let initial = imported.with_delta(BlockDelta { added: original_rows, ..Default::default() })?;
         let mut file = Blend::from_raw(initial.to_bytes(Compression::Raw)?)?;
-        assert!(file.layout.unique_data.get(fresh).is_some());
+        assert!(file.layout.unique_data().get(fresh).is_some());
         assert!(file.global_raw(fresh).is_some());
         assert!(file.id_has_owned_reference(original, owner, sdna));
         assert!(file.id_has_owned_reference(fresh, owner, sdna));

@@ -228,21 +228,21 @@ pub(crate) fn values_at_frame(
     warnings: &mut Vec<String>,
     cached_actions: Option<(&[ba_blend::rig::Action], &ba_anim::fmodifier::Stacks)>,
 ) -> Result<(Vec<f32>, f32)> {
+    let actions = action::ActionSampler::new(blend, cached_actions.map(|(actions, _)| actions));
+    values_with_sampler(key, keys, frame, warnings, &actions)
+}
+
+fn values_with_sampler(
+    key: ba_blend::Value<'_>,
+    keys: &ba_blend::shape::ShapeKeys,
+    frame: f32,
+    warnings: &mut Vec<String>,
+    actions: &action::ActionSampler<'_>,
+) -> Result<(Vec<f32>, f32)> {
     let mut weights: Vec<f32> = keys.blocks.iter().map(|block| block.value).collect();
     let mut time = keys.time;
     if let Some(data) = action::anim_data(key) {
-        let owned_actions;
-        let (actions, stacks) = if let Some(pair) = cached_actions {
-            pair
-        } else {
-            let actions: Vec<_> = blend.actions().collect();
-            let stacks = ba_anim::fmodifier::stacks(blend, &actions);
-            owned_actions = (actions, stacks);
-            (owned_actions.0.as_slice(), &owned_actions.1)
-        };
-        let mut values = action::evaluate_with_warnings(
-            &data, actions, frame, &action::Values::new(), stacks, warnings,
-        )?;
+        let mut values = actions.sample(&data, frame, &action::Values::new(), Some(warnings))?;
         if key.follow("adt").is_some_and(|a| a.ptr("drivers.first") != 0)
             && let Ok(drivers) = ba_anim::driver::Drivers::read_at(key, frame)
         {
@@ -268,19 +268,15 @@ pub(super) fn positions_batch_for_object(
     }
     let key = blend.get(keys.old).filter(|value| value.ty() == "Key").context("missing shape key owner")?;
     let prepared = shape::prepare(&keys, mesh)?;
-    let actions = action::anim_data(key).map(|_| {
-        let actions: Vec<_> = blend.actions().collect();
-        let stacks = ba_anim::fmodifier::stacks(blend, &actions);
-        (actions, stacks)
-    });
-    let actions = actions.as_ref().map(|(actions, stacks)| (actions.as_slice(), stacks));
+    let actions = action::ActionSampler::new(blend, None);
     let mut out: Vec<Vec<[f32; 3]>> = Vec::with_capacity(frames.len());
     let mut previous = None;
     let mut warnings = Vec::new();
     for &frame in frames {
         ensure!(frame.is_finite(), "invalid shape key animation frame");
         warnings.clear();
-        let coefficients = coefficients_with_actions(blend, key, &keys, frame, &mut warnings, actions)?;
+        let (weights, time) = values_with_sampler(key, &keys, frame, &mut warnings, &actions)?;
+        let coefficients = shape::coefficients(&keys, &weights, time)?;
         if let Some(positions) = out.last().filter(|_| previous.as_ref() == Some(&coefficients)) {
             out.push(positions.clone());
             continue;

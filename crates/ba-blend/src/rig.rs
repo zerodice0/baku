@@ -732,6 +732,10 @@ pub fn driver_curve(value: Value<'_>) -> Option<FCurve> {
 }
 
 fn parse_fcurve(v: Value<'_>, state: &mut ParseState) -> Option<FCurve> {
+    parse_fcurve_payload(v, state, true)
+}
+
+fn parse_fcurve_payload(v: Value<'_>, state: &mut ParseState, decode: bool) -> Option<FCurve> {
     if v.ty() != "FCurve" {
         return None;
     }
@@ -749,8 +753,6 @@ fn parse_fcurve(v: Value<'_>, state: &mut ParseState) -> Option<FCurve> {
     });
     let member = |f: Option<Field>| f.and_then(|f| v.member(f));
     let int = |f| member(f).map_or(0, |f| f.int(""));
-    let rna_path = member(path).map_or("", Value::string_value).to_owned();
-    let group = member(group).and_then(Value::follow_pointer).map_or("", |g| g.string("name")).to_owned();
     let want = usize::try_from(int(count)).unwrap_or(0);
     let mut keyframes = Vec::new();
     if want != 0 {
@@ -762,6 +764,7 @@ fn parse_fcurve(v: Value<'_>, state: &mut ParseState) -> Option<FCurve> {
             if old != 0
                 && field.follow_pointer().is_some_and(|p| p.ty() == ty)
                 && state.seen_key_arrays.insert(old)
+                && decode
             {
                 let rows = v.array_at(old).take(want);
                 let len = rows.len();
@@ -783,6 +786,11 @@ fn parse_fcurve(v: Value<'_>, state: &mut ParseState) -> Option<FCurve> {
         }
     }
 
+    if !decode {
+        return None;
+    }
+    let rna_path = member(path).map_or("", Value::string_value).to_owned();
+    let group = member(group).and_then(Value::follow_pointer).map_or("", |g| g.string("name")).to_owned();
     let modifiers = parse_modifiers(v);
     let cycles = modifiers.first().and_then(|m| match m.data {
         ModifierData::Cycles(cycles) if m.flag & 9 == 0 => Some(cycles),
@@ -971,11 +979,23 @@ fn parse_channelbag(
     v: Value<'_>,
     slots: &[ActionSlot],
     state: &mut ParseState,
+    sampled_slot: Option<i32>,
 ) -> Option<ActionChannelBag> {
     if !state.mark(v) {
         return None;
     }
     let slot_handle = as_i32(v, "slot_handle");
+    if sampled_slot.is_some_and(|slot| slot == 0 || slot != slot_handle) {
+        // Preserve first ownership of both the curve and its key block even
+        // when this slot will never consume the curve payload.
+        for group in iter_layered_items(v, "group_array", "group_array_num", "groups") {
+            state.mark(group);
+        }
+        for curve in iter_layered_items(v, "fcurve_array", "fcurve_array_num", "fcurves") {
+            parse_fcurve_payload(curve, state, false);
+        }
+        return None;
+    }
     let fast_slot = slots.first().and_then(|first| {
         let index = usize::try_from(i64::from(slot_handle) - i64::from(first.handle)).ok()?;
         slots.get(index).filter(|slot| slot.handle == slot_handle)
@@ -1008,10 +1028,11 @@ fn parse_strip_data(
     v: Value<'_>,
     slots: &[ActionSlot],
     state: &mut ParseState,
+    sampled_slot: Option<i32>,
 ) -> Vec<ActionChannelBag> {
     let mut bags = Vec::new();
-    for bag in layered_items(v, "channelbag_array", "channelbag_array_num", "channelbags") {
-        if let Some(bag) = parse_channelbag(bag, slots, state) {
+    for bag in iter_layered_items(v, "channelbag_array", "channelbag_array_num", "channelbags") {
+        if let Some(bag) = parse_channelbag(bag, slots, state, sampled_slot) {
             bags.push(bag);
         }
     }
@@ -1021,6 +1042,24 @@ fn parse_strip_data(
 /// Read a resolved action without decoding unrelated actions in the file.
 pub fn action(value: Value<'_>) -> Option<Action> {
     (value.ty() == "bAction").then(|| parse_action(value))
+}
+
+/// A cheap classification of action paths; unused keyframe strips may
+/// conservatively match. Sampling still uses the authoritative slot/layer data.
+pub fn action_has_path(action: Value<'_>, mut predicate: impl FnMut(&str) -> bool) -> bool {
+    let mut matches = |curve: Value<'_>| {
+        curve.ty() == "FCurve" && predicate(
+            curve.member_layout("rna_path").or_else(|| curve.member_layout("rna_path_ptr"))
+                .and_then(|member| curve.member(member)).map_or("", Value::string_value),
+        )
+    };
+    action.ty() == "bAction" && (
+        action.list("curves").any(&mut matches)
+        || iter_layered_items(action, "strip_keyframe_data_array", "strip_keyframe_data_array_num", "strip_keyframe_data")
+            .flat_map(|strip| iter_layered_items(strip, "channelbag_array", "channelbag_array_num", "channelbags"))
+            .flat_map(|bag| iter_layered_items(bag, "fcurve_array", "fcurve_array_num", "fcurves"))
+            .any(matches)
+    )
 }
 
 /// Visit keyed channels from enabled Action layers and the legacy curve list
@@ -1095,6 +1134,10 @@ pub fn visit_keyed_action_channels(
 }
 
 fn parse_action(v: Value<'_>) -> Action {
+    parse_action_slots(v, None)
+}
+
+fn parse_action_slots(v: Value<'_>, sampled_slot: Option<i32>) -> Action {
     let mut state = ParseState::new();
     let mut slots = Vec::new();
     for slot in layered_items(v, "slot_array", "slot_array_num", "slots") {
@@ -1135,7 +1178,7 @@ fn parse_action(v: Value<'_>) -> Action {
                     channelbags = source.channelbags.clone();
                 } else {
                     sources.insert(index, (layers.len(), strips.len()));
-                    channelbags = parse_strip_data(data, &slots, &mut state);
+                    channelbags = parse_strip_data(data, &slots, &mut state, sampled_slot);
                 }
             }
             strips.push(ActionStrip {
@@ -1161,10 +1204,11 @@ fn parse_action(v: Value<'_>) -> Action {
     // Blender 4.4+ can also expose the first slot via the legacy curves
     // list for compatibility. Let the authoritative channel bags claim
     // those pointers first so the fallback never steals a slot's curves.
-    let fcurves = v
-        .list("curves")
-        .filter_map(|curve| parse_fcurve(curve, &mut state))
-        .collect();
+    let fcurves = if sampled_slot.is_some() {
+        Vec::new()
+    } else {
+        v.list("curves").filter_map(|curve| parse_fcurve(curve, &mut state)).collect()
+    };
     Action {
         old: v.old(),
         name: v.id_name().to_owned(),
@@ -1203,6 +1247,14 @@ impl Blend<'_> {
         let block = self.id_block_meta(old)?;
         (block.code == *b"AC\0\0").then_some(())?;
         self.get(old).and_then(action)
+    }
+
+    /// Read the layered channels for one sampled slot, retaining strip metadata
+    /// and the same F-Curve/key block alias ordering as the complete Action.
+    pub fn action_for_slot(&self, old: u64, slot: i32) -> Option<Action> {
+        let block = self.id_block_meta(old)?;
+        (block.code == *b"AC\0\0").then_some(())?;
+        self.get(old).filter(|v| v.ty() == "bAction").map(|v| parse_action_slots(v, Some(slot)))
     }
 
     /// Decode only the armature at a known datablock address.
@@ -1772,6 +1824,11 @@ mod tests {
 
         let channels: Vec<_> = action.slot_fcurves(7).collect();
         assert_eq!(channels.len(), 1);
+        let sampled = file.action_for_slot(action.old, 7).unwrap();
+        assert_eq!(sampled.slot_fcurves(7).collect::<Vec<_>>(), channels);
+        let other = file.action_for_slot(action.old, 9).unwrap();
+        assert_eq!(other.slot_fcurves(7).next(), None);
+        assert!(action_has_path(file.get(action.old).unwrap(), |path| path == "location"));
         let curve = channels[0];
         assert_eq!(curve.rna_path, "location");
         assert_eq!(curve.path(), "location");

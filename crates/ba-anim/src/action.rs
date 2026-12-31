@@ -14,8 +14,8 @@ use crate::fcurve;
 use crate::fmodifier::{self, Stacks};
 use anyhow::{Context, Result, ensure};
 use ba_blend::rig::{Action, ActionLayer, AnimData, FCurve, NlaStrip, NlaTrack};
-use std::collections::{BTreeMap, BTreeSet};
-use std::{slice, sync::Arc};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::{cell::RefCell, ops::Deref, rc::Rc, slice, sync::Arc};
 
 #[path = "nla_keying.rs"]
 mod keying;
@@ -93,7 +93,7 @@ pub fn evaluate_with(
     base: &Values,
     _stacks: &Stacks,
 ) -> Result<Values> {
-    evaluate_inner(data, actions, frame, base, &mut CurveStacks { warnings: None })
+    ActionSampler::loaded(actions).sample(data, frame, base, None)
 }
 
 pub fn evaluate_with_warnings(
@@ -104,7 +104,69 @@ pub fn evaluate_with_warnings(
     _stacks: &Stacks,
     warnings: &mut Vec<String>,
 ) -> Result<Values> {
-    evaluate_inner(data, actions, frame, base, &mut CurveStacks { warnings: Some(warnings) })
+    ActionSampler::loaded(actions).sample(data, frame, base, Some(warnings))
+}
+
+/// Frame-local sampling on either an existing evaluation plan or the file.
+/// A cold read loads only action slots requested by the NLA/layer evaluator.
+pub struct ActionSampler<'a> {
+    source: ActionSource<'a>,
+}
+
+enum ActionSource<'a> {
+    Loaded(&'a [Action]),
+    File(&'a ba_blend::Blend<'a>, RefCell<HashMap<(u64, Option<i32>), Option<Rc<Action>>>>),
+}
+
+enum SampledAction<'a> {
+    Loaded(&'a Action),
+    Decoded(Rc<Action>),
+}
+
+impl Deref for SampledAction<'_> {
+    type Target = Action;
+    fn deref(&self) -> &Action {
+        match self {
+            Self::Loaded(action) => action,
+            Self::Decoded(action) => action,
+        }
+    }
+}
+
+impl<'a> ActionSampler<'a> {
+    pub fn new(file: &'a ba_blend::Blend<'a>, loaded: Option<&'a [Action]>) -> Self {
+        loaded.map_or_else(|| Self { source: ActionSource::File(file, RefCell::default()) }, Self::loaded)
+    }
+
+    fn loaded(actions: &'a [Action]) -> Self {
+        Self { source: ActionSource::Loaded(actions) }
+    }
+
+    pub fn sample(&self, data: &AnimData, frame: f32, base: &Values, warnings: Option<&mut Vec<String>>) -> Result<Values> {
+        evaluate_inner(data, self, frame, base, &mut CurveStacks { warnings })
+    }
+
+    fn get(&self, old: u64, slot: Option<i32>) -> Option<SampledAction<'_>> {
+        match &self.source {
+            ActionSource::Loaded(actions) => find_action(actions, old).map(SampledAction::Loaded),
+            ActionSource::File(file, actions) => {
+                let mut actions = actions.borrow_mut();
+                if let Some(action) = actions.get(&(old, None)) {
+                    return action.clone().map(SampledAction::Decoded);
+                }
+                actions.entry((old, slot)).or_insert_with(|| {
+                    match slot {
+                        Some(slot) => file.action_for_slot(old, slot),
+                        None => file.action(old),
+                    }.map(Rc::new)
+                }).clone().map(SampledAction::Decoded)
+            }
+        }
+    }
+
+    fn require(&self, old: u64, slot: Option<i32>) -> Result<SampledAction<'_>> {
+        self.get(old, slot).with_context(|| format!("missing action {old:#x}"))
+    }
 }
 
 struct CurveStacks<'a> {
@@ -113,7 +175,7 @@ struct CurveStacks<'a> {
 
 fn evaluate_inner(
     data: &AnimData,
-    actions: &[Action],
+    actions: &ActionSampler<'_>,
     frame: f32,
     base: &Values,
     stacks: &mut CurveStacks<'_>,
@@ -142,8 +204,8 @@ fn evaluate_inner(
         if data.action == 0 {
             return Ok(base.clone());
         }
-        let action = find_action(actions, data.action)?;
-        return action_values(action, data.slot_handle, frame, base, stacks);
+        let action = actions.require(data.action, Some(data.slot_handle))?;
+        return action_values(&action, data.slot_handle, frame, base, stacks);
     }
 
     evaluate_nla(data, actions, frame, base, stacks)
@@ -177,16 +239,13 @@ fn action_values(
     Ok(values)
 }
 
-fn find_action(actions: &[Action], old: u64) -> Result<&Action> {
+fn find_action(actions: &[Action], old: u64) -> Option<&Action> {
     if actions.len() >= 16
         && let Ok(idx) = actions.binary_search_by_key(&old, |a| a.old)
     {
-        return Ok(&actions[idx]);
+        return Some(&actions[idx]);
     }
-    actions
-        .iter()
-        .find(|action| action.old == old)
-        .with_context(|| format!("missing action {old:#x}"))
+    actions.iter().find(|action| action.old == old)
 }
 
 fn has_flag(flags: i32, mask: i32) -> bool {
@@ -330,7 +389,7 @@ struct SelectedStrip {
 
 fn evaluate_nla(
     data: &AnimData,
-    actions: &[Action],
+    actions: &ActionSampler<'_>,
     frame: f32,
     base: &Values,
     stacks: &mut CurveStacks<'_>,
@@ -367,20 +426,22 @@ fn evaluate_nla(
     }
 
     if is_action_track_evaluated_without_nla(data, has_strips) {
-        let action = find_action(actions, data.action)?;
-        return action_values(action, data.slot_handle, frame, base, stacks);
+        let action = actions.require(data.action, Some(data.slot_handle))?;
+        return action_values(&action, data.slot_handle, frame, base, stacks);
     }
 
     let binding = if tweaking { (data.temporary_action, data.temporary_slot) }
         else { (data.action, data.slot_handle) };
     let mut domain = BTreeSet::new();
     if !soloing && (!tweaking || has_flag(data.flags, ADT_NLA_EVAL_UPPER_TRACKS)) && binding.0 != 0 {
-        let action = find_action(actions, binding.0)?;
-        let action_strip = action_track(data, action, binding.1, false);
+        // The active track's frame mapping uses the range across every slot
+        // and the legacy curves, not only the channels of this binding.
+        let action = actions.require(binding.0, None)?;
+        let action_strip = action_track(data, &action, binding.1, false);
         if let Some(strip) = select_strip(slice::from_ref(&action_strip), frame, stacks)? {
             selected.push(EvaluatedStrip::Clip(strip));
         }
-        add_action_domain(action, binding.1, &mut domain);
+        add_action_domain(&action, binding.1, &mut domain);
     }
     for track in &data.tracks {
         if track_enabled(data, track) {
@@ -407,7 +468,7 @@ fn evaluate_nla(
 }
 
 fn blend_strip(
-    strip: &EvaluatedStrip, actions: &[Action], snapshot: &mut Values, domain: &mut BTreeSet<Key>,
+    strip: &EvaluatedStrip, actions: &ActionSampler<'_>, snapshot: &mut Values, domain: &mut BTreeSet<Key>,
     base: &Values, stacks: &mut CurveStacks<'_>,
 ) -> Result<()> {
     match strip {
@@ -422,10 +483,10 @@ fn blend_strip(
             }
         }
         EvaluatedStrip::Clip(strip) => {
-            let action = find_action(actions, strip.action)?;
+            let action = actions.require(strip.action, Some(strip.slot_handle))?;
             let mut upper = Values::new();
             let (time, offset) = fmodifier::evaluate_time(&strip.modifiers, None, strip.strip_time);
-            for curve in nla_slot_fcurves(action, strip.slot_handle) {
+            for curve in nla_slot_fcurves(&action, strip.slot_handle) {
                 if !evaluatable(curve) { continue; }
                 let mut value = curve_value(curve, time, stacks)?;
                 if curve.flag & fmodifier::FCURVE_MOD_OFF == 0 {
@@ -468,7 +529,7 @@ fn is_action_track_evaluated_without_nla(data: &AnimData, has_strips: bool) -> b
 
 fn tweaked_strip(
     data: &AnimData,
-    actions: &[Action],
+    actions: &ActionSampler<'_>,
     track: &NlaTrack,
 ) -> Result<Option<NlaStrip>> {
     let Some(strip) = track
@@ -486,10 +547,10 @@ fn tweaked_strip(
     };
     let mut tweaked = strip.clone();
     if has_flag(tweaked.flags, NLASTRIP_FLAG_SYNC_LENGTH)
-        && let Some(action) = actions.iter().find(|action| action.old == tweaked.action)
+        && let Some(action) = actions.get(tweaked.action, Some(tweaked.slot_handle))
     {
         let previous_actstart = tweaked.actstart;
-        let (start, end) = action_slot_key_range(action, tweaked.slot_handle);
+        let (start, end) = action_slot_key_range(&action, tweaked.slot_handle);
         tweaked.actstart = start;
         tweaked.actend = end;
         if tweaked.actend <= tweaked.actstart {
@@ -515,11 +576,11 @@ fn tweaked_strip(
     Ok(Some(tweaked))
 }
 
-fn collect_strip_domain(strips: &[NlaStrip], actions: &[Action], domain: &mut BTreeSet<Key>) -> Result<()> {
+fn collect_strip_domain(strips: &[NlaStrip], actions: &ActionSampler<'_>, domain: &mut BTreeSet<Key>) -> Result<()> {
     for strip in strips {
         if strip.action != 0 {
-            let action = find_action(actions, strip.action)?;
-            add_action_domain(action, strip.slot_handle, domain);
+            let action = actions.require(strip.action, Some(strip.slot_handle))?;
+            add_action_domain(&action, strip.slot_handle, domain);
         }
         collect_strip_domain(&strip.strips, actions, domain)?;
     }

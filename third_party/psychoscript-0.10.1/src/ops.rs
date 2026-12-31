@@ -54,10 +54,9 @@ impl Vm {
                 if key == self.names.stack {
                     let v = self.get_stack(*id);
                     if matches!(v, Value::Undef)
-                        && let Kind::HostItems(hooks) = &self.heap[*id as usize].kind
+                        && let Kind::HostItems(hooks, state) = &self.heap[*id as usize].kind
                     {
-                        let get = hooks[0];
-                        return self.host_item_get(*id, get, key, computed);
+                        return self.host_item_get(*id, hooks[0], *state, key, computed);
                     }
                     return Ok(v);
                 }
@@ -67,9 +66,8 @@ impl Vm {
                 }
                 if matches!(v, Value::Undef) {
                     match &self.heap[*id as usize].kind {
-                        Kind::HostItems(hooks) => {
-                            let get = hooks[0];
-                            return self.host_item_get(*id, get, key, computed);
+                        Kind::HostItems(hooks, state) => {
+                            return self.host_item_get(*id, hooks[0], *state, key, computed);
                         }
                         Kind::Promise(_) if !self.has_key(*id, key) => {
                             return Err(self.unawaited());
@@ -306,18 +304,19 @@ impl Vm {
     }
 
     /// A host-items object's key that neither it nor its prototypes have: the host's read (`Kind::HostItems`). A
-    /// symbol is never the host's. The hook's second argument is `computed`: whether the key came from a bracket
-    /// expression.
+    /// symbol is never the host's. `computed` says whether the key came from a bracket expression.
+    /// An instantiated template passes its state as the third argument of the getter.
     #[cold]
     #[inline(never)]
-    fn host_item_get(&mut self, id: Id, get: Value, key: Atom, computed: bool) -> Res {
+    fn host_item_get(&mut self, id: Id, get: Value, state: Slot, key: Atom, computed: bool) -> Res {
         if key <= SYM_LAST || self.has_key(id, key) || !self.is_callable(&get) {
             return Ok(Value::Undef);
         }
         let k = Value::Str(self.atoms.atom_str(key));
         let outer = self.op_access;
         self.op_access = false;
-        let r = self.call(&get, Value::Obj(id), &[k, Value::Bool(computed)]);
+        let args = [k, Value::Bool(computed), state.get()];
+        let r = self.call(&get, Value::Obj(id), &args[..if state == Slot::UNDEF { 2 } else { 3 }]);
         self.op_access = outer;
         r
     }
@@ -692,7 +691,7 @@ impl Vm {
             Kind::Array(_)
                 | Kind::Arguments(_)
                 | Kind::Ordinary
-                | Kind::HostItems(_)
+                | Kind::HostItems(..)
                 | Kind::Error(_)
         ) {
             return false;
@@ -740,7 +739,7 @@ impl Vm {
                         p_len += 1;
                     }
                 }
-            } else if !matches!(o.kind, Kind::Ordinary | Kind::HostItems(_) | Kind::Error(_)) {
+            } else if !matches!(o.kind, Kind::Ordinary | Kind::HostItems(..) | Kind::Error(_)) {
                 continue;
             }
             if !spill {
@@ -810,7 +809,7 @@ impl Vm {
                     }
                     s.obj()
                 }));
-            } else if !matches!(o.kind, Kind::Ordinary | Kind::HostItems(_) | Kind::Error(_)) {
+            } else if !matches!(o.kind, Kind::Ordinary | Kind::HostItems(..) | Kind::Error(_)) {
                 continue;
             }
             pending.extend(
@@ -887,7 +886,7 @@ impl Vm {
             && let Value::Obj(id) = o
             && (self.accessor_on_chain(*id, key).is_some()
                 || (key > SYM_LAST
-                    && matches!(&self.heap[*id as usize].kind, Kind::HostItems(hooks) if self.is_callable(&hooks[1]))
+                    && matches!(&self.heap[*id as usize].kind, Kind::HostItems(hooks, _) if self.is_callable(&hooks[1]))
                     && !self.has_key(*id, key)))
         {
             return Ok(());
@@ -1058,7 +1057,7 @@ impl Vm {
     ) -> Result<(), Value> {
         match &self.heap[id as usize].kind {
             Kind::Promise(_) if !self.has_key(id, key) => return Err(self.unawaited()),
-            Kind::HostItems(hooks) => {
+            Kind::HostItems(hooks, _) => {
                 let set = hooks[1];
                 if let Some(r) = self.host_item_set(id, set, key, val, computed) {
                     return r;
@@ -1440,7 +1439,7 @@ impl Vm {
         {
             return r;
         }
-        if let Kind::HostItems(hooks) = &self.heap[id as usize].kind
+        if let Kind::HostItems(hooks, _) = &self.heap[id as usize].kind
             && key > SYM_LAST
             && !self.has_key(id, key)
         {
@@ -1785,7 +1784,7 @@ impl Vm {
         }
         if matches!(
             self.heap[id as usize].kind,
-            Kind::Ordinary | Kind::Error(_) | Kind::HostItems(_)
+            Kind::Ordinary | Kind::Error(_) | Kind::HostItems(..)
         ) {
             match &self.heap[id as usize].props {
                 Props::Empty => return Ok(Vec::new()),

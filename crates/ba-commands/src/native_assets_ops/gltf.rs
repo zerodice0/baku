@@ -6,12 +6,12 @@ use super::{
         ArmatureMotion, BoneKeys, BoneMotion, Camera, Joint, Light, LightKind, Material, Mesh, Model,
         MorphMotion, MorphTarget, Motion, Projection, Skin, Target, Texture, UvTransform,
         VariantMapping, rows,
-        take_frames, y_up_to_z_up,
+        normal_transform, take_frames, transform_normal, y_up_to_z_up,
     },
 };
 use ba_imaging::texture_cap::{TextureUse, cap_texture};
 use base64::Engine;
-use glam::{Mat4, Vec3};
+use glam::{DMat3, Mat4, Vec3};
 use serde_json::{Value, json};
 use std::{
     borrow::Cow,
@@ -398,12 +398,25 @@ impl<'a, T: gltf::accessor::Item + bytemuck::Pod> AccessorRows<'a, T> {
         }
     }
 
-    fn append(self, output: &mut Vec<T>) {
+    fn len(&self) -> usize {
         match self {
-            Self::Packed(rows) => output.extend_from_slice(rows),
-            Self::Strided(bytes, stride) => output.extend(bytes.chunks(stride).map(T::from_slice)),
-            Self::Owned(rows) if output.is_empty() => *output = rows,
-            Self::Owned(rows) => output.extend(rows),
+            Self::Packed(rows) => rows.len(),
+            Self::Owned(rows) => rows.len(),
+            Self::Strided(bytes, stride) => bytes.len().div_ceil(*stride),
+        }
+    }
+
+    fn append_mapped(self, output: &mut Vec<T>, mut transform: impl FnMut(T) -> T) {
+        match self {
+            Self::Packed(rows) => output.extend(rows.iter().copied().map(transform)),
+            Self::Strided(bytes, stride) => output.extend(bytes.chunks(stride).map(T::from_slice).map(transform)),
+            Self::Owned(mut rows) if output.is_empty() => {
+                for row in &mut rows {
+                    *row = transform(*row);
+                }
+                *output = rows;
+            }
+            Self::Owned(rows) => output.extend(rows.into_iter().map(transform)),
         }
     }
 
@@ -418,7 +431,7 @@ impl<'a, T: gltf::accessor::Item + bytemuck::Pod> AccessorRows<'a, T> {
     fn make_owned(&mut self) -> &mut Vec<T> {
         if !matches!(self, Self::Owned(_)) {
             let mut rows = Vec::new();
-            std::mem::replace(self, Self::Packed(&[])).append(&mut rows);
+            std::mem::replace(self, Self::Packed(&[])).append_mapped(&mut rows, |row| row);
             *self = Self::Owned(rows);
         }
         match self {
@@ -475,6 +488,8 @@ impl IndexColumn<'_> {
     fn fits(&self, count: u32) -> bool {
         match self {
             Self::Sequential(_) => true,
+            Self::Bytes { width: 1, .. } if count > u32::from(u8::MAX) => true,
+            Self::Bytes { width: 2, .. } if count > u32::from(u16::MAX) => true,
             Self::Bytes { bytes, stride: 2, width: 2, .. } => bytes.as_chunks::<2>().0.iter()
                 .all(|&row| u32::from(u16::from_le_bytes(row)) < count),
             Self::Bytes { bytes, stride: 4, width: 4, .. } => bytes.as_chunks::<4>().0.iter()
@@ -1018,6 +1033,8 @@ fn decode(
     let up = y_up_to_z_up();
     let mut visited = BTreeSet::new();
     let (variant_count, material_count) = (model.variants.len(), model.materials.len());
+    // The fixed basis rotation preserves handedness, so there is no winding change.
+    let normal_up = normal_transform(DMat3::from_mat4(up.as_dmat4()), false);
     let decode_mesh = |node: &gltf::Node<'_>, source: &gltf::Mesh<'_>, bound: Option<&[Mat4]>|
         -> Result<(Mesh, usize), String>
     {
@@ -1116,6 +1133,7 @@ fn decode(
             .map(|w| w.to_vec())
             .unwrap_or_default();
         let mut morph_deltas: Vec<Vec<[f32; 3]>> = vec![Vec::new(); morph_count];
+        let mut pending_up = Vec::new();
         for (prim_idx, primitive) in source.primitives().enumerate() {
             let reader = primitive.reader(|buffer| buffers.get(buffer.index()).map(Cow::as_ref));
             let Some(positions) = primitive.get(&gltf::Semantic::Positions)
@@ -1125,11 +1143,18 @@ fn decode(
             // A mesh indexes its vertices in 32 bits.
             let too_many = || format!("mesh '{}' has more vertices than it can index", mesh.name);
             let base = u32::try_from(mesh.positions.len()).map_err(|_| too_many())?;
-            positions.append(&mut mesh.positions);
-            let positions = &mut mesh.positions[base as usize..];
             let vert_count = positions.len();
             let mut normals = primitive.get(&gltf::Semantic::Normals)
                 .and_then(|accessor| AccessorRows::<[f32; 3]>::read(accessor, &buffers));
+            // A synthesized face normal uses the original coordinates before
+            // rotating both columns. Reordering its arithmetic changes bits.
+            let needs_face_normals = has_normals && normals.is_none();
+            if needs_face_normals {
+                pending_up.push(base as usize..base as usize + vert_count);
+            }
+            let to_z_up = |p: [f32; 3]| {
+                if needs_face_normals { p } else { up.transform_point3(p.into()).to_array() }
+            };
             let mut vertex_blends: Vec<Mat4> = Vec::new();
             if let Some(bound) = bound {
                 // Read ALL JOINTS_n / WEIGHTS_n sets (0, 1, 2, ...), not only set 0!
@@ -1205,7 +1230,8 @@ fn decode(
                         held.push((joint as u32, 1.));
                         blend
                     };
-                    positions[vertex] = blend.transform_point3(positions[vertex].into()).to_array();
+                    let position = positions.get(vertex).expect("accessor row in range");
+                    mesh.positions.push(to_z_up(blend.transform_point3(position.into()).to_array()));
                     if let Some(normals) = &mut normal_values
                         && let Some(normal) = normals.get_mut(vertex)
                     {
@@ -1219,6 +1245,8 @@ fn decode(
                     }
                     mesh.weights.push(held);
                 }
+            } else {
+                positions.append_mapped(&mut mesh.positions, to_z_up);
             }
             // Read morph target position deltas for this primitive (transformed into bind pose if skinned).
             if morph_count > 0 {
@@ -1343,7 +1371,8 @@ fn decode(
                 mesh.face_slots.push(slot);
                 for i in triangle {
                     if has_normals {
-                        mesh.normals.push(normals.as_ref().and_then(|n| n.get(i as usize)).unwrap_or_default());
+                        let normal = normals.as_ref().and_then(|normals| normals.get(i as usize));
+                        mesh.normals.push(normal.map_or([0.; 3], |n| transform_normal(normal_up, n)));
                     }
                     if has_uvs {
                         // glTF's v axis points down.
@@ -1401,8 +1430,11 @@ fn decode(
                 mesh.custom_attrs.push((cname, width, buf));
             }
         }
-        for (ti, deltas) in morph_deltas.into_iter().enumerate() {
+        for (ti, mut deltas) in morph_deltas.into_iter().enumerate() {
             if deltas.len() == mesh.positions.len() {
+                for delta in &mut deltas {
+                    *delta = up.transform_vector3((*delta).into()).to_array();
+                }
                 let tname = target_names
                     .get(ti)
                     .cloned()
@@ -1421,8 +1453,13 @@ fn decode(
         } else {
             for face in unlit {
                 let corners = face * 3..face * 3 + 3;
-                let normal = mesh.face_normal(corners.clone()).to_array();
+                let normal = transform_normal(normal_up, mesh.face_normal(corners.clone()).to_array());
                 mesh.normals[corners].fill(normal);
+            }
+        }
+        for range in pending_up {
+            for p in &mut mesh.positions[range] {
+                *p = up.transform_point3((*p).into()).to_array();
             }
         }
         if !any_uvs {
@@ -1431,9 +1468,6 @@ fn decode(
         if mesh.slots.iter().all(Option::is_none) {
             mesh.slots.clear();
             mesh.face_slots.clear();
-        }
-        if !mesh.positions.is_empty() {
-            mesh.apply(up);
         }
         Ok((mesh, loose))
     };
@@ -2183,7 +2217,7 @@ impl CurveValues<'_> {
 }
 
 impl Curve<'_> {
-    fn sample(&self, time: f32) -> [f32; 4] {
+    fn sample(&self, time: f32, next: &mut usize) -> [f32; 4] {
         use gltf::animation::{Interpolation, Property};
         let cubic = self.interpolation == Interpolation::CubicSpline;
         let value = |key: usize| self.values.row(if cubic { key * 3 + 1 } else { key });
@@ -2202,7 +2236,15 @@ impl Curve<'_> {
         if time >= self.times[last] {
             return unit(value(last));
         }
-        let next = self.times.partition_point(|at| *at <= time).clamp(1, last);
+        if time >= self.times[*next - 1] {
+            while *next < last && self.times[*next] <= time {
+                *next += 1;
+            }
+        } else {
+            // A snapped STEP boundary may sample before the previous time.
+            *next = self.times.partition_point(|at| *at <= time).clamp(1, last);
+        }
+        let next = *next;
         let (t0, t1) = (self.times[next - 1], self.times[next]);
         let span = t1 - t0;
         let s = if span > 0. { (time - t0) / span } else { 0. };
@@ -2710,6 +2752,16 @@ fn bake(
         let mut sampled = local_matrices.to_vec();
         let mut local = rest.clone();
         let keyed_order: Vec<_> = moving_order.iter().copied().filter(|&node| keyed[node]).collect();
+        let mut needs_world = vec![false; keyed.len()];
+        for &(node, _) in &moving_targets {
+            let mut node = node;
+            while moving[node] && !std::mem::replace(&mut needs_world[node], true) {
+                let Some(parent) = parents[node] else { break };
+                node = parent;
+            }
+        }
+        moving_order.retain(|&node| needs_world[node]);
+        let mut next_keys = vec![1; curves.len()];
         for (_sample, &frame) in frames.iter().enumerate() {
             #[cfg(feature = "script")]
             if _sample % 16 == 0 && crate::native_script_ops::budget_expired() {
@@ -2719,8 +2771,8 @@ fn bake(
             for &node in &keyed_order {
                 local[node] = rest[node];
             }
-            for curve in &curves {
-                let value = curve.sample(time);
+            for (curve, next) in curves.iter().zip(&mut next_keys) {
+                let value = curve.sample(time, next);
                 let (translation, rotation, scale) = &mut local[curve.node];
                 match curve.property {
                     Property::Translation => translation.copy_from_slice(&value[..3]),
@@ -2729,15 +2781,15 @@ fn bake(
                     Property::MorphTargetWeights => {}
                 }
             }
+            for &node in &keyed_order {
+                let (translation, rotation, scale) = local[node];
+                sampled[node] = Mat4::from_scale_rotation_translation(
+                    scale.into(),
+                    glam::Quat::from_array(rotation),
+                    translation.into(),
+                );
+            }
             for &node in &moving_order {
-                if keyed[node] {
-                    let (translation, rotation, scale) = local[node];
-                    sampled[node] = Mat4::from_scale_rotation_translation(
-                        scale.into(),
-                        glam::Quat::from_array(rotation),
-                        translation.into(),
-                    );
-                }
                 let matrix = sampled[node];
                 world[node] = parents[node].map_or(matrix, |parent| world[parent] * matrix);
             }

@@ -239,7 +239,7 @@ fn to_data_inner(
                     }
                     Data::Object(map)
                 }
-                Kind::Ordinary | Kind::HostItems(_) | Kind::Arguments(_) => {
+                Kind::Ordinary | Kind::HostItems(..) | Kind::Arguments(_) => {
                     let mut map = Vec::new();
                     for (k, val) in vm.own_entries(id)? {
                         if vm.atoms.text(k) == "__proto__" {
@@ -1038,7 +1038,7 @@ fn json_entries(vm: &mut Vm, id: Id, allow: Option<&[Atom]>) -> Result<Vec<(Atom
             );
             e
         }
-        Kind::Ordinary | Kind::HostItems(_) | Kind::Arguments(_) => vm.own_entries(id)?,
+        Kind::Ordinary | Kind::HostItems(..) | Kind::Arguments(_) => vm.own_entries(id)?,
         _ => Vec::new(),
     };
     Ok(match allow {
@@ -1073,7 +1073,7 @@ fn push_walk_keys(vm: &mut Vm, id: Id, allow: Option<Id>) -> Result<usize, Value
             vm.stack
                 .extend(keys.into_iter().map(|k| key_slot(&vm.atoms, k)));
         }
-        Kind::Ordinary | Kind::HostItems(_) => {
+        Kind::Ordinary | Kind::HostItems(..) => {
             // Without index keys, the own keys are the enumerable string-keyed properties in their order.
             let mut has_int = false;
             match &vm.heap[id as usize].props {
@@ -2710,7 +2710,7 @@ fn format_inner(vm: &mut Vm, out: &mut String, v: &Value, seen: &mut Vec<Id>) ->
                     let s = vm.class_shown(id);
                     out.push_str(&s);
                 }
-                Kind::Ordinary | Kind::HostItems(_) | Kind::Arguments(_) => {
+                Kind::Ordinary | Kind::HostItems(..) | Kind::Arguments(_) => {
                     // An instance of a class shows its class's name first.
                     if let Some(name) = vm.instance_class_name(id) {
                         out.push_str(&name);
