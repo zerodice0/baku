@@ -345,6 +345,7 @@ pub struct Bytes {
 pub fn storage(vm: &Vm, store: Id) -> &[u8] {
     match &vm.heap[store as usize].kind {
         Kind::Storage(data) => data,
+        Kind::SmallStorage(data, len) => &data[..*len as usize],
         _ => &[],
     }
 }
@@ -353,10 +354,7 @@ pub fn storage(vm: &Vm, store: Id) -> &[u8] {
 /// barrier, as bytes hold no references: this reads the heap past it.
 #[inline(always)]
 pub fn storage_mut(vm: &mut Vm, store: Id) -> &mut [u8] {
-    match vm.heap.bytes_of(store) {
-        Some(data) => data.as_mut_slice(),
-        None => &mut [],
-    }
+    vm.heap.byte_slice_of(store)
 }
 
 /// A new storage object holding `data`.
@@ -603,6 +601,23 @@ fn to_u8_slow(n: f64) -> u8 {
         return 0;
     }
     n.trunc().rem_euclid(256.0) as u8
+}
+
+/// Tiny Float32Array values need no separate byte allocation.
+pub(crate) fn new_small_f32(vm: &mut Vm, values: &[f32]) -> Value {
+    super::ensure(vm, group_of(Elem::F32));
+    let mut data = [0; 16];
+    for (word, value) in data.as_chunks_mut::<4>().0.iter_mut().zip(values) {
+        *word = value.to_le_bytes();
+    }
+    let len = values.len() * 4;
+    if let Some(meter) = vm.heap_meter.as_deref_mut() {
+        meter.debt += len as u64;
+    }
+    let store = vm.alloc(Obj::new(None, Kind::SmallStorage(data, len as u8)));
+    let proto = vm.realm.std.typed_proto(Elem::F32);
+    let view = Bytes::whole(store, len, Elem::F32, false);
+    Value::Obj(vm.alloc(Obj::new(Some(proto), Kind::Bytes(Box::new(view)))))
 }
 
 /// A new typed array (or `ArrayBuffer`) of `elem` over `data`.

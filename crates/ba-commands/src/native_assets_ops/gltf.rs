@@ -49,7 +49,7 @@ pub fn container(bytes: &[u8]) -> Result<Container, String> {
     Ok(Container { json, bin: bin.map(<[u8]>::to_vec) })
 }
 
-fn container_view(bytes: &[u8]) -> Result<(Value, Option<&[u8]>), String> {
+pub(super) fn container_view(bytes: &[u8]) -> Result<(Value, Option<&[u8]>), String> {
     if !bytes.starts_with(b"glTF") {
         let json = serde_json::from_slice(bytes).map_err(|e| format!("invalid glTF JSON: {e}"))?;
         return Ok((json, None));

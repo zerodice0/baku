@@ -38,14 +38,15 @@ impl RnaRef {
         })
     }
 
-    /// Map an ID collection in RNA order, with its already resolved record.
-    pub fn map_ids<T>(
-        engine: &NativeEngine, kind: Kind,
-        mut map: impl FnMut(Handle, ba_blend::Value<'_>) -> T,
-    ) -> Vec<T> {
+    /// Visit an ID collection in RNA order with its already resolved record.
+    pub fn map_ids<'a, T, F>(
+        engine: &'a NativeEngine, kind: Kind, mut map: F,
+    ) -> impl Iterator<Item = T> + use<'a, T, F>
+    where F: FnMut(Handle, ba_blend::Value<'a>) -> T,
+    {
         let mut ids = Vec::with_capacity(engine.document().id_count(kind.code()));
         let mut library_offset = None;
-        ids.extend(Self::id_rows(engine, kind).map(|(handle, value)| {
+        ids.extend(engine.document().ids(kind.code()).map(|value| {
             let sdna = value.sdna();
             let offset = match library_offset {
                 Some((cached, offset)) if cached == sdna => offset,
@@ -65,10 +66,11 @@ impl RnaRef {
                 }
                 (u64::from_be_bytes(prefix), name.get(prefix.len()..).unwrap_or_default())
             });
-            (local_name, map(handle, value))
+            (local_name, value)
         }));
         // Linked IDs compare equal so the stable sort preserves file order.
-        let order = |(a, _): &(Option<(u64, &[u8])>, T), (b, _): &(Option<(u64, &[u8])>, T)| match (a, b) {
+        type Row<'a> = (Option<(u64, &'a [u8])>, ba_blend::Value<'a>);
+        let order = |(a, _): &Row<'a>, (b, _): &Row<'a>| match (a, b) {
             (Some((a, rest_a)), Some((b, rest_b))) => a.cmp(b).then_with(|| {
                 rest_a.iter().map(u8::to_ascii_lowercase).cmp(rest_b.iter().map(u8::to_ascii_lowercase))
             }),
@@ -79,7 +81,11 @@ impl RnaRef {
         if !ids.is_sorted_by(|a, b| order(a, b).is_le()) {
             ids.sort_by(order);
         }
-        ids.into_iter().map(|(_, mapped)| mapped).collect()
+        ids.into_iter().filter_map(move |(_, value)| {
+            let key = super::Key::id(value.old());
+            let generation = engine.doc.lifetimes.known_id(key.old)?;
+            Some(map(Handle { key, generation, row: None }, value))
+        })
     }
 
     pub fn len(&self, engine: &NativeEngine) -> Result<usize> {
@@ -91,7 +97,7 @@ impl RnaRef {
 
     pub fn items(&self, engine: &NativeEngine) -> Result<Vec<Handle>> {
         match self {
-            Self::Ids(kind) => Ok(Self::map_ids(engine, *kind, |handle, _| handle)),
+            Self::Ids(kind) => Ok(Self::map_ids(engine, *kind, |handle, _| handle).collect()),
             Self::Children(h, key) => engine.collection_items(*h, key),
             Self::Selected => engine.selected_objects(),
             _ => Err(ShimError::invalid("not an RNA collection")),

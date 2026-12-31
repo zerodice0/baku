@@ -167,51 +167,13 @@ pub use surface::world_settings::{SceneColorSettings, extract_color_settings, ex
 #[derive(Debug)]
 pub struct PreviewPolygons {
     vertex_count: usize,
-    face_offsets: PolygonIndices,
-    corner_verts: PolygonIndices,
-    sharp_face: Vec<bool>,
-    material_indices: Vec<i32>,
+    face_offsets: ba_blend::mesh::MeshColumn<i32>,
+    corner_verts: ba_blend::mesh::MeshColumn<i32>,
+    sharp_face: ba_blend::mesh::MeshColumn<bool>,
+    material_indices: ba_blend::mesh::MeshColumn<i32>,
+    has_custom_normals: bool,
     flat_geometric_normals: bool,
     row_plan: std::sync::OnceLock<Option<geometry::MeshRowPlan>>,
-}
-
-enum PolygonIndices {
-    Owned(Vec<i32>),
-    Mapped(ba_blend::codec::BlockPayload),
-}
-
-impl std::fmt::Debug for PolygonIndices {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let kind = match self {
-            Self::Owned(_) => "Owned",
-            Self::Mapped(_) => "Mapped",
-        };
-        f.debug_tuple(kind).field(&self.as_slice().len()).finish()
-    }
-}
-
-impl PolygonIndices {
-    fn mapped_values(bytes: &ba_blend::codec::BlockPayload) -> Option<&[i32]> {
-        if cfg!(target_endian = "big") {
-            return None;
-        }
-        let contiguous = bytes.chunks().next().filter(|chunk| chunk.len() == bytes.len())?;
-        bytemuck::try_cast_slice(contiguous).ok()
-    }
-
-    fn share_if_identical(self, payload: ba_blend::codec::BlockPayload) -> Self {
-        if Self::mapped_values(&payload) == Some(self.as_slice()) {
-            return Self::Mapped(payload);
-        }
-        self
-    }
-
-    fn as_slice(&self) -> &[i32] {
-        match self {
-            Self::Owned(values) => values,
-            Self::Mapped(bytes) => Self::mapped_values(bytes).expect("contiguous aligned polygon indices"),
-        }
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -260,40 +222,28 @@ impl PreviewPolygons {
             && mesh.sharp_face.iter().all(|&flat| flat)
     }
 
-    fn take_from(mesh: &mut ba_blend::mesh::Mesh, vertex_count: usize) -> Self {
+    fn matches_mesh(&self, mesh: &ba_blend::mesh::Mesh) -> bool {
+        fn same<T: PartialEq>(left: &ba_blend::mesh::MeshColumn<T>, right: &ba_blend::mesh::MeshColumn<T>) -> bool {
+            let (left, right) = (left.as_slice(), right.as_slice());
+            std::ptr::eq(left, right) || left == right
+        }
+        self.vertex_count == mesh.positions.len()
+            && self.has_custom_normals == mesh.custom_normals.is_some()
+            && same(&self.face_offsets, &mesh.face_offsets)
+            && same(&self.corner_verts, &mesh.corner_verts)
+            && same(&self.sharp_face, &mesh.sharp_face)
+            && same(&self.material_indices, &mesh.material_indices)
+    }
+
+    fn from_mesh(mesh: &ba_blend::mesh::Mesh, vertex_count: usize) -> Self {
         Self {
             vertex_count,
+            has_custom_normals: mesh.custom_normals.is_some(),
             flat_geometric_normals: Self::flat_geometric_normals(mesh),
-            face_offsets: PolygonIndices::Owned(std::mem::take(mesh.face_offsets.make_mut())),
-            corner_verts: PolygonIndices::Owned(std::mem::take(mesh.corner_verts.make_mut())),
-            sharp_face: std::mem::take(mesh.sharp_face.make_mut()),
-            material_indices: std::mem::take(mesh.material_indices.make_mut()),
-            row_plan: Default::default(),
-        }
-    }
-
-    fn take_authored(blend: &Blend<'_>, mesh: &mut ba_blend::mesh::Mesh, vertex_count: usize) -> Self {
-        let mut polygons = Self::take_from(mesh, vertex_count);
-        // Small and derived topology has little to gain from retaining mapped ranges.
-        let view = polygons.view();
-        if view.corner_verts.len() >= 16 * 1024
-            && let Some([offsets, corners]) =
-                blend.mapped_polygon_columns(mesh.old, view.face_offsets.len(), view.corner_verts.len())
-        {
-            polygons.face_offsets = polygons.face_offsets.share_if_identical(offsets);
-            polygons.corner_verts = polygons.corner_verts.share_if_identical(corners);
-        }
-        polygons
-    }
-
-    fn copy_from(mesh: &ba_blend::mesh::Mesh) -> Self {
-        Self {
-            vertex_count: mesh.positions.len(),
-            flat_geometric_normals: Self::flat_geometric_normals(mesh),
-            face_offsets: PolygonIndices::Owned(mesh.face_offsets.to_vec()),
-            corner_verts: PolygonIndices::Owned(mesh.corner_verts.to_vec()),
-            sharp_face: mesh.sharp_face.to_vec(),
-            material_indices: mesh.material_indices.to_vec(),
+            face_offsets: mesh.face_offsets.clone(),
+            corner_verts: mesh.corner_verts.clone(),
+            sharp_face: mesh.sharp_face.clone(),
+            material_indices: mesh.material_indices.clone(),
             row_plan: Default::default(),
         }
     }
@@ -307,17 +257,10 @@ struct PreviewTopology {
 }
 
 impl PreviewTopology {
-    fn lower(&mut self, mesh: Arc<ba_blend::mesh::Mesh>) -> Arc<PreviewPolygons> {
-        let key = eval::evaluated_geometry_cache::preview_key(&mesh);
-        Arc::clone(self.entries.entry(key).or_insert_with(|| {
-            Arc::new(match Arc::try_unwrap(mesh) {
-                Ok(mut mesh) => {
-                    let vertices = mesh.positions.len();
-                    PreviewPolygons::take_from(&mut mesh, vertices)
-                }
-                Err(mesh) => PreviewPolygons::copy_from(&mesh),
-            })
-        }))
+    fn lower(&mut self, mesh: &ba_blend::mesh::Mesh) -> Arc<PreviewPolygons> {
+        let key = eval::evaluated_geometry_cache::preview_key(mesh);
+        Arc::clone(self.entries.entry(key)
+            .or_insert_with(|| Arc::new(PreviewPolygons::from_mesh(mesh, mesh.positions.len()))))
     }
 }
 
@@ -1215,7 +1158,7 @@ fn sidecar_cannot_change_a_hidden_shared_user_or_child() -> Result<()> {
 #[derive(Default)]
 pub struct EvalCache(std::sync::Mutex<EvalCacheInner>, GeometryCache, AuthoredCages, rigs::SkinPrograms,
                      particles::playback::Cache, rigid::Playback, std::sync::atomic::AtomicBool,
-                     ba_blend::mesh::DecodedMeshes, eval_plan::ActionCache);
+                     ba_blend::mesh::DecodedMeshes, eval_plan::ActionCache, AuthoredStreams);
 
 impl EvalCache {
     /// Whether an evaluation through this cache looked up a file outside the document.
@@ -1274,6 +1217,36 @@ impl EvalCache {
         let counts = file.validated_mesh_counts(mesh);
         entries.counts.insert(old, (revision, counts));
         counts
+    }
+
+    /// Fill the same revision-keyed proof cache a scalar query uses. Rejected
+    /// proofs remain opaque until a caller actually asks for that mesh.
+    pub(crate) fn prevalidate_cage_counts<T>(
+        &self, file: &Blend<'_>, read: impl FnOnce(&dyn Fn(u64) -> Option<[usize; 4]>) -> T,
+    ) -> T {
+        use rayon::prelude::*;
+        let missing: Vec<_> = {
+            let entries = self.2.0.lock().unwrap_or_else(|error| error.into_inner());
+            file.ids("ME").filter_map(|mesh| {
+                let revision = file.id_revision(mesh.old())?;
+                (!entries.counts.get(&mesh.old()).is_some_and(|entry| entry.0 == revision))
+                    .then_some((mesh, revision))
+            }).collect()
+        };
+        let proved: Vec<_> = missing.into_par_iter().map(|(mesh, revision)| {
+            #[cfg(test)]
+            EVAL_COUNTS.with(|counts| counts.borrow_mut().mesh_count_validations += 1);
+            (mesh.old(), (revision, file.validated_mesh_counts(mesh)))
+        }).collect();
+        let mut entries = self.2.0.lock().unwrap_or_else(|error| error.into_inner());
+        entries.counts.extend(proved);
+        read(&|mesh| {
+            let (revision, proof) = entries.counts.get(&mesh)?;
+            if *revision != file.id_revision(mesh)? {
+                return None;
+            }
+            proof.map(|(counts, _)| counts)
+        })
     }
 }
 
@@ -1462,6 +1435,7 @@ impl EvalCache {
         self.1.reclaim();
         *self.2.0.lock().unwrap_or_else(|e| e.into_inner()) = AuthoredCageEntries::default();
         self.7.clear();
+        self.9.clear();
     }
 
     pub(crate) fn can_reuse_static_snapshot(&self, plan_rev: u64, snapshot: &Snapshot) -> bool {
@@ -1472,6 +1446,30 @@ impl EvalCache {
                 && last.plan.as_ref().is_some_and(|plan| plan.can_incremental
                     && (!plan.path_dependent || plan.can_pose_incremental))
                 && last.snapshot.as_ref().is_some_and(|cached| cached.root() == snapshot.root())
+        })
+    }
+
+    pub(crate) fn has_frame_invariant_lowering(
+        &self, sidecar: &BlendSidecar, path: &Path, rev: u64,
+    ) -> bool {
+        let blend = sidecar.blend();
+        let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        let guard = self.0.lock().unwrap_or_else(|error| error.into_inner());
+        guard.last.as_ref().is_some_and(|last| {
+            last.authored_rev == Some(rev)
+                && last.namespace == sidecar.namespace() && last.document_id == sidecar.document_id()
+                && last.dir == dir && last.source_stem.as_deref() == path.file_stem()
+                && last.evaluation == blend.evaluation()
+                && last.snapshot.is_some()
+                && last.warnings.is_empty() && last.external_cache_inputs.is_empty()
+                && !last.has_time_mods
+                && last.plan.as_ref().is_some_and(|plan| {
+                    plan.can_incremental && !plan.path_dependent
+                        && plan.adt_owners.is_empty()
+                        && plan.dyn_xform_obs.is_empty() && plan.dyn_geom_obs.is_empty()
+                        && plan.dyn_materials.is_empty() && !plan.world_dynamic
+                        && plan.dyn_light_obs.is_empty() && plan.dyn_camera_obs.is_empty()
+                })
         })
     }
 
@@ -4397,10 +4395,39 @@ struct CopiedMeshes {
     shared: HashMap<Id, Id>,
 }
 
+type AuthoredGeometry = (graph::Mesh, Option<Arc<PreviewPolygons>>);
+
 #[derive(Default)]
-struct AuthoredStreams {
-    entries: HashMap<[u8; 32], (graph::Mesh, Option<Arc<PreviewPolygons>>)>,
+struct AuthoredStreams(std::sync::Mutex<AuthoredStreamEntries>);
+
+#[derive(Default)]
+struct AuthoredStreamEntries {
+    entries: HashMap<[u8; 32], AuthoredGeometry>,
     bytes: usize,
+}
+
+#[test]
+fn authored_streams_share_rows_without_sharing_material_bindings() -> Result<()> {
+    let cache = AuthoredStreams::default();
+    let mesh = ba_blend::mesh::Mesh {
+        positions: vec![[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]].into(),
+        face_offsets: vec![0, 3].into(),
+        corner_verts: vec![0, 1, 2].into(),
+        ..Default::default()
+    };
+    let (a, polygons_a) = cache.lower(&mesh, vec![[1; 16]])?;
+    let (b, polygons_b) = cache.lower(&mesh, vec![[2; 16]])?;
+    assert!(a.indices.is_shared_with(&b.indices));
+    assert!(a.normals.is_shared_with(&b.normals));
+    assert!(Arc::ptr_eq(&polygons_a.unwrap(), &polygons_b.unwrap()));
+    assert_eq!(b.slots, [[2; 16]]);
+
+    let moved = Arc::new(mesh).with_replaced_positions(vec![[0., 0., 0.], [1., 0., 0.], [0., 1., 1.]], false);
+    let (updated, _) = cache.lower(&moved, vec![[1; 16]])?;
+    let cold = geometry::lower(&moved, vec![[1; 16]])?;
+    assert_eq!(updated.normals, cold.normals);
+    assert_ne!(updated.normals, a.normals);
+    Ok(())
 }
 
 impl AuthoredStreams {
@@ -4422,34 +4449,31 @@ impl AuthoredStreams {
             + triangles * size_of::<[u32; 3]>() <= Self::MAX_BYTES
     }
 
-    /// `ahead` holds the key and output of this same mesh and slot table.
-    fn lower(
-        &mut self, mesh: &ba_blend::mesh::Mesh, slots: Vec<Id>, ahead: Option<(graph::H, graph::Mesh)>,
-    ) -> Result<(graph::Mesh, Option<Arc<PreviewPolygons>>)> {
-        if !mesh.colors.is_empty() {
+    fn clear(&self) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = AuthoredStreamEntries::default();
+    }
+
+    /// This caches only conversion of validated typed mesh columns. Material
+    /// attributes and other scene resources are attached afterwards, so these
+    /// streams are also reusable across confined render calls.
+    fn lower(&self, mesh: &ba_blend::mesh::Mesh, slots: Vec<Id>) -> Result<AuthoredGeometry> {
+        if !mesh.colors.is_empty() || !Self::can_cache(mesh) {
             return Ok((geometry::lower(mesh, slots)?, None));
         }
-        let (key, ahead) = match ahead {
-            Some((key, output)) => (key, Some(output)),
-            None => (eval::evaluated_geometry_cache::authored_key(mesh, slots.len()), None),
-        };
-        if let Some((cached, polygon)) = self.entries.get(&key) {
-            let mut output = cached.clone();
+        let key = eval::evaluated_geometry_cache::authored_key(mesh, slots.len());
+        if let Some((mut output, polygon)) = self.0.lock().unwrap_or_else(|e| e.into_inner()).entries.get(&key).cloned() {
             output.slots = slots;
-            return Ok((output, polygon.clone()));
+            return Ok((output, polygon));
         }
-        let output = match ahead {
-            Some(output) => output,
-            None => geometry::lower(mesh, slots)?,
-        };
+        let output = geometry::lower(mesh, slots)?;
         let bytes = eval::evaluated_geometry_cache::render_bytes(&output) + Self::polygon_bytes(mesh)
             + size_of::<([u8; 32], graph::Mesh, PreviewPolygons)>();
-        if bytes > Self::MAX_BYTES - self.bytes {
-            return Ok((output, None));
-        }
         let polygon = preview_polygons(mesh, &output);
-        self.bytes += bytes;
-        self.entries.insert(key, (output.clone(), polygon.clone()));
+        let mut cache = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if bytes <= Self::MAX_BYTES - cache.bytes && !cache.entries.contains_key(&key) {
+            cache.bytes += bytes;
+            cache.entries.insert(key, (output.clone(), polygon.clone()));
+        }
         Ok((output, polygon))
     }
 }
@@ -4701,7 +4725,7 @@ fn ensure_material_uv(mesh: &mut graph::Mesh, scene: &Scene) {
 
 fn preview_polygons(mesh: &ba_blend::mesh::Mesh, lowered: &graph::Mesh) -> Option<Arc<PreviewPolygons>> {
     (mesh.positions.len() == lowered.positions.len() && mesh.face_offsets.len() >= 2)
-        .then(|| Arc::new(PreviewPolygons::copy_from(mesh)))
+        .then(|| Arc::new(PreviewPolygons::from_mesh(mesh, mesh.positions.len())))
 }
 
 fn tree_has_object_tex_coord(tree: &ba_blend::material::NodeTree) -> bool {
@@ -5451,6 +5475,8 @@ fn lower_impl(
     let rigid_playback = cache.and_then(|(cache, revision)| revision.map(|rev| (&cache.5, rev)));
     let physics_programs = cache.and_then(|(cache, revision)|
         revision.map(|rev| (rev, cache.3.physics(blend.evaluation()))));
+    let owned_streams = cache.is_none().then(AuthoredStreams::default);
+    let authored_streams = cache.map(|(cache, _)| &cache.9).or(owned_streams.as_ref()).unwrap();
     let cache = cache.filter(|_| !external_reads_confined());
     let geometry_cache = cache.map(|(cache, _)| &cache.1);
     #[cfg(test)]
@@ -5815,7 +5841,7 @@ fn lower_impl(
     let mut reused_mesh_ids = HashSet::new();
     let linked_meshes: Vec<_> = linked.into_values().collect();
     // Later evaluations reuse most meshes. Only the first one reads them all.
-    let mut decode_ahead = decode_ahead::DecodeAhead::new(blend, cache.map(|(cache, _)| cache), decoded,
+    let mut decode_ahead = decode_ahead::DecodeAhead::new(blend, cache.map(|(cache, _)| cache), authored_streams, decoded,
         blend.ids("ME").filter(|_| reuse.is_none()).filter_map(|raw| {
             use decode_ahead::Need;
             let old = raw.old();
@@ -5945,7 +5971,6 @@ fn lower_impl(
         batch.next()
     });
     let mut copied_meshes = CopiedMeshes::default();
-    let mut authored_streams = AuthoredStreams::default();
     for (mesh_old, predecoded, users, prepared) in sources {
         let Some(users) = users else {
             if predecoded.is_none() && reuse.is_none() && decode_ahead.take(mesh_old).is_none() {
@@ -6245,12 +6270,17 @@ fn lower_impl(
                 if used_meshes.contains(&id) {
                     continue;
                 }
-                let lowered = if pending.len() == 0 && mesh.colors.is_empty()
+                let lowered = if mesh.colors.is_empty()
+                    && let Some((mut output, polygon)) = lowered_ahead.take()
+                {
+                    output.slots = slots;
+                    Ok((output, polygon))
+                } else if pending.len() == 0 && mesh.colors.is_empty()
                     && !AuthoredStreams::can_cache(mesh)
                 {
                     geometry::lower_moving_positions(mesh, slots).map(|output| (output, None))
                 } else {
-                    authored_streams.lower(mesh, slots, lowered_ahead.take())
+                    authored_streams.lower(mesh, slots)
                 };
                 let (output, polygon) = lowered.with_context(|| format!("mesh {}", mesh.name))?;
                 authored_polygon = polygon;
@@ -6318,17 +6348,11 @@ fn lower_impl(
             );
             let polygon = if let Some(cage) = eval_cage {
                 (cage.positions.len() == lowered.positions.len() && cage.face_offsets.len() >= 2)
-                    .then(|| preview_topology.lower(cage))
+                    .then(|| preview_topology.lower(&cage))
             } else {
                 authored_polygon.or_else(|| {
-                    if pending.len() == 0 {
-                        // The last consumer can transfer the decoded polygon
-                        // columns instead of duplicating them into the preview.
-                        (source_vertices == lowered.positions.len() && mesh.face_offsets.len() >= 2)
-                            .then(|| Arc::new(PreviewPolygons::take_authored(blend, mesh, source_vertices)))
-                    } else {
-                        preview_polygons(mesh, &lowered)
-                    }
+                    (source_vertices == lowered.positions.len() && mesh.face_offsets.len() >= 2)
+                        .then(|| Arc::new(PreviewPolygons::from_mesh(mesh, source_vertices)))
                 })
             };
             if let Some(polygon) = polygon {
@@ -8100,10 +8124,27 @@ impl PolygonFrame {
         cached_actions: Option<(&[ba_blend::rig::Action], &ba_anim::fmodifier::Stacks)>,
         programs: Option<(u64, &EvalCache)>,
     ) -> Self {
+        let objects = file.objects().collect();
+        Self::with_objects(file, path, namespace, cached_actions, programs, objects)
+    }
+
+    pub(crate) fn local_owner(file: &Blend<'_>, old: u64) -> Option<Object> {
+        let raw = file.get_id(old).filter(|o| o.ty() == "Object"
+            && o.ptr("parent") == 0 && o.ptr("constraints.first") == 0 && o.ptr("id.lib") == 0)?;
+        raw.follow("data").filter(|m| m.ty() == "Mesh" && m.ptr("id.lib") == 0 && m.ptr("key") == 0)?;
+        let object = file.object(old)?;
+        object.modifiers.iter().all(|m| eval::evaluated_geometry_cache::independent(file, m))
+            .then_some(object)
+    }
+
+    pub(crate) fn with_objects(
+        file: Blend<'static>, path: &Path, namespace: Id,
+        cached_actions: Option<(&[ba_blend::rig::Action], &ba_anim::fmodifier::Stacks)>,
+        programs: Option<(u64, &EvalCache)>, mut objects: Vec<Object>,
+    ) -> Self {
         let (frame, subframe) = scene_frame(&file);
         let frame = frame as f32 + subframe;
         let mut warnings = Vec::new();
-        let mut objects: Vec<_> = file.objects().collect();
         animation::sample_with_actions(&file, &mut objects, frame, &mut warnings, cached_actions);
         let directory = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
         let inputs = PolygonInputs::new(&file, directory, path.file_stem(), objects, frame, programs.map(|(rev, _)| rev));

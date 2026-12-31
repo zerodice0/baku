@@ -651,6 +651,7 @@ struct LazyDoc {
     scoped_geometry_transforms: OnceLock<bool>,
     published: AtomicU64,
     polygon_path_dependent: OnceLock<bool>,
+    polygon_scope_owner: OnceLock<Option<u64>>,
     polygon_frame: Arc<OnceLock<crate::blend_bridge::PolygonFrame>>,
     row_dependencies: Arc<OnceLock<Option<Vec<u64>>>>,
     row_validation: Arc<OnceLock<bool>>,
@@ -3437,6 +3438,22 @@ impl NativeEngine {
         }
     }
 
+    /// The frame field has already been type-checked. Only a previously
+    /// validated, frame-invariant scene proves the rest is still valid.
+    fn can_defer_frame_render(&self, before: &Document) -> bool {
+        let doc = &self.doc;
+        doc.authored_rev == before.authored_rev && doc.plan_rev == before.plan_rev
+            && doc.local_edits.as_ref().is_some_and(|edits| edits.kind == LocalEditKind::Frame)
+            && self.renderer.is_none() && !self.has_live_observers()
+            && self.transaction_pending_link.is_none() && doc.stacks.is_empty()
+            && doc.pending_frame.is_none() && doc.pending_bind.is_none()
+            && doc.pending_studio_props.is_empty() && doc.pending_writes.is_empty()
+            && !doc.has_frame_bindings() && doc.tracking_result().is_none()
+            && !rig_constraints::tracking_has_pending(doc.blend())
+            && !(doc.stretch_unmeasured && rig_constraints::stretch_has_pending(doc.blend()))
+            && doc.eval_cache.has_frame_invariant_lowering(&doc.file, &doc.path, doc.plan_rev)
+    }
+
     /// Armature edits are checked by the pose/edit-bone writers. Their
     /// dependent meshes remain dirty until a geometry consumer asks for them.
     fn can_defer_armature_geometry(&self, before: &Document) -> bool {
@@ -3600,6 +3617,7 @@ impl NativeEngine {
             && !Arc::ptr_eq(&self.doc.lazy, &checkpoint.document.lazy)
             && self.has_deferred_eval()
             && !(imported && self.can_defer_imported_additions(&checkpoint.document))
+            && !self.can_defer_frame_render(&checkpoint.document)
             && !self.can_defer_armature_geometry(&checkpoint.document)
             && !self.validate_small_local_topology()?
             && !self.can_defer_mesh_row_evaluation()

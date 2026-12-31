@@ -100,15 +100,9 @@ pub fn daemon_env_notice() {
     }
 }
 
-struct SessionFileWatch {
-    events: Mutex<mpsc::Receiver<()>>,
-    checked: Mutex<Option<mpsc::Sender<bool>>>,
-    worker: Mutex<Option<crate::session_watch::Watch>>,
-}
+static SESSION_FILE_WATCH: Mutex<Option<Arc<crate::session_watch::Watch>>> = Mutex::new(None);
 
-static SESSION_FILE_WATCH: Mutex<Option<Arc<SessionFileWatch>>> = Mutex::new(None);
-
-/// Start, wait, acknowledge or stop the Blood transport's native session file monitor.
+/// Configure, wait on, or stop the Blood transport's native session file monitor.
 pub fn session_file_watch(payload: &[u8]) -> Result<OpReply, String> {
     let mut r = Reader::new(payload);
     let op = r.u8()?;
@@ -119,20 +113,13 @@ pub fn session_file_watch(payload: &[u8]) -> Result<OpReply, String> {
             PathBuf::from(r.lp_str()?),
             config::config_path(),
         ];
-        let (events_tx, events) = mpsc::channel();
-        let (checked, checked_rx) = mpsc::channel();
         let mut slot = SESSION_FILE_WATCH.lock().unwrap_or_else(|e| e.into_inner());
         if slot.is_some() {
             return Err("session file watch already started".into());
         }
-        let worker = crate::session_watch::spawn(&paths, fallback, move || {
-            events_tx.send(()).is_ok() && checked_rx.recv().unwrap_or(true)
-        }).map_err(|e| format!("watch session files: {e}"))?;
-        *slot = Some(Arc::new(SessionFileWatch {
-            events: Mutex::new(events),
-            checked: Mutex::new(Some(checked)),
-            worker: Mutex::new(Some(worker)),
-        }));
+        let watch = crate::session_watch::Watch::new(paths, fallback)
+            .map_err(|e| format!("watch session files: {e}"))?;
+        *slot = Some(Arc::new(watch));
         return Ok(OpReply::ok(Vec::new()));
     }
     let watch = {
@@ -142,20 +129,10 @@ pub fn session_file_watch(payload: &[u8]) -> Result<OpReply, String> {
     let Some(watch) = watch else { return Ok(OpReply::code(1, Vec::new())) };
     match op {
         1 => {
-            let ready = watch.events.lock().unwrap_or_else(|e| e.into_inner()).recv().is_ok();
+            let ready = watch.wait(r.u8()? != 0);
             return Ok(OpReply::code(i32::from(!ready), Vec::new()));
         }
-        2 => {
-            if let Some(checked) = watch.checked.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-                let _ = checked.send(r.u8()? != 0);
-            }
-        }
-        3 => {
-            watch.checked.lock().unwrap_or_else(|e| e.into_inner()).take();
-            if let Some(worker) = watch.worker.lock().unwrap_or_else(|e| e.into_inner()).take() {
-                worker.stop();
-            }
-        }
+        3 => watch.stop(),
         _ => return Err(format!("unknown session file watch op {op}")),
     }
     Ok(OpReply::ok(Vec::new()))
@@ -1644,7 +1621,7 @@ pub fn eng_new(opts_kv: &[(String, String)], direct_abi_tag: u64) -> Result<(u64
         if let Some(path) = &opts.config_path {
             config::set_config_path_override(Some(path.clone()));
         }
-        let (initial_cfg, _) = config::load_config();
+        let (policy, _) = config::load_config();
         let cli_override = in_process_gpu
             || match &gpu_flag {
                 Some((false, flag)) if flag == "--no-gpu" => true,
@@ -1655,7 +1632,7 @@ pub fn eng_new(opts_kv: &[(String, String)], direct_abi_tag: u64) -> Result<(u64
             };
         let mut gpu = match gpu_flag {
             Some((enabled, reason)) => ba_protocol::GpuDecision { enabled, reason },
-            None => initial_cfg.gpu_decision(ba_protocol::platform::usable_gpu_device),
+            None => policy.gpu_decision(ba_protocol::platform::usable_gpu_device),
         };
         if !cli_override
             && let Ok(reason) = std::env::var(ba_protocol::platform::ENV_GPU_REASON)
@@ -1675,8 +1652,8 @@ pub fn eng_new(opts_kv: &[(String, String)], direct_abi_tag: u64) -> Result<(u64
         let runtime_fs_str = runtime_fs.clone().unwrap_or_default();
         handlers::session::set_runtime_fs(runtime_fs);
 
-        let shader_cache = ba_supervisor::ShaderCache::resolve(&initial_cfg, &opts.runtime_root);
-        let cache_size = initial_cfg.shader_cache_size;
+        let shader_cache = ba_supervisor::ShaderCache::resolve(&policy, &opts.runtime_root);
+        let cache_size = policy.shader_cache_size;
         let cache_failure = trim_shader_cache(&shader_cache, cache_size).err();
         let persistent_cache = cache_size > 0 && cache_failure.is_none();
 
@@ -1689,7 +1666,6 @@ pub fn eng_new(opts_kv: &[(String, String)], direct_abi_tag: u64) -> Result<(u64
         point_temp_at(scratch.path());
         configure_cache(&shader_cache, cache_size, cache_failure, scratch.path());
 
-        let (policy, _) = config::load_config();
         policy.validate_host_policy()?;
         let parked_gpu = ba_supervisor::parking::worker_gpu(&opts.runtime_root, &opts.session_id)?;
         let restore = ba_supervisor::parking::document(&opts.runtime_root, &opts.session_id)?;

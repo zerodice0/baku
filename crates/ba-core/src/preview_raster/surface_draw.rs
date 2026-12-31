@@ -15,42 +15,45 @@ fn shade(mut n: Vec3, s: &Settings) -> [u8; 4] {
     [r, g, b, 255]
 }
 
-pub(super) struct Triangle {
-    min: [usize; 2],
-    max: [usize; 2],
+pub(super) type Bounds = ([usize; 2], [usize; 2]);
+
+pub(super) struct Edges {
+    pub(super) bounds: Bounds,
     pub(super) dx: Vec3,
     pub(super) dy: Vec3,
     pub(super) base: Vec3,
-    pub(super) depth: Vec3,
-    pub(super) normals: [Vec3; 3],
-    pub(super) smooth: bool,
-    pub(super) material: u32,
 }
-impl Triangle {
-    pub(super) fn new(
-        p: [Vec2; 3],
-        z: [f32; 3],
-        n: [Vec3; 3],
-        smooth: bool,
-        material: u32,
-    ) -> Option<Self> {
-        let area = (p[1] - p[0]).perp_dot(p[2] - p[0]);
+
+impl Edges {
+    pub(super) fn new([a,b,c]: [Vec2; 3], area: f32, padding: usize) -> Option<Self> {
         if !area.is_finite() || area.abs() < 1e-8 {
             return None;
         }
-        let min = p[0].min(p[1]).min(p[2]).floor().as_usizevec2().to_array();
-        let max = p[0].max(p[1]).max(p[2]).ceil().as_usizevec2().to_array();
-        let grad = [0, 1, 2].map(|i| (p[(i + 2) % 3] - p[(i + 1) % 3]).perp() / area);
-        let dx = Vec3::from_array(grad.map(|g| g.x));
-        let dy = Vec3::from_array(grad.map(|g| g.y));
-        let base =
-            Vec3::from_array([0, 1, 2].map(|i| grad[i].dot(Vec2::splat(0.5) - p[(i + 1) % 3])));
-        Some(Self { min, max, dx, dy, base, depth: Vec3::from_array(z), normals: n, smooth, material })
+        let min = a.min(b).min(c).floor().as_usizevec2().to_array().map(|n| n.saturating_sub(padding));
+        let max = a.max(b).max(c).ceil().as_usizevec2().to_array().map(|n| n.saturating_add(padding));
+        let (ga,gb,gc) = ((c-b).perp()/area, (a-c).perp()/area, (b-a).perp()/area);
+        let half = Vec2::splat(0.5);
+        Some(Self {
+            bounds:(min,max),
+            dx:Vec3::new(ga.x,gb.x,gc.x),
+            dy:Vec3::new(ga.y,gb.y,gc.y),
+            base:Vec3::new(ga.dot(half-b),gb.dot(half-c),gc.dot(half-a)),
+        })
     }
 
-    pub(super) fn bounds(&self) -> ([usize; 2], [usize; 2]) {
-        (self.min, self.max)
+    pub(super) fn row(&self, y: usize, offset: Vec2) -> Vec3 {
+        self.base + self.dy * (y as f32 + offset.y) + self.dx * offset.x
     }
+}
+
+pub(super) struct Triangle {
+    pub(super) edges: Edges,
+    pub(super) depth: Vec3,
+    pub(super) normals: [Vec3; 3],
+    pub(super) smooth: bool,
+    pub(super) covered_samples: u8,
+    pub(super) solid_samples: u8,
+    pub(super) material: u32,
 }
 
 pub(super) struct Shade {
@@ -62,7 +65,7 @@ impl Shade {
     pub(super) fn new(tri: &Triangle, wire: [bool; 3], s: &Settings) -> Self {
         let width = if s.ssaa { 2.5 } else { 1.25 };
         let threshold = Vec3::from_array([0, 1, 2].map(|i| {
-            if wire[i] { Vec2::new(tri.dx[i], tri.dy[i]).length() * width } else { -1. }
+            if wire[i] { Vec2::new(tri.edges.dx[i], tri.edges.dy[i]).length() * width } else { -1. }
         }));
         let flat = if tri.smooth { [0; 4] } else { shade(tri.normals[0], s) };
         Self { threshold, flat }
@@ -82,13 +85,13 @@ impl Band<'_> {
         let [r, g, b] = s.ink;
         let ink = [r, g, b, 255];
         for (t, style) in triangles.iter().zip(shades) {
-            let (min, max) = t.bounds();
+            let (min, max) = t.edges.bounds;
             let end = max[1].min(self.y + self.z.len() / self.width);
             for y in min[1].max(self.y)..end {
                 let row = (y - self.y) * self.width;
-                let start = t.base + t.dy * y as f32;
+                let start = t.edges.base + t.edges.dy * y as f32;
                 for x in min[0]..max[0].min(self.width) {
-                    let bary = start + t.dx * x as f32;
+                    let bary = start + t.edges.dx * x as f32;
                     if bary.min_element() < -0.000001 {
                         continue;
                     }

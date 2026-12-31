@@ -1420,6 +1420,39 @@ fn mathutils_is_the_run_s_own() {
 }
 
 #[test]
+fn object_locations_remain_live_after_an_object_list_scan() {
+    let mut bench = Bench::new();
+    assert_eq!(bench.result(r#"
+        const obj = [...D.objects].find(o=>o.name==="Cube");
+        obj.location = [1,2,3];
+        const listed = [...D.objects].find(o=>o===obj);
+        const loc = listed.location;
+        const before = [loc.x,loc[1],loc.z];
+        listed.location = [4,5,6];
+        return [before, [loc.x,loc[1],loc.z]];
+    "#), json!([[1,2,3],[4,5,6]]));
+}
+
+#[test]
+fn short_mathutils_vectors_keep_typed_storage_and_iterable_inputs() {
+    let mut bench = Bench::new();
+    assert_eq!(bench.result(r#"
+        const input = [-0, Math.PI, 6];
+        const vector = Vector(input);
+        input[2] = 9;
+        const alias = new Float32Array(vector.v.buffer);
+        const values = [];
+        for (const x of vector) {
+            values.push(x);
+            alias[2] = 7;
+        }
+        const custom = [1,2,3];
+        custom[Symbol.iterator] = function* () {yield 4;yield 5;};
+        return [Object.is(values[0], -0), values.slice(1), vector[2], [...Vector(custom)]];
+    "#), json!([true,[3.1415927410125732,7],7,[4,5]]));
+}
+
+#[test]
 fn a_throw_puts_the_document_and_the_files_back() {
     let dir = tempfile::tempdir().unwrap();
     let root = real(dir.path());

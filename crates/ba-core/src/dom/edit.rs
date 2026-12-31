@@ -362,14 +362,18 @@ impl<'a> Edit<'a> {
         if !self.exists_id(owner) {
             return Err(ShimError::removed("unknown DATA owner"));
         }
-        let first = self.next;
-        let bytes = u64::try_from(blocks.len()).ok().and_then(|n| n.checked_mul(8))
-            .ok_or_else(|| ShimError::range("address space exhausted"))?;
-        self.next = self.next.checked_add(bytes)
-            .ok_or_else(|| ShimError::range("address space exhausted"))?;
+        let first = self.take_addresses(blocks.len())?;
         self.appended_data.extend(blocks.enumerate().map(|(index, (sdna, count, payload))| AddedBlockSpec {
             owner: Some(owner), code: *b"DATA", old: first + index as u64 * 8, sdna, count, payload,
         }));
+        Ok(first)
+    }
+
+    pub(super) fn take_addresses(&mut self, count: usize) -> Result<u64> {
+        let first = self.next;
+        let bytes = u64::try_from(count).ok().and_then(|n| n.checked_mul(8))
+            .ok_or_else(|| ShimError::range("address space exhausted"))?;
+        self.next = first.checked_add(bytes).ok_or_else(|| ShimError::range("address space exhausted"))?;
         Ok(first)
     }
 

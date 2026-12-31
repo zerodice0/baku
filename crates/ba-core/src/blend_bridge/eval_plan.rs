@@ -2416,16 +2416,9 @@ pub(super) fn lower_frame_incremental(
                 if color_source.positions.len() == lowered.positions.len()
                     && color_source.face_offsets.len() >= 2
                 {
-                    // Skip cloning PreviewPolygons if topology is unchanged.
-                    let poly_unchanged = cached.polygons.get(&id).is_some_and(|p| {
-                        let p = p.view();
-                        p.vertex_count == color_source.positions.len()
-                            && p.face_offsets.len() == color_source.face_offsets.len()
-                            && p.corner_verts.len() == color_source.corner_verts.len()
-                            && !dyn_evaluated.contains_key(&id)
-                    });
+                    let poly_unchanged = cached.polygons.get(&id).is_some_and(|p| p.matches_mesh(color_source));
                     if !poly_unchanged {
-                        let polygon = eval_cage.map(|cage| preview_topology.lower(cage))
+                        let polygon = eval_cage.as_deref().map(|cage| preview_topology.lower(cage))
                             .or_else(|| super::preview_polygons(&mesh, &lowered));
                         if let Some(polygon) = polygon {
                             Arc::make_mut(&mut cached.polygons).insert(id, polygon);

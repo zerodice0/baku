@@ -215,7 +215,9 @@ impl ReferenceEdit<'_> {
     }
 
     fn known_data(&self, target: u64) -> bool {
-        !self.layout.index.contains_key(&target) && self.layout.unique_data().get(target).is_some()
+        target <= self.layout.max_old
+            && !self.layout.index.contains_key(&target)
+            && self.layout.unique_data().get(target).is_some()
     }
 
     fn added_source(&self, ov: &BlockOverlay, owner: u64, start: usize) -> Source {

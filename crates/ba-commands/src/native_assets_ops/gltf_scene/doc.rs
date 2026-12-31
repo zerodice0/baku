@@ -1,15 +1,16 @@
 //! The loaded glTF document: its JSON, decoded buffers, accessors and the
 //! Y-up to Z-up conversions of the importer.
-use super::super::{files::FileHost, gltf, gltf_decode, import::beside};
+use super::super::{files::{FileHost, Input}, gltf, gltf_decode, import::beside};
 use ba_core::dom::NativeEngine;
 use glam::{Mat4, Quat, Vec3};
 use serde_json::Value;
-use std::cell::RefCell;
+use std::{borrow::Cow, cell::RefCell, ops::Range};
 use std::path::{Path, PathBuf};
 
 pub(crate) struct Doc<'a> {
     pub json: Value,
-    pub buffers: Vec<Vec<u8>>,
+    buffers: Vec<Buffer>,
+    bin: Option<(Input, Range<usize>)>,
     pub dir: PathBuf,
     pub files: &'a dyn FileHost,
     /// `KHR_animation_pointer` channels on materials, cameras and lights.
@@ -17,6 +18,11 @@ pub(crate) struct Doc<'a> {
     /// Blender units per metre.
     unit: f32,
     pub warnings: RefCell<Vec<String>>,
+}
+
+enum Buffer {
+    Owned(Vec<u8>),
+    Bin,
 }
 
 /// A decoded accessor: `count` rows of `width` numbers.
@@ -57,16 +63,31 @@ impl<'a> Doc<'a> {
             let file = files.source(&file).map_err(|e| e.message)?;
             files.read(&file).map_err(|e| e.message)
         };
-        let gltf::Container { mut json, bin } = gltf::container(&bytes)?;
+        let (mut json, bin) = gltf::container_view(&bytes)?;
+        let bin_range = bin.map(|bin| {
+            let start = bin.as_ptr() as usize - bytes.as_ptr() as usize;
+            start..start + bin.len()
+        });
         for name in json["extensionsRequired"].as_array().into_iter().flatten().filter_map(Value::as_str) {
             if !gltf_decode::SUPPORTED_REQUIRED_EXTENSIONS.contains(&name) {
                 return Err(format!("the file requires {name}, which the reader does not decode"));
             }
         }
-        let (buffers, mut pointers) = gltf_decode::expand(&mut json, bin.map(std::borrow::Cow::Owned), &load)?;
-        let buffers: Vec<_> = buffers.into_iter().map(std::borrow::Cow::into_owned).collect();
+        let (buffers, mut pointers) = gltf_decode::expand(&mut json, bin.map(Cow::Borrowed), &load)?;
         gltf::check_primitives(&json)?;
-        gltf::check_ranges(&json, &buffers.iter().map(Vec::as_slice).collect::<Vec<_>>())?;
+        gltf::check_ranges(&json, &buffers.iter().map(Cow::as_ref).collect::<Vec<_>>())?;
+        // Expansion only borrows the original BIN chunk (or a static empty
+        // slice); keep the mapped input alive only while a buffer uses it.
+        let mut uses_bin = false;
+        let buffers = buffers.into_iter().map(|buffer| match buffer {
+            Cow::Owned(data) => Buffer::Owned(data),
+            Cow::Borrowed([]) => Buffer::Owned(Vec::new()),
+            Cow::Borrowed(_) => {
+                uses_bin = true;
+                Buffer::Bin
+            }
+        }).collect();
+        let bin = bin_range.filter(|_| uses_bin).map(|range| (bytes, range));
         // A pointer at a node's transform or weights is an ordinary channel.
         pointers.retain(|p| {
             let Some((node, path)) = p.pointer.strip_prefix("/nodes/").and_then(|r| r.split_once('/'))
@@ -93,7 +114,7 @@ impl<'a> Doc<'a> {
             .filter(|&v| v > 0.)
             .unwrap_or(1.) as f32;
         let warnings = RefCell::new(Vec::new());
-        Ok(Self { json, buffers, dir, files, pointers, unit: 1. / scale, warnings })
+        Ok(Self { json, buffers, bin, dir, files, pointers, unit: 1. / scale, warnings })
     }
 
     pub fn warn(&self, message: String) {
@@ -158,7 +179,16 @@ impl<'a> Doc<'a> {
         let start = view["byteOffset"].as_u64().unwrap_or(0) as usize;
         let length = view["byteLength"].as_u64().unwrap_or(0) as usize;
         let data = self.buffers.get(buffer)
-            .and_then(|b| b.get(start..start.checked_add(length)?))
+            .and_then(|buffer| {
+                let bytes = match buffer {
+                    Buffer::Owned(data) => data.as_slice(),
+                    Buffer::Bin => {
+                        let (input, range) = self.bin.as_ref()?;
+                        &input[range.clone()]
+                    }
+                };
+                bytes.get(start..start.checked_add(length)?)
+            })
             .ok_or_else(|| format!("bufferView {index} lies outside its buffer"))?;
         Ok((data, view["byteStride"].as_u64().unwrap_or(0) as usize))
     }

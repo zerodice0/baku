@@ -3552,6 +3552,14 @@ impl Vm {
         };
         let id = *id;
         let direct = next.is_nullish();
+        if matches!(self.heap[id as usize].kind, Kind::ExoticIter { .. })
+            && let Some(value) = crate::builtins::iterator::numeric_step(self, id, next)
+        {
+            if !direct {
+                self.fuel(crate::vm::NATIVE_FUEL);
+            }
+            return Ok(value);
+        }
         match &self.heap[id as usize].kind {
             Kind::ArrayIter { target, pos, kind } if direct => {
                 let (target, pos, kind) = (*target, *pos as usize, *kind);

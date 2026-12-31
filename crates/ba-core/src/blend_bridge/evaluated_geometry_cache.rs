@@ -15,7 +15,14 @@ fn local_kind(kind: &str) -> bool {
 }
 
 pub(in crate::blend_bridge) fn independent(file: &Blend<'_>, m: &ba_blend::scene::ModifierSummary) -> bool {
-    local_kind(&m.kind) || file.get(m.old).is_some_and(|v| match m.kind.as_str() {
+    let kind = m.kind.as_str();
+    if local_kind(kind) {
+        return true;
+    }
+    if !matches!(kind, "MIRROR" | "ARRAY" | "BEVEL" | "DISPLACE" | "SIMPLE_DEFORM" | "WELD") {
+        return false;
+    }
+    m.value(file).is_some_and(|v| match kind {
         "MIRROR" => v.ptr("mirror_ob") == 0,
         "ARRAY" => v.ptr("start_cap") == 0 && v.ptr("end_cap") == 0
             && (v.int("offset_type") & 4 == 0 || v.ptr("offset_ob") == 0)
@@ -99,7 +106,7 @@ fn hash_stack_with_worlds(
             // reuse checks ExternalCacheInputs and explicit updates reread them.
             return false;
         }
-        let Some(record) = file.get(m.old) else { return false };
+        let Some(record) = m.value(file) else { return false };
         // Skip the embedded list links: insertion order/addresses are not
         // settings. The remaining record includes the merged RNA samples.
         let settings = &record.bytes()[2 * file.header().pointer_size..];
@@ -195,7 +202,7 @@ pub(in crate::blend_bridge) fn key_with_worlds(
     hash.update(&file.id_revision(mesh_old)?.to_le_bytes());
     let mode_independent = object.modifiers.iter().all(|m| {
         row_modifier(file, m, false)
-            || m.kind == "BOOLEAN" && file.get(m.old).is_some_and(|raw| {
+            || m.kind == "BOOLEAN" && m.value(file).is_some_and(|raw| {
                 // The sampled viewport Object normalizes show_render.
                 // The DNA mode bits still describe both visibility settings.
                 let mode = raw.int("mode");
@@ -243,7 +250,7 @@ pub(in crate::blend_bridge) fn content_key(file: &Blend<'_>, mesh: &Mesh, object
             return None;
         }
         if modifier.kind == "BEVEL" {
-            let record = file.get(modifier.old)?;
+            let record = modifier.value(file)?;
             // Weight limiting can look up arbitrary stored float attributes.
             if record.int("lim_flags") & 16 != 0 {
                 return None;

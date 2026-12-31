@@ -2210,7 +2210,7 @@ impl NativeEngine {
                 }
             }
             // Object modifiers carrying external cache filepaths
-            for ob in file.ids("OB") {
+            for ob in file.objects_with_any_pointer(["modifiers.first"]) {
                 if ob.ptr("id.lib") != 0 {
                     continue;
                 }

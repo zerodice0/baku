@@ -7,7 +7,7 @@
 
 use anyhow::{Result, anyhow, bail, ensure};
 use ba_blend::{
-    mesh::{CustomNormals, Mesh as BlendMesh, MeshDomain},
+    mesh::{CustomNormals, Mesh as BlendMesh, MeshColumn, MeshDomain},
     writer::Geometry,
 };
 use ba_scene_graph::{Id, Mesh as SceneMesh, MeshView};
@@ -200,19 +200,25 @@ fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 
+fn for_corner_angle(positions: &[[f32; 3]], verts: &[i32], mut consume: impl FnMut(i32, f32)) {
+    if let Some(&last) = verts.last() {
+        let mut prev = positions[last as usize];
+        for (&vertex, &next) in verts.iter().zip(verts[1..].iter().chain(&verts[..1])) {
+            let p = positions[vertex as usize];
+            let next = positions[next as usize];
+            let angle = corner_angle(dot(normalize(sub(prev, p)), normalize(sub(next, p))));
+            consume(vertex, angle);
+            prev = p;
+        }
+    }
+}
+
 fn compute_vertex_normals(
     positions: &[[f32; 3]],
     corner_verts: &[i32],
     face_offsets: &[i32],
     face_normals: &[[f32; 3]],
 ) -> Vec<[f32; 3]> {
-    let term = |face: usize, verts: &[i32], i: usize| {
-        let p = positions[verts[i] as usize];
-        let prev = positions[verts[(i + verts.len() - 1) % verts.len()] as usize];
-        let next = positions[verts[(i + 1) % verts.len()] as usize];
-        let angle = corner_angle(dot(normalize(sub(prev, p)), normalize(sub(next, p))));
-        face_normals[face].map(|value| value * angle)
-    };
     let finish = |index: usize, sum: Option<[f32; 3]>| {
         let normal = normalize(sum.unwrap_or(positions[index]));
         if dot(normal, normal) > 0. { normal } else { [0., 0., 1.] }
@@ -221,9 +227,11 @@ fn compute_vertex_normals(
         use rayon::prelude::*;
         const NONE: u32 = u32::MAX;
         let faces = face_offsets.len() - 1;
-        let (terms, (heads, next)) = rayon::join(
+        let (angles, (heads, next)) = rayon::join(
             || {
-                let mut terms = vec![[0f32; 3]; corner_verts.len()];
+                // Store one scalar and the face index instead of a 3-float term
+                // at every corner. The ordered sum applies the same mul then add.
+                let mut terms = vec![(0f32, 0u32); corner_verts.len()];
                 let mut rest = terms.as_mut_slice();
                 let runs: Vec<_> = (0..faces).step_by(4096).map(|first| {
                     let last = (first + 4096).min(faces);
@@ -236,9 +244,9 @@ fn compute_vertex_normals(
                     let mut out = out.iter_mut();
                     for face in range {
                         let verts = &corner_verts[face_offsets[face] as usize..face_offsets[face + 1] as usize];
-                        for i in 0..verts.len() {
-                            *out.next().unwrap() = term(face, verts, i);
-                        }
+                        for_corner_angle(positions, verts, |_, angle| {
+                            *out.next().unwrap() = (angle, face as u32);
+                        });
                     }
                 });
                 terms
@@ -259,8 +267,9 @@ fn compute_vertex_normals(
             let mut sum = [0f32; 3];
             let mut corner = head;
             while corner != NONE {
-                for (sum, value) in sum.iter_mut().zip(terms[corner as usize]) {
-                    *sum += value;
+                let (angle, face) = angles[corner as usize];
+                for (sum, value) in sum.iter_mut().zip(face_normals[face as usize]) {
+                    *sum += value * angle;
                 }
                 corner = next[corner as usize];
             }
@@ -271,12 +280,12 @@ fn compute_vertex_normals(
     let mut used = vec![false; positions.len()];
     for (face, pair) in face_offsets.windows(2).enumerate() {
         let verts = &corner_verts[pair[0] as usize..pair[1] as usize];
-        for (i, &vertex) in verts.iter().enumerate() {
+        for_corner_angle(positions, verts, |vertex, angle| {
             used[vertex as usize] = true;
-            for (sum, value) in sums[vertex as usize].iter_mut().zip(term(face, verts, i)) {
-                *sum += value;
+            for (sum, value) in sums[vertex as usize].iter_mut().zip(face_normals[face]) {
+                *sum += value * angle;
             }
-        }
+        });
     }
     sums.into_iter()
         .zip(used)
@@ -1140,7 +1149,7 @@ pub(super) fn lower(m: &BlendMesh, slots: Vec<Id>) -> Result<SceneMesh> {
 
 /// Lower a mesh as if `uvs` were its render UV layer.
 pub(super) fn lower_with_uvs(m: &BlendMesh, uvs: &[[f32; 2]], slots: Vec<Id>) -> Result<SceneMesh> {
-    let mut output = lower_attributes(m, uvs, slots, Vec::new(), None)?;
+    let mut output = lower_attributes(m, uvs, slots, MeshColumn::default(), None)?;
     output.positions = m.positions.shared_vec().map(Into::into).unwrap_or_default();
     Ok(output)
 }
@@ -1152,7 +1161,7 @@ pub(super) fn lower_owned(mut m: BlendMesh, slots: Vec<Id>) -> Result<SceneMesh>
 }
 
 pub(super) fn lower_moving_positions(m: &mut BlendMesh, slots: Vec<Id>) -> Result<SceneMesh> {
-    let owned_normals = std::mem::take(&mut m.normals).into_vec();
+    let owned_normals = std::mem::take(&mut m.normals);
     let mut output = lower_attributes(m, &m.uvs, slots, owned_normals, None)?;
     output.positions = m.positions.shared_vec().map(Into::into).unwrap_or_default();
     m.positions.clear();
@@ -1389,7 +1398,7 @@ impl TopologyCache {
             let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
             entries.entries.get(&key).filter(|entry| entry.matches(m, slots.len())).cloned()
         }).flatten();
-        let mut output = lower_attributes(m, &m.uvs, slots, Vec::new(), cached.as_deref())?;
+        let mut output = lower_attributes(m, &m.uvs, slots, MeshColumn::default(), cached.as_deref())?;
         if large && !output.corner_normals && cached.is_none() {
             let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
             let reclaimed = entries.entries.get(&key).map_or(0, |entry| entry.bytes);
@@ -1405,7 +1414,7 @@ impl TopologyCache {
 }
 
 fn lower_attributes(
-    m: &BlendMesh, source_uvs: &[[f32; 2]], slots: Vec<Id>, mut owned_normals: Vec<[f32; 3]>,
+    m: &BlendMesh, source_uvs: &[[f32; 2]], slots: Vec<Id>, owned_normals: MeshColumn<[f32; 3]>,
     cached: Option<&TopologyEntry>,
 ) -> Result<SceneMesh> {
     let validation = crate::dom::modal_phase("mesh-validate-columns");
@@ -1483,14 +1492,25 @@ fn lower_attributes(
     };
     let corner_normals = face_count > 0
         && (any_flat || fans.is_some() || custom_corner.is_some() || custom_face.is_some());
-    let vertex_normals = if custom_point.is_none() && !owned_normals.is_empty() {
+    let use_vertex_normals = !corner_normals || custom_point.is_some();
+    let vertex_normals = if !use_vertex_normals {
+        // Explicit vertex normals still own their normal-count and finite
+        // diagnostics, even when no triangle will read a vertex normal.
+        let supplied = if owned_normals.is_empty() { &m.normals } else { &owned_normals };
+        if !supplied.is_empty() {
+            ensure!(supplied.len() == m.positions.len(), "normal count does not match vertices");
+            ensure!(supplied.as_flattened().iter().all(|v| v.is_finite()), "non-finite vertex normal");
+        }
+        Vec::new()
+    } else if custom_point.is_none() && !owned_normals.is_empty() {
         if owned_normals.len() != m.positions.len() {
             bail!("normal count does not match vertices");
         }
-        for normal in &mut owned_normals {
+        let mut normals = owned_normals.into_vec();
+        for normal in &mut normals {
             *normal = checked_normal(*normal, "vertex normal")?;
         }
-        owned_normals
+        normals
     } else if let Some(values) =
         custom_point.or_else(|| (!m.normals.is_empty()).then_some(m.normals.as_slice()))
     {
@@ -1501,11 +1521,6 @@ fn lower_attributes(
             .iter()
             .map(|&normal| checked_normal(normal, "vertex normal"))
             .collect::<Result<Vec<_>>>()?
-    } else if corner_normals {
-        // All emitted corners have a face, custom, or fan normal. Keep the
-        // validation above for supplied vertex normals, but do not derive
-        // any that the wire mesh will discard.
-        Vec::new()
     } else if let Some(incidence) = cached
         .and_then(|entry| entry.incidence.get_or_init(|| NormalIncidence::build(m)).as_ref())
     {
@@ -1516,53 +1531,87 @@ fn lower_attributes(
 
     drop(normals_phase);
     let _phase = crate::dom::modal_phase("mesh-triangulate-and-pack");
-    if !corner_normals {
-        if let Some(cached) = cached
-            && cached.same_diagonals(m)
-        {
+    if !corner_normals
+        && let Some(cached) = cached
+        && cached.same_diagonals(m)
+    {
+        return Ok(SceneMesh {
+            indices: cached.streams.indices.clone(),
+            uv: cached.streams.uv.clone(),
+            tri_material: cached.streams.tri_material.clone(),
+            tri_flags: cached.streams.tri_flags.clone(),
+            normals: vertex_normals.into(),
+            slots,
+            ..Default::default()
+        });
+    }
+    let flat_normals = (any_flat && custom_corner.is_none() && custom_face.is_none()
+        && custom_point.is_none()).then(|| faces().as_slice());
+    let triangle_normals = |face, flat_normal, corners: [usize; 3], verts: [i32; 3]| -> Result<_> {
+        Ok(if let Some(normal) = flat_normal {
+            [normal; 3]
+        } else if let Some(values) = custom_face {
+            [checked_normal(values[face], "face normal")?; 3]
+        } else if let Some(values) = custom_corner {
+            [
+                checked_normal(values[corners[0]], "corner normal")?,
+                checked_normal(values[corners[1]], "corner normal")?,
+                checked_normal(values[corners[2]], "corner normal")?,
+            ]
+        } else if let Some(values) = &fans {
+            corners.map(|corner| values[corner])
+        } else {
+            verts.map(|vertex| vertex_normals[vertex as usize])
+        })
+    };
+    // Blender permits stale indices after slot removal.
+    let face_material = |face| (m.material_indices.get(face).copied().unwrap_or(0).max(0) as usize)
+        .min(last_slot) as u32;
+    // A dense triangle list is already in wire order. Fill final streams,
+    // including explicit or flat corner normals, without run buffers.
+    if face_count >= 2 * FACE_RUN && triangle_capacity == face_count
+        && m.corner_verts.len() == 3 * face_count
+        && m.face_offsets.windows(2).all(|w| w[1] - w[0] == 3)
+    {
+        use rayon::prelude::*;
+        let triangles = m.corner_verts.as_chunks::<3>().0;
+        if triangles.par_iter().all(|&[a, b, c]| a != b && b != c && a != c) {
+            let ((indices, uv), (tri_material, tri_flags)) = rayon::join(
+                || rayon::join(
+                    || triangles.par_iter().map(|triangle| triangle.map(|v| v as u32)).collect::<Vec<_>>(),
+                    || source_uvs.to_vec(),
+                ),
+                || rayon::join(
+                    || (0..face_count).into_par_iter().map(face_material).collect::<Vec<_>>(),
+                    || (0..face_count).into_par_iter().map(|f| u8::from(is_smooth(m, f))).collect::<Vec<_>>(),
+                ),
+            );
+            let normals = if corner_normals {
+                let mut normals = Vec::new();
+                normals.try_reserve_exact(3 * face_count)?;
+                normals.resize(3 * face_count, [0.; 3]);
+                normals.par_chunks_exact_mut(3).enumerate().try_for_each(|(face, dst)| -> Result<()> {
+                    let flat = flat_normals.filter(|_| tri_flags[face] == 0).map(|normals| normals[face]);
+                    let first = face * 3;
+                    dst.copy_from_slice(&triangle_normals(face, flat, [first, first + 1, first + 2], triangles[face])?);
+                    Ok(())
+                })?;
+                normals
+            } else {
+                vertex_normals
+            };
             return Ok(SceneMesh {
-                indices: cached.streams.indices.clone(),
-                uv: cached.streams.uv.clone(),
-                tri_material: cached.streams.tri_material.clone(),
-                tri_flags: cached.streams.tri_flags.clone(),
-                normals: vertex_normals.into(),
+                indices: indices.into(),
+                normals: normals.into(),
+                corner_normals,
+                uv: uv.into(),
+                tri_material: tri_material.into(),
+                tri_flags: tri_flags.into(),
                 slots,
                 ..Default::default()
             });
         }
-        // A dense triangle list is already in wire order. Write final
-        // streams in disjoint indexed ranges instead of joining run buffers.
-        if face_count >= 2 * FACE_RUN && triangle_capacity == face_count
-            && m.corner_verts.len() == 3 * face_count
-            && m.face_offsets.windows(2).all(|w| w[1] - w[0] == 3)
-        {
-            use rayon::prelude::*;
-            let triangles = m.corner_verts.as_chunks::<3>().0;
-            if triangles.par_iter().all(|&[a, b, c]| a != b && b != c && a != c) {
-                let (indices, (tri_material, tri_flags)) = rayon::join(
-                    || triangles.par_iter().map(|triangle| triangle.map(|v| v as u32)).collect::<Vec<_>>(),
-                    || rayon::join(
-                        || (0..face_count).into_par_iter().map(|f| {
-                            (m.material_indices.get(f).copied().unwrap_or(0).max(0) as usize)
-                                .min(last_slot) as u32
-                        }).collect::<Vec<_>>(),
-                        || (0..face_count).into_par_iter().map(|f| u8::from(is_smooth(m, f))).collect::<Vec<_>>(),
-                    ),
-                );
-                return Ok(SceneMesh {
-                    indices: indices.into(),
-                    normals: vertex_normals.into(),
-                    uv: source_uvs.to_vec().into(),
-                    tri_material: tri_material.into(),
-                    tri_flags: tri_flags.into(),
-                    slots,
-                    ..Default::default()
-                });
-            }
-        }
     }
-    let flat_normals = (any_flat && custom_corner.is_none() && custom_face.is_none()
-        && custom_point.is_none()).then(|| faces().as_slice());
     let pack = |range: std::ops::Range<usize>, capacity: usize, exact: bool| -> Result<TriangleRows> {
         let mut rows = TriangleRows {
             indices: Vec::with_capacity(capacity),
@@ -1584,9 +1633,7 @@ fn lower_attributes(
             let end = m.face_offsets[face + 1] as usize;
             let smooth = is_smooth(m, face);
             let flag = u8::from(smooth);
-            // Blender permits stale indices after slot removal.
-            let material = (m.material_indices.get(face).copied().unwrap_or(0).max(0) as usize)
-                .min(last_slot) as u32;
+            let material = face_material(face);
             let flat_normal = flat_normals.filter(|_| !smooth).map(|normals| normals[face]);
             triangulate(
                 end - start,
@@ -1606,22 +1653,7 @@ fn lower_attributes(
                     rows.uvs.extend_from_slice(&corners.map(|corner| source_uvs[corner]));
                 }
                 if corner_normals {
-                    let values = if let Some(normal) = flat_normal {
-                        [normal; 3]
-                    } else if let Some(values) = custom_face {
-                        [checked_normal(values[face], "face normal")?; 3]
-                    } else if let Some(values) = custom_corner {
-                        [
-                            checked_normal(values[corners[0]], "corner normal")?,
-                            checked_normal(values[corners[1]], "corner normal")?,
-                            checked_normal(values[corners[2]], "corner normal")?,
-                        ]
-                    } else if let Some(values) = &fans {
-                        corners.map(|corner| values[corner])
-                    } else {
-                        verts.map(|vertex| vertex_normals[vertex as usize])
-                    };
-                    rows.normals.extend_from_slice(&values);
+                    rows.normals.extend_from_slice(&triangle_normals(face, flat_normal, corners, verts)?);
                 }
             }
         }
@@ -2260,6 +2292,44 @@ mod tests {
         assert!(out.attrs.is_empty());
         assert_eq!(out.author_topology, NULL);
         assert_eq!(out.deform, NULL);
+    }
+
+    #[test]
+    fn dense_corner_normal_streams_match_serial_triangle_rows() {
+        let mut mesh = BlendMesh {
+            positions: vec![[0., 0., 0.], [1., 0., 0.], [0., 1., 0.], [0., 0., 1.]].into(),
+            corner_verts: vec![0, 1, 2, 1, 0, 3].into(),
+            face_offsets: vec![0, 3, 6].into(),
+            uvs: vec![[0., 0.], [1., 0.], [0., 1.], [0., 1.], [1., 1.], [1., 0.]].into(),
+            sharp_face: vec![true, false].into(),
+            material_indices: vec![1, 0].into(),
+            custom_normals: Some(CustomNormals::Float(MeshDomain::Corner, vec![
+                [0., 0., 1.], [0., 1., 0.], [1., 0., 0.],
+                [0., 1., 0.], [1., 0., 0.], [0., 0., -1.],
+            ].into())),
+            ..Default::default()
+        };
+        let reference = lower(&mesh, vec![id(1), id(2)]).unwrap();
+        let count = FACE_RUN;
+        mesh.corner_verts = mesh.corner_verts.repeat(count).into();
+        mesh.face_offsets = (0..=(6 * count) as i32).step_by(3).collect();
+        mesh.uvs = mesh.uvs.repeat(count).into();
+        mesh.sharp_face = mesh.sharp_face.repeat(count).into();
+        mesh.material_indices = mesh.material_indices.repeat(count).into();
+        let Some(CustomNormals::Float(_, values)) = &mut mesh.custom_normals else { unreachable!() };
+        *values = values.repeat(count).into();
+
+        let dense = lower(&mesh, vec![id(1), id(2)]).unwrap();
+        assert!(dense.corner_normals);
+        assert_eq!(dense.indices.as_slice(), reference.indices.repeat(count));
+        assert_eq!(dense.uv.as_slice(), reference.uv.repeat(count));
+        assert_eq!(dense.tri_flags.as_slice(), reference.tri_flags.repeat(count));
+        assert_eq!(dense.tri_material.as_slice(), reference.tri_material.repeat(count));
+        assert_eq!(dense.normals.as_slice(), reference.normals.repeat(count));
+
+        mesh.normals = vec![[f32::NAN, 0., 0.]; 4].into();
+        assert_eq!(lower_moving_positions(&mut mesh, vec![id(1), id(2)]).unwrap_err().to_string(),
+            "non-finite vertex normal");
     }
 
     #[test]

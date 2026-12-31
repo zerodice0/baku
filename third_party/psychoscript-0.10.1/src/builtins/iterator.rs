@@ -28,6 +28,30 @@ pub fn exotic_iter(vm: &mut Vm, target: Id, kind: IterKind) -> Value {
     )))
 }
 
+/// Step a numeric typed-array values iterator without creating `{value, done}`.
+pub(crate) fn numeric_step(vm: &mut Vm, id: Id, next: Value) -> Option<Option<Value>> {
+    let Kind::ExoticIter { target, pos, kind: IterKind::Values } = vm.heap[id as usize].kind else {
+        return None;
+    };
+    let Kind::Bytes(view) = &vm.heap[target as usize].kind else { return None };
+    let view = **view;
+    if !view.elem.has_elements() || view.elem.is_big() {
+        return None;
+    }
+    let next = if next.is_nullish() { vm.peek(id, vm.names.next) } else { next };
+    let Value::Obj(method) = next else { return None };
+    if !matches!(vm.heap[method as usize].kind, Kind::Native { f, .. }
+        if std::ptr::fn_addr_eq(f, iter_next as crate::vm::NativeFn))
+    {
+        return None;
+    }
+    let value = view.num(vm, pos as usize).map(Value::Num);
+    if let Kind::ExoticIter { pos, .. } = &mut vm.heap[id as usize].kind {
+        *pos = if value.is_some() { *pos + 1 } else { u32::MAX };
+    }
+    Some(value)
+}
+
 fn exotic_step(vm: &mut Vm, id: Id) -> Option<Value> {
     let Kind::ExoticIter { target, pos, kind } = vm.heap[id as usize].kind else {
         return None;

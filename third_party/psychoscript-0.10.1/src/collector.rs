@@ -1036,9 +1036,25 @@ impl Heap {
         if i as usize >= self.len {
             return None;
         }
-        match &mut self.slot_mut(i as usize).kind {
+        let kind = &mut self.slot_mut(i as usize).kind;
+        if let Kind::SmallStorage(data, len) = kind {
+            *kind = Kind::Storage(data[..*len as usize].to_vec());
+        }
+        match kind {
             Kind::Storage(data) => Some(data),
             _ => None,
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn byte_slice_of(&mut self, i: Id) -> &mut [u8] {
+        if i as usize >= self.len {
+            return &mut [];
+        }
+        match &mut self.slot_mut(i as usize).kind {
+            Kind::Storage(data) => data,
+            Kind::SmallStorage(data, len) => &mut data[..*len as usize],
+            _ => &mut [],
         }
     }
 

@@ -106,10 +106,12 @@ pub fn main() -> u8 {
         // `std.os.args()` already omits `argv[0]`.
         let argv = std.os.args()
 
-        // Internal worker invocations need the engine even if they take no public CLI flags.
-        let role = exec_subcmd(default_globals(), "process_role", argv)
-        if role != NOT_HANDLED {
-            return exit_u8(role)
+        // Only internal worker invocations need a bridge dispatch before parsing public arguments.
+        if argv.len() > 0u64 && argv[0].starts_with("__") {
+            let role = exec_subcmd(default_globals(), "process_role", argv)
+            if role != NOT_HANDLED {
+                return exit_u8(role)
+            }
         }
 
         let parsed = match parse_args(argv) {

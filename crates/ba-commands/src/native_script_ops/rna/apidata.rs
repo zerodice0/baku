@@ -297,6 +297,7 @@ struct GraphCopy {
     frame: (i32, u32),
     polygon_batch: ba_core::dom::eval::PolygonReadBatch,
     polygon_readers: Vec<NativeEngine>,
+    polygon_counts: Option<(u64, HashMap<Handle, ba_core::dom::eval::PolygonCounts>)>,
 }
 
 impl GraphCopy {
@@ -306,7 +307,10 @@ impl GraphCopy {
         let engine = Box::new(engine.apidata_evaluated_copy(layer, checkpoint)?);
         let base = engine.document().clone_shared();
         let base_generation = engine.doc_generation();
-        Ok(Self { engine, base, base_generation, frame, polygon_batch: Default::default(), polygon_readers: Vec::new() })
+        Ok(Self {
+            engine, base, base_generation, frame, polygon_batch: Default::default(),
+            polygon_readers: Vec::new(), polygon_counts: None,
+        })
     }
 
     fn has_private_edits(&self) -> bool {
@@ -372,23 +376,44 @@ impl ApiGraphs {
 
     /// Read a counted mesh from an already active graph or borrow the graph copy
     /// directly. Only geometry materialization needs the general graph switch.
-    pub(super) fn polygon_count_read<T>(
+    pub(super) fn polygon_count_read(
         &mut self,
         engine: &NativeEngine,
         layer: Option<Handle>,
-        read: impl FnOnce(&NativeEngine) -> Rna<Option<T>>,
-    ) -> Rna<Option<(T, usize)>> {
-        let (engine, readers) = if let Some(layer) = layer {
+        object: Handle,
+        bulk: bool,
+        read: impl FnOnce(&NativeEngine) -> Rna<Option<ba_core::dom::eval::PolygonCounts>>,
+    ) -> Rna<Option<(ba_core::dom::eval::PolygonCounts, usize)>> {
+        let (engine, copy) = if let Some(layer) = layer {
             let copy = self.copy_for(layer, engine)?;
-            (&*copy.engine, &mut copy.polygon_readers)
+            (&*copy.engine, Some((&mut copy.polygon_readers, &mut copy.polygon_counts)))
         } else if let Some(copy) = self.active.and_then(|(layer, _)| self.copies.get_mut(&layer)) {
-            (engine, &mut copy.polygon_readers)
+            (engine, Some((&mut copy.polygon_readers, &mut copy.polygon_counts)))
         } else {
+            (engine, None)
+        };
+        let Some((readers, batch)) = copy else {
             read(engine)?;
             return Ok(None);
         };
-        let Some(value) = read(engine)? else { return Ok(None); };
-        if readers.last().is_none_or(|reader| reader.doc_generation() != engine.doc_generation()) {
+        let generation = engine.doc_generation();
+        let use_batch = bulk && !engine.has_viewport_polygon_overrides();
+        if use_batch && batch.as_ref().is_none_or(|(rev, _)| *rev != generation) {
+            *batch = Some((generation, engine.prevalidate_polygon_count_columns()));
+        }
+        let count = if use_batch {
+            batch.as_ref().and_then(|(_, batch)| batch.get(&object)).copied()
+        } else {
+            None
+        };
+        let value = match count {
+            Some(count) => count,
+            None => match read(engine)? {
+                Some(count) => count,
+                None => return Ok(None),
+            },
+        };
+        if readers.last().is_none_or(|reader| reader.doc_generation() != generation) {
             readers.push(engine.frozen_polygon_reader());
         }
         Ok(Some((value, readers.len() - 1)))

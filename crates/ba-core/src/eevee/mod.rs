@@ -48,6 +48,62 @@ pub(crate) fn release_transient_gpu() { gpu::release_transient(); }
 
 pub fn warm_gpu() -> Result<(), String> { gpu::warm().map_err(|error| error.to_string()) }
 
+#[derive(Default)]
+pub(crate) struct RasterCache(RefCell<Option<CachedRaster>>);
+
+struct CachedRaster {
+    key: RasterKey,
+    offsets: Vec<[u32;2]>,
+    clipping: Vec<[u32;4]>,
+    face_forward: Vec<bool>,
+    raster: Arc<SurfaceRaster>,
+}
+
+#[derive(PartialEq, Eq)]
+struct RasterKey {
+    camera: [u32;16],
+    size: [usize;2],
+    uv: bool,
+    fixed: bool,
+    track_sources: bool,
+}
+
+impl RasterKey {
+    fn new(camera: Camera, size: [usize;2], uv: bool, fixed: bool, track_sources: bool) -> Self {
+        let [x,y,z] = camera.eye.to_array();
+        let [tx,ty,tz] = camera.target.to_array();
+        let [ux,uy,uz] = camera.up.to_array();
+        let (projection,extent) = match camera.projection {
+            Projection::Perspective { vertical_fov } => (0.,vertical_fov),
+            Projection::Orthographic { height } => (1.,height),
+        };
+        let camera = [x,y,z,tx,ty,tz,ux,uy,uz,projection,extent,camera.near,camera.far,
+            camera.shift.x,camera.shift.y,camera.pixel_aspect].map(f32::to_bits);
+        Self { camera,size,uv,fixed,track_sources }
+    }
+}
+
+impl RasterCache {
+    fn get_or_build(&self, key: RasterKey, offsets: &[Vec2], clipping: &[Vec4], face_forward: &[bool],
+        build: impl FnOnce() -> Result<SurfaceRaster>,
+    ) -> Result<Arc<SurfaceRaster>> {
+        let mut entry = self.0.borrow_mut();
+        let plane_bits = || clipping.iter().map(|v| v.to_array().map(f32::to_bits));
+        let offset_bits = || offsets.iter().map(|v| v.to_array().map(f32::to_bits));
+        if let Some(cached) = entry.as_ref() && cached.key == key && cached.face_forward == face_forward
+            && offset_bits().eq(cached.offsets.iter().copied()) && plane_bits().eq(cached.clipping.iter().copied())
+        {
+            return Ok(Arc::clone(&cached.raster));
+        }
+        // Do not retain both camera projections while preparing the new one.
+        *entry = None;
+        let raster = Arc::new(build()?);
+        *entry = Some(CachedRaster { key,offsets:offset_bits().collect(),clipping:plane_bits().collect(),
+            face_forward:face_forward.to_vec(),raster:Arc::clone(&raster) });
+        Ok(raster)
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct Options<'a> {
     pub size: [usize; 2],
@@ -66,6 +122,7 @@ pub(crate) struct Options<'a> {
     pub face_sources: &'a [attributes::FaceSource],
     pub object_media: &'a ObjectMedia,
     pub capture: &'a std::sync::OnceLock<CaptureGeometry>,
+    pub raster_cache: Option<&'a RasterCache>,
     pub clipping: &'a [Vec4],
     pub textures: &'a workbench::TextureBindings,
     pub trace: Option<TraceOptions>,
@@ -784,14 +841,43 @@ pub(crate) fn render_sampled(
     let mut sources = if track_sources { vec![SurfaceSource::default();count] } else { Vec::new() };
     drop(shader_setup);
     let project = timings.phase(Phase::Project);
-    let face_forward = |slot: u32| materials.get(slot as usize).is_some_and(|material| material.diffuse[3] == 1.);
-    let build_raster = |camera| if let Some(look) = options.workbench {
-        SurfaceRaster::for_workbench(mesh,camera,width,height,uses_uv,options.vertex_colors,options.normals,options.clipping,
-            look.matcap.is_none().then_some(&face_forward))
-    } else {
-        SurfaceRaster::new(mesh,camera,width,height,uses_uv,options.vertex_colors,options.normals,options.clipping,true,track_mesh_sources)
+    let (first_sample,total_samples) = options.shutter.map_or((0,options.samples),|(_,first,total)| (first,total));
+    let film_filter = if workbench { Vec::new() } else { taa::eevee(options.samples,options.filter_radius,first_sample,total_samples) };
+    let taa = if options.workbench_aa { taa::samples(options.samples) } else { &[] };
+    let target_samples = if workbench { taa.len().max(1) as u32 } else { options.samples.max(1) };
+    let is_panorama = panorama.is_some();
+    let sample_offset = |i: u32| {
+        if is_panorama { return -panorama::face_offset(first_sample+i); }
+        taa.get(i as usize).or(film_filter.get(i as usize)).map_or_else(|| if i == 0 { Vec2::ZERO } else {
+            Vec2::new(radical_inverse(i, 2),radical_inverse(i, 3))-Vec2::splat(0.5)
+        },|sample| sample.offset)
     };
-    let base = build_raster(camera)?;
+    // Never cull with CPU coverage when the compute rasterizer may run.
+    // Testing a small set of offsets amortizes the CPU preparation, while
+    // long integrations keep the ordinary jitter-independent triangle list.
+    let mut offsets = [Vec2::ZERO;SurfaceRaster::COVERAGE_SAMPLES];
+    let sample_offsets = if !is_panorama && target_samples as usize <= offsets.len()
+        && (!options.gpu || target_samples == 1 || count < 128*1024 || options.aperture.is_some())
+    {
+        let active = &mut offsets[..target_samples as usize];
+        for (i,offset) in active.iter_mut().enumerate() { *offset = sample_offset(i as u32); }
+        &*active
+    } else { &[] };
+    let face_forward: Vec<bool> = if options.workbench.is_some_and(|look| look.matcap.is_none()) {
+        materials.iter().map(|m| m.diffuse[3] == 1.).collect()
+    } else { Vec::new() };
+    let build_raster = |camera, offsets| SurfaceRaster::prepare(mesh,camera,width,height,uses_uv,
+        options.vertex_colors,options.normals,options.clipping,!workbench,track_mesh_sources,&face_forward,offsets);
+    let local;
+    let shared;
+    let base = if let Some(cache) = options.raster_cache.filter(|_| !sample_offsets.is_empty()) {
+        let key = RasterKey::new(camera,options.size,uses_uv,!workbench,track_mesh_sources);
+        shared = cache.get_or_build(key,sample_offsets,options.clipping,&face_forward,|| build_raster(camera,sample_offsets))?;
+        &*shared
+    } else {
+        local = build_raster(camera,sample_offsets)?;
+        &local
+    };
     drop(project);
     let motion = options.motion.map(|(neighbors,cameras)| motion::Motion::new(snapshot,neighbors,cameras,options.size)).transpose()?;
     let point_motion = point_clouds.zip(options.motion).map(|(points,(neighbors,_))| pointcloud::Motion::new(points,neighbors));
@@ -977,10 +1063,6 @@ pub(crate) fn render_sampled(
     let mut evaluated = if per_pixel_material && !(gpu_uniform || cpu_uniform) { vec![Material::EMPTY;count] } else { Vec::new() };
     let mut samples = Vec::new();
     let mut depth = Vec::new();
-    let (first_sample,total_samples) = options.shutter.map_or((0,options.samples),|(_,first,total)| (first,total));
-    let film_filter = if workbench { Vec::new() } else { taa::eevee(options.samples,options.filter_radius,first_sample,total_samples) };
-    let taa = if options.workbench_aa { taa::samples(options.samples) } else { &[] };
-    let target_samples = if workbench { taa.len().max(1) as u32 } else { options.samples.max(1) };
     let smaa_workbench = options.workbench_aa && target_samples < 5;
     let mut workbench_dof = options.workbench.and_then(|look| look.dof.as_ref())
         .map(|dof| (dof, workbench::dof::Scratch::default()));
@@ -1026,7 +1108,7 @@ pub(crate) fn render_sampled(
         && options.passes.is_empty() && (!per_pixel_material || gpu_uniform)
         && (shadows.is_none() || device_shadows)
     {
-        frame.prepare_raster(&base,crop.unwrap_or_else(|| taa::Region::whole([width,height])),settings.orthographic==0)?;
+        frame.prepare_raster(base,crop.unwrap_or_else(|| taa::Region::whole([width,height])),settings.orthographic==0)?;
     }
     drop(device_setup);
     let bounded = bounds.filter(|_| device.is_none());
@@ -1523,14 +1605,11 @@ pub(crate) fn render_sampled(
         ensure!(!cancel(), "The render was cancelled");
         let jitter = taa.get(i as usize);
         let filter = film_filter.get(i as usize);
-        let offset = jitter.or(filter).map_or_else(|| if i == 0 { Vec2::ZERO } else {
-            Vec2::new(radical_inverse(i, 2), radical_inverse(i, 3)) - Vec2::splat(0.5)
-        }, |sample| sample.offset);
-        let offset = if panorama.is_some() { -panorama::face_offset(first_sample + i) } else { offset };
+        let offset = sample_offset(i);
         // The primary data sample remains available on the CPU for exact
         // depth and coverage. Other samples can stay on the device.
         if i!=data_step && let Some(frame) = &mut gpu_frame
-            && frame.raster_sample(&base,offset,i,jitter.or(filter),&timings)
+            && frame.raster_sample(base,offset,i,jitter.or(filter),&timings)
         { continue; }
         let mut sampled_camera = camera;
         if i != 0 {
@@ -1551,9 +1630,11 @@ pub(crate) fn render_sampled(
             }
         }
         let shifted = if sampled_camera.eye != camera.eye {
-            Some(build_raster(sampled_camera)?)
+            let offsets = sample_offsets.get(i as usize).map_or(&[][..],std::slice::from_ref);
+            Some(build_raster(sampled_camera,offsets)?)
         } else { None };
-        let raster = shifted.as_ref().unwrap_or(&base);
+        let raster = shifted.as_ref().unwrap_or(base);
+        let raster_index = if shifted.is_some() { 0 } else { i };
         let delta = base.world_to_view().transform_vector3(sampled_camera.eye-camera.eye);
         let screen = (wants_ao || options.trace.is_some()).then_some(trace::Projection {
             raster,jitter:offset,shift:delta,clip:[camera.near,camera.far],orthographic:settings.orthographic != 0,
@@ -1587,10 +1668,10 @@ pub(crate) fn render_sampled(
         };
         let sample = |output: &mut Vec<Surface>, varying: &mut [Vec4], limits: &[f32], sources: &mut [SurfaceSource], excluded: &[bool]| {
             if track_mesh_sources {
-                raster.sample_filtered(offset,output,varying,limits,map,excluded,sources);
+                raster.sample_filtered(offset,raster_index,output,varying,limits,map,excluded,sources);
             } else {
                 sources.fill(SurfaceSource::default());
-                raster.sample_filtered(offset,output,varying,limits,map,excluded,&mut []);
+                raster.sample_filtered(offset,raster_index,output,varying,limits,map,excluded,&mut []);
             }
             if let Some(points) = point_clouds {
                 points.paint(raster,sampled_camera,[width,height],offset,options.clipping,output,varying,limits,excluded,sources);
@@ -1603,7 +1684,7 @@ pub(crate) fn render_sampled(
         };
         {
             let _phase = timings.phase(Phase::Raster);
-            if let Some(crop) = crop { raster.sample_region(offset,crop.min,crop.max,&mut samples); }
+            if let Some(crop) = crop { raster.sample_region(offset,raster_index,crop.min,crop.max,&mut samples); }
             else { sample(&mut samples,&mut varyings,&[],&mut sources,&[]); }
         }
         let pixels = if needs_pixels { screen_pixels(raster,offset,&samples,&varyings,[width,height],needs_derivatives,&sources) } else { Vec::new() };

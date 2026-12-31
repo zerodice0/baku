@@ -1159,6 +1159,7 @@ struct BlockLayout {
     ids_by_code: OnceLock<HashMap<[u8; 4], Vec<usize>>>,
     added_before: usize,
     typed_objects: Option<usize>,
+    typed_sdna: Option<Vec<bool>>,
 }
 
 fn insertion_point(blocks: &[Block], owners: &[usize]) -> usize {
@@ -2424,6 +2425,7 @@ impl<'a> Blend<'a> {
                 owners,
                 owner_indices,
                 typed_objects: None,
+                typed_sdna: None,
             }),
             dna: Arc::clone(&previous.dna),
             names: Arc::clone(&previous.names),
@@ -2466,6 +2468,15 @@ impl<'a> Blend<'a> {
                 return Err(Block::scan_error(bytes, offset, header));
             };
             offset = block.start + block.len;
+            if blocks.len() == 4096 {
+                // Sample real block density without a second walk of the
+                // mapped file. Packed payloads otherwise make byte size a
+                // poor predictor of the number of header records.
+                let estimate = bytes.len().div_ceil(offset.div_ceil(blocks.len() + 1));
+                if estimate > blocks.capacity().saturating_mul(2) {
+                    blocks.reserve_exact(estimate - blocks.len());
+                }
+            }
             max_old = max_old.max(block.old);
             if block.code == *b"DATA" {
                 if owners.is_empty() {
@@ -2546,12 +2557,14 @@ impl<'a> Blend<'a> {
         } else {
             dna.structures().iter().map(|st| st.size).collect::<Vec<_>>()
         };
-        let validate_size = |b: &Block| -> Result<()> {
+        let mut typed_sdna = vec![false; sizes.len()];
+        let mut validate_size = |b: &Block| -> Result<()> {
             if !trusted && b.sdna != 0 {
                 let &size = sizes.get(b.sdna).ok_or(Error::Invalid("bad SDNA index"))?;
                 if size == 0 || b.count == 0 || size.checked_mul(b.count) != Some(b.len) {
                     return Err(Error::Invalid("inconsistent typed block size"));
                 }
+                typed_sdna[b.sdna] = true;
             }
             Ok(())
         };
@@ -2593,7 +2606,7 @@ impl<'a> Blend<'a> {
                         }
                     }
                 }
-                blocks[owner + 1..duplicate].iter().try_for_each(validate_size)?;
+                blocks[owner + 1..duplicate].iter().try_for_each(&mut validate_size)?;
                 if duplicate != end {
                     return Err(Error::Invalid("duplicate DATA address within ID"));
                 }
@@ -2631,6 +2644,7 @@ impl<'a> Blend<'a> {
                 owners,
                 owner_indices,
                 typed_objects: (!trusted).then_some(typed_objects),
+                typed_sdna: (!trusted).then_some(typed_sdna),
             }),
             dna,
             names: names.unwrap_or_default(),
@@ -2805,6 +2819,7 @@ impl<'a> Blend<'a> {
                     owners,
                     owner_indices,
                     typed_objects: None,
+                    typed_sdna: None,
                 }),
                 raw_starts,
                 raw_to_real,
@@ -2944,6 +2959,12 @@ impl<'a> Blend<'a> {
             return self.serialized_order().0;
         }
         &self.layout.blocks
+    }
+
+    /// Upper bound on serialized owner groups, excluding owned DATA.
+    pub fn owner_count_hint(&self) -> usize {
+        self.layout.owner_indices.len()
+            + self.overlay.as_ref().map_or(0, |overlay| overlay.added_id_order.len())
     }
 
     /// Highest serialized old address, including non-ID records such as REND.
@@ -3548,12 +3569,54 @@ impl<'a> Blend<'a> {
         base.chain(added)
     }
 
-    /// Visit Object IDs with at least one non-null pointer at the given paths.
-    /// Decode `Value` only for candidates; the payload includes unsaved overrides.
+    /// Whether the live stream contains a typed record with this SDNA, even
+    /// if no ID refers to it. Avoid following payloads or grouping DATA.
+    pub fn has_block_sdna(&self, sdna: usize) -> bool {
+        let base_has = self.layout.typed_sdna.as_ref().filter(|_| sdna != 0)
+            .map_or_else(|| self.layout.blocks.iter().any(|block| block.sdna == sdna),
+                |seen| seen.get(sdna).copied().unwrap_or(false));
+        let Some(overlay) = self.overlay.as_ref().filter(|overlay| overlay.structural) else {
+            return base_has;
+        };
+        if overlay.added.iter().flatten().any(|entry| entry.block.sdna == sdna) {
+            return true;
+        }
+        if !base_has || overlay.deleted_ids.is_empty() && overlay.deleted_data.is_empty() {
+            return base_has;
+        }
+        // A zero-address DATA record can outlive its original owner. Only
+        // the serialized stream knows its surviving placement.
+        let mut found = false;
+        self.visit_file_owners(|_, mut records| {
+            found |= !found && (&mut records).any(|(block, _)| block.sdna == sdna);
+        });
+        found
+    }
+
+    /// Visit Object IDs with at least one non-null pointer at the given paths,
+    /// in file order. Unsaved payload overrides are included.
     pub fn objects_with_any_pointer<const N: usize>(&self, paths: [&'static str; N]) -> impl Iterator<Item = Value<'_>> {
+        self.id_blocks(*b"OB\0\0").filter_map(self.id_pointer_filter(paths))
+    }
+
+    /// Visit candidate IDs in file order without enumerating unrelated DATA.
+    pub fn visit_ids_with_any_pointer<const N: usize>(
+        &self, paths: [&'static str; N], mut visit: impl FnMut(Value<'_>),
+    ) {
+        let mut candidates = self.id_pointer_filter(paths);
+        self.visit_owner_groups(|block, _, _, _| {
+            if block.code[2] == 0 && block.old != 0 && let Some(value) = candidates(block) {
+                visit(value);
+            }
+        });
+    }
+
+    fn id_pointer_filter<'b, const N: usize>(
+        &'b self, paths: [&'static str; N],
+    ) -> impl FnMut(&Block) -> Option<Value<'b>> + use<'a, 'b, N> {
         let mut sdna = None;
         let mut layout = None;
-        self.id_blocks(*b"OB\0\0").filter_map(move |block| {
+        move |block: &Block| -> Option<Value<'b>> {
             if sdna != Some(block.sdna) {
                 sdna = Some(block.sdna);
                 layout = (self.header.pointer_size == 8 && self.header.endian == crate::Endian::Little
@@ -3575,7 +3638,7 @@ impl<'a> Blend<'a> {
             } else {
                 Value::from_raw(self, block, 0).filter(|value| paths.iter().any(|path| value.ptr(path) != 0))
             }
-        })
+        }
     }
 
     /// Test ID records without materializing the ordered address index.
@@ -3665,8 +3728,7 @@ impl<'a> Blend<'a> {
     pub fn objects_with_modifiers(&self) -> impl Iterator<Item = Value<'_>> {
         let cached = self.ids.inner.lock().unwrap_or_else(|e| e.into_inner()).modifier_objects.clone();
         let objects = cached.unwrap_or_else(|| {
-            let built: OrdSet<u64> = self.ids("OB")
-                .filter(|value| value.ptr("modifiers.first") != 0)
+            let built: OrdSet<u64> = self.objects_with_any_pointer(["modifiers.first"])
                 .map(|value| value.old())
                 .collect();
             self.ids.inner.lock().unwrap_or_else(|e| e.into_inner()).modifier_objects.get_or_insert(built).clone()

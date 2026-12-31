@@ -2,9 +2,9 @@
 //! commits them in file order. A mesh that fails here is left out: the loop
 //! decodes it again and reports the error where it always did.
 
-use super::{AuthoredStreams, EvalCache, eval, geometry};
+use super::{AuthoredGeometry, AuthoredStreams, EvalCache};
 use ba_blend::{Blend, mesh::Mesh};
-use ba_scene_graph::{self as graph, H, Id};
+use ba_scene_graph::Id;
 use rayon::prelude::*;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -31,8 +31,8 @@ pub(super) enum Need {
 
 pub(super) struct Ready {
     pub mesh: Arc<Mesh>,
-    /// Content key and result of lowering the mesh for its only binding.
-    pub lowered: Option<(H, graph::Mesh)>,
+    /// Result of lowering the mesh for its only binding.
+    pub lowered: Option<AuthoredGeometry>,
 }
 
 /// Approximate size of the decoded columns.
@@ -66,6 +66,7 @@ pub(super) fn shared(blend: &Blend<'_>, olds: impl Iterator<Item = u64>) -> Hash
 pub(super) struct DecodeAhead<'a, 'b> {
     blend: &'a Blend<'b>,
     cache: Option<&'a EvalCache>,
+    authored_streams: &'a AuthoredStreams,
     jobs: std::iter::Peekable<std::vec::IntoIter<(u64, Need, usize)>>,
     shared: HashMap<u64, Arc<Mesh>>,
     ready: HashMap<u64, Ready>,
@@ -88,7 +89,8 @@ impl Drop for DecodeAhead<'_, '_> {
 impl<'a, 'b> DecodeAhead<'a, 'b> {
     /// `jobs` follow the order of the loop.
     pub(super) fn new(
-        blend: &'a Blend<'b>, cache: Option<&'a EvalCache>, shared: HashMap<u64, Arc<Mesh>>,
+        blend: &'a Blend<'b>, cache: Option<&'a EvalCache>, authored_streams: &'a AuthoredStreams,
+        shared: HashMap<u64, Arc<Mesh>>,
         jobs: impl Iterator<Item = (u64, Need)>,
     ) -> Self {
         let mut total = 0usize;
@@ -100,7 +102,7 @@ impl<'a, 'b> DecodeAhead<'a, 'b> {
         if total < MIN_BYTES || jobs.len() < 2 {
             jobs.retain(|(old, ..)| shared.contains_key(old));
         }
-        Self { blend, cache, jobs: jobs.into_iter().peekable(), shared, ready: HashMap::new(), trim: false }
+        Self { blend, cache, authored_streams, jobs: jobs.into_iter().peekable(), shared, ready: HashMap::new(), trim: false }
     }
 
     pub(super) fn take(&mut self, old: u64) -> Option<Ready> {
@@ -122,7 +124,7 @@ impl<'a, 'b> DecodeAhead<'a, 'b> {
             window.push((old, need, shared));
         }
         self.trim |= bytes >= TRIM_BYTES;
-        let (blend, cache) = (self.blend, self.cache);
+        let (blend, cache, authored_streams) = (self.blend, self.cache, self.authored_streams);
         let decode = |(old, need, shared): (u64, Need, Option<Arc<Mesh>>)| {
             let mesh = match (shared, &need, cache) {
                 (shared, Need::Cage, Some(cache)) => cache.2.get(blend, old, shared).ok()?,
@@ -132,8 +134,7 @@ impl<'a, 'b> DecodeAhead<'a, 'b> {
             };
             let lowered = match need {
                 Need::Render(slots) if mesh.colors.is_empty() && AuthoredStreams::can_cache(&mesh) => {
-                    let key = eval::evaluated_geometry_cache::authored_key(&mesh, slots.len());
-                    geometry::lower(&mesh, slots).ok().map(|output| (key, output))
+                    authored_streams.lower(&mesh, slots).ok()
                 }
                 _ => None,
             };

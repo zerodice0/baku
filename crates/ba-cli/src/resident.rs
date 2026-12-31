@@ -207,7 +207,9 @@ mod unix {
         }
         let scratch = Scratch(tempfile::tempdir_in(&scratch_parent)?.keep());
         SCRATCH.set(scratch.0.clone()).map_err(|_| io::ErrorKind::AlreadyExists)?;
-        {
+        // Ephemeral slots also serve daemon forwarding. They don't need a
+        // document or a VM just to put a request on the daemon's socket.
+        if !name.is_empty() {
             let warmup = tempfile::tempdir_in(&scratch.0)?;
             let _ = ba_native_script::execute(warmup.path(), "script.run", &serde_json::json!({"code":"return 1"}));
         }

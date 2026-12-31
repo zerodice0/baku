@@ -5237,6 +5237,7 @@ mod cases {
             let kind = kinds[next() as usize % kinds.len()].to_string();
             ModifierSummary {
                 old,
+                owner: 0,
                 name: String::new(),
                 kind: kind.clone(),
                 ty: kind,

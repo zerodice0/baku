@@ -354,11 +354,11 @@ impl<'a> Value<'a> {
     pub fn data(self, name: &str) -> Option<&'a [u8]> {
         self.local_payload(self.ptr(name))
     }
-    pub fn array(self, name: &str) -> impl Iterator<Item = Self> {
+    pub fn array(self, name: &str) -> impl ExactSizeIterator<Item = Self> + Clone {
         self.array_at(self.ptr(name))
     }
 
-    pub(crate) fn array_at(self, old: u64) -> impl ExactSizeIterator<Item = Self> {
+    pub(crate) fn array_at(self, old: u64) -> impl ExactSizeIterator<Item = Self> + Clone {
         let (first, bytes, size, count) = self.file.local_data_raw(self.start, old).and_then(|b| {
             let bytes = self.file.payload_raw(b);
             let first = Self::from_payload(self.file, b, b.start, 0, bytes)?;
