@@ -136,7 +136,7 @@ impl NativeEngine {
         let barriers=geom.edges.iter().enumerate().filter_map(|(i,&edge)|
             (geom.sharp_edge.get(i).copied().unwrap_or(false)||seam.as_ref().is_some_and(|s|s[i]!=0)).then_some(edge))
             .collect();
-        Ok(DynamicTopology::new(point,faces,geom.edges,barriers,source_count,cell_width))
+        Ok(DynamicTopology::new(point,faces,geom.edges.into_vec(),barriers,source_count,cell_width))
     }
 
     pub(super) fn write_sculpt_dynamic_topology(&mut self,h:Handle,topo:DynamicTopology)->Result<()> {

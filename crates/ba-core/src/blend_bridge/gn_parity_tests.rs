@@ -752,9 +752,9 @@ fn parity_curves_and_hair_grooming() {
     let mut strand = gn_curves::poly(vec![[0.25,0.25,0.0],[0.25,0.25,1.0]],false);
     strand.set_attr("surface_uv_coordinate",Domain::Face,Data::Vector(vec![[0.25,0.25,0.0]]),Storage::Array);
     let rest = BlendMesh {
-        positions: vec![[0.,0.,0.],[1.,0.,0.],[0.,1.,0.]],
-        edges: vec![[0,1],[1,2],[2,0]], corner_verts: vec![0,1,2],
-        corner_edges: vec![0,1,2], face_offsets: vec![0,3], ..BlendMesh::default()
+        positions: vec![[0.,0.,0.],[1.,0.,0.],[0.,1.,0.]].into(),
+        edges: vec![[0,1],[1,2],[2,0]].into(), corner_verts: vec![0,1,2].into(),
+        corner_edges: vec![0,1,2].into(), face_offsets: vec![0,3].into(), ..BlendMesh::default()
     };
     let mut deformed = rest.clone();
     for p in &mut deformed.positions { p[2] += 5.0; }

@@ -57,7 +57,7 @@ pub(in crate::blend_bridge::eval) fn construct(
     let mut out = Mesh {
         positions: mesh.positions.clone(),
         edges: mesh.edges.clone(),
-        face_offsets: vec![0],
+        face_offsets: vec![0].into(),
         ..Default::default()
     };
     let mut tess = Vec::new();
@@ -150,7 +150,7 @@ pub(in crate::blend_bridge::eval) fn construct(
         let (pairs, sharp) = out.encode_evaluated_corner_normals(&normals)?;
         out.set_layer(AttributeLayer::from_short_pairs("custom_normal", MeshDomain::Corner, &pairs));
         out.custom_normals = Some(CustomNormals::Encoded(MeshDomain::Corner, pairs));
-        out.sharp_edge = sharp;
+        out.sharp_edge = sharp.into();
     } else {
         out.custom_normals = None;
     }

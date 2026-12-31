@@ -336,7 +336,7 @@ fn shape_data(settings: &Settings, store: &MeshStore, mesh: usize) -> Result<Opt
     let bake_co = settings.bake_space_transform.then_some(settings.global_matrix);
     let bake_no = settings.bake_space_transform.then(|| super::mesh::normal_matrix(settings));
     let cos_nors = |block: usize| -> Result<(Vec<f64>, Vec<f64>)> {
-        let positions = if block == 0 { &geometry.positions } else { &keys.blocks[block].positions };
+        let positions: &[[f32; 3]] = if block == 0 { &geometry.positions } else { &keys.blocks[block].positions };
         if positions.len() != geometry.positions.len() {
             return Err(ShimError::value(format!("shape key of mesh {} has another vertex count", data.name)));
         }

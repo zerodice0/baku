@@ -498,7 +498,7 @@ pub(super) fn create(
         face += count;
     }
     let (materials, mappings) = materials(import, &primitives, mesh, &data.faces)?;
-    let mut seen: HashSet<[u32; 3]> = HashSet::with_capacity(faces);
+    let mut seen = rustc_hash::FxHashSet::with_capacity_and_hasher(faces, Default::default());
     let kept: Vec<usize> = (0..faces)
         .filter(|&f| {
             let mut v = [data.loops[f * 3], data.loops[f * 3 + 1], data.loops[f * 3 + 2]];
@@ -508,16 +508,19 @@ pub(super) fn create(
         .collect();
     let corners = |f: usize| f * 3..f * 3 + 3;
     let corner_verts: Vec<i32> = kept.iter().flat_map(|&f| corners(f)).map(|c| data.loops[c] as i32).collect();
-    let mut seen_edges = HashSet::new();
+    let mut seen_edges = rustc_hash::FxHashSet::with_capacity_and_hasher(data.edges.len() / 2, Default::default());
     let edges: Vec<[i32; 2]> = data.edges.chunks_exact(2)
         .filter(|e| e[0] != e[1] && seen_edges.insert([e[0].min(e[1]), e[0].max(e[1])]))
         .map(|e| [e[0] as i32, e[1] as i32])
         .collect();
+    drop(seen);
+    drop(seen_edges);
     let uv = |values: &[[f32; 2]]| -> Vec<[f32; 2]> {
         kept.iter().flat_map(|&f| corners(f)).map(|c| values[c]).collect()
     };
-    import.engine.mesh_replace(mesh, &MeshGeometry {
-        positions: data.locs.clone(),
+    let vertex_count = data.locs.len();
+    import.engine.mesh_replace_owned(mesh, MeshGeometry {
+        positions: std::mem::take(&mut data.locs),
         edges,
         face_offsets: if kept.is_empty() { Vec::new() } else { (0..=kept.len() as i32).map(|f| f * 3).collect() },
         corner_verts,
@@ -525,11 +528,10 @@ pub(super) fn create(
         material_indices: materials.map_or_else(Vec::new, |m| kept.iter().map(|&f| m[f]).collect()),
         sharp_face: kept.iter().map(|&f| sharp_face[f]).collect(),
         sharp_edge: Vec::new(),
-    })?;
+    }, false)?;
     for (set, values) in data.uvs.iter().enumerate().skip(1) {
-        let values = uv(values);
-        import.engine.mesh_attribute_set(mesh, &format!("UVMap.{set:03}"), Domain::Corner, Type::Float2,
-            Values::Floats(values.as_flattened()))?;
+        import.engine.mesh_attribute_set_owned_floats(mesh, &format!("UVMap.{set:03}"),
+            Domain::Corner, Type::Float2, bytemuck::allocation::cast_vec(uv(values)))?;
     }
     for (set, values) in data.colors.iter().enumerate() {
         let name = if set == 0 { "Color".to_owned() } else { format!("Color.{set:03}") };
@@ -544,14 +546,14 @@ pub(super) fn create(
         import.engine.set_str(mesh, "default_color_attribute", "Color")?;
         import.engine.set_str(mesh, "active_color_attribute", "Color")?;
     }
-    if data.locs.is_empty() {
+    if vertex_count == 0 {
         return Ok((mesh, object));
     }
 
     if let Some(skin) = skin
         && !data.joints.is_empty()
     {
-        vertex_groups(import, object, skin, &data)?;
+        vertex_groups(import, object, skin, &data, vertex_count)?;
     }
     if !data.keys.is_empty() {
         import.engine.shape_key_add(object, "Basis", false)?;
@@ -602,14 +604,14 @@ pub(super) fn create(
     Ok((mesh, object))
 }
 
-fn vertex_groups(import: &mut Import, object: Handle, skin: usize, data: &Data) -> DomResult<()> {
+fn vertex_groups(import: &mut Import, object: Handle, skin: usize, data: &Data, vertex_count: usize) -> DomResult<()> {
     let mut groups: Vec<(String, Vec<i32>, Vec<f32>)> = import.doc.list("skins")[skin]["joints"]
         .as_array().into_iter().flatten()
         .filter_map(Value::as_u64)
         .map(|j| (import.bone_names[import.tree.of_node[j as usize]].clone(), Vec::new(), Vec::new()))
         .collect();
     let mut held: Vec<(u32, f32)> = Vec::new();
-    for v in 0..data.locs.len() {
+    for v in 0..vertex_count {
         held.clear();
         for (joints, weights) in data.joints.iter().zip(&data.weights) {
             for (&joint, &weight) in joints[v].iter().zip(&weights[v]) {

@@ -96,7 +96,7 @@ where
 
 pub(super) fn mesh(mesh: &mut Mesh, face_strength: Option<&mut Vec<i32>>) {
     if !enabled() { return; }
-    let p = mesh_columns(&mut mesh.positions,&mut mesh.edges,&mut mesh.corner_verts,&mut mesh.corner_edges,&mut mesh.face_offsets);
+    let p = mesh_columns(mesh.positions.make_mut(),&mut mesh.edges,&mut mesh.corner_verts,&mut mesh.corner_edges,&mut mesh.face_offsets);
     let domain = |d| -> &[usize] {
         match d {
             MeshDomain::Point => &p.point, MeshDomain::Edge => &p.edge,
@@ -104,7 +104,9 @@ pub(super) fn mesh(mesh: &mut Mesh, face_strength: Option<&mut Vec<i32>>) {
             MeshDomain::Other => &[],
         }
     };
-    gather(&mut mesh.weights,&p.point);
+    if mesh.weights.len() == p.point.len() {
+        mesh.weights = p.point.iter().map(|&i| &mesh.weights[i]).collect();
+    }
     gather(&mut mesh.normals,&p.point);
     gather(&mut mesh.crease_vertices,&p.point);
     gather(&mut mesh.crease_edges,&p.edge);

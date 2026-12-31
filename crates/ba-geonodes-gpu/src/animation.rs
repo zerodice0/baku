@@ -13,7 +13,7 @@ pub struct AnimatedRig {
     engine: Engine,
 }
 
-type Weights = Vec<Vec<(u32, f32)>>;
+type Weights = ba_blend::mesh::DeformWeights;
 
 fn prepare_program(engine: &Engine, rig: &Rig, skin: &Skin, mesh: &Mesh, weights: Weights) -> Result<DeformProgram> {
     let armature = Armature {

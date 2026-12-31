@@ -254,9 +254,12 @@ impl NativeEngine {
         let mut changes = Vec::new();
         for base in base_rows(record, cached.as_deref()) {
             let flags = flag.get(base);
+            let selected = flags & SELECTED != 0;
+            if any && (selected && action == "SELECT" || !selected && action == "DESELECT") {
+                continue;
+            }
             if !visible(base, flags) { continue; }
             any = true;
-            let selected = flags & SELECTED != 0;
             if action == "TOGGLE" && selected {
                 // A visible selection makes toggle a deselect. Before finding
                 // it every visited Base was unselected.

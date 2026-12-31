@@ -10,6 +10,7 @@
 //! involved.
 
 use super::edit::{Edit, Key};
+use super::mesh::ColumnBytes;
 use super::MeshEditKind;
 use super::{Handle, Kind, NativeEngine, Result, ShimError};
 use rayon::prelude::*;
@@ -593,7 +594,7 @@ fn read_corner_verts(mesh: Value<'_>, attrs: &[AttrInfo], corners: usize) -> Res
     if extracted.corner_verts.len() != corners {
         return Err(ShimError::value("mesh corner vertex count mismatch"));
     }
-    Ok(extracted.corner_verts)
+    Ok(extracted.corner_verts.into_vec())
 }
 
 fn read_corner_edges(mesh: Value<'_>, attrs: &[AttrInfo], corners: usize) -> Result<Vec<i32>> {
@@ -608,7 +609,7 @@ fn read_corner_edges(mesh: Value<'_>, attrs: &[AttrInfo], corners: usize) -> Res
     if extracted.corner_edges.len() != corners {
         return Err(ShimError::value("mesh corner edge count mismatch"));
     }
-    Ok(extracted.corner_edges)
+    Ok(extracted.corner_edges.into_vec())
 }
 
 fn copy_from_row<T: Copy>(column: &[T], index: usize, out: &mut [T]) -> Result<()> {
@@ -667,7 +668,7 @@ fn read_face_offsets(mesh: Value<'_>, faces: usize) -> Result<Vec<i32>> {
     if extracted.face_offsets.len() != faces + 1 {
         return Err(ShimError::value("missing mesh face offsets"));
     }
-    Ok(extracted.face_offsets)
+    Ok(extracted.face_offsets.into_vec())
 }
 
 fn read_material_indices(mesh: Value<'_>, attrs: &[AttrInfo], faces: usize) -> Result<Vec<i32>> {
@@ -678,7 +679,7 @@ fn read_material_indices(mesh: Value<'_>, attrs: &[AttrInfo], faces: usize) -> R
     if extracted.material_indices.len() != faces {
         return Err(ShimError::value("mesh material index count mismatch"));
     }
-    Ok(extracted.material_indices)
+    Ok(extracted.material_indices.into_vec())
 }
 
 fn newell_polygon_vec(positions: &[f32], verts: &[i32]) -> Result<[f64; 3]> {
@@ -4290,7 +4291,7 @@ fn store_attribute(
     domain: MeshAttributeDomain,
     data_type: i64,
     count: usize,
-    payload: &[u8],
+    payload: ColumnBytes,
     single: bool,
 ) -> Result<()> {
     let mesh_key = Key::id(mesh_old);
@@ -4317,14 +4318,15 @@ fn store_attribute(
     let domain_off = sized_field(dna, "Attribute", "domain", 1)?;
     let storage_off = sized_field(dna, "Attribute", "storage_type", 1)?;
     let data_off = sized_field(dna, "Attribute", "data", pointer)?;
+    let payload = payload.raw_payload()?;
     let values_old = if payload.is_empty() {
         0
     } else if data_type == i64::from(ba_blend::mesh::ATTR_STRING) {
         let values = e.add(mesh_old, "MStringProperty", count)?;
-        e.bytes_mut(values)?.copy_from_slice(payload);
+        e.bytes_mut(values)?.copy_from_slice(&payload);
         values.old
     } else {
-        e.raw(mesh_old, payload)?.old
+        e.append_data_batch(mesh_old, 0, std::iter::once((1, payload)))?
     };
     let arr_key = e.add(mesh_old, if single { "AttributeSingle" } else { "AttributeArray" }, 1)?;
     e.ptr(arr_key, "data", values_old)?;
@@ -4756,7 +4758,7 @@ impl NativeEngine {
                 DOMAIN_FACE=>MeshAttributeDomain::Face,
                 _=>unreachable!(),
             };
-            self.mesh_attribute_set_encoded(h,name,domain,DT_BOOL,false,|n,_|Ok(vec![1;n]))?;
+            self.mesh_attribute_set_encoded(h,name,domain,DT_BOOL,false,|n,_|Ok(vec![1;n].into()))?;
         } else {
             self.mesh_attribute_remove(h,name)?;
         }
@@ -4771,7 +4773,7 @@ impl NativeEngine {
             (".select_poly",MeshAttributeDomain::Face),
         ][domain];
         if flags.iter().any(|&v|v!=0) {
-            self.mesh_attribute_set_encoded(h,name,kind,DT_BOOL,false,|_,_|Ok(flags))?;
+            self.mesh_attribute_set_encoded(h,name,kind,DT_BOOL,false,|_,_|Ok(flags.into()))?;
         } else if existed {
             self.mesh_attribute_remove(h,name)?;
         }
@@ -5399,6 +5401,39 @@ impl NativeEngine {
         ty: MeshAttributeType,
         values: MeshAttributeValues<'_>,
     ) -> Result<()> {
+        self.mesh_attribute_set_typed(h, name, domain, ty, |count, endian| {
+            encode_attribute(ty, values, count, endian).map(Into::into)
+        })
+    }
+
+    /// Move an importer float column into the mesh rather than encoding a second copy.
+    pub fn mesh_attribute_set_owned_floats(
+        &mut self, h: Handle, name: &str, domain: MeshAttributeDomain, ty: MeshAttributeType,
+        values: Vec<f32>,
+    ) -> Result<()> {
+        self.mesh_attribute_set_typed(h, name, domain, ty, |count, endian| {
+            if !matches!(ty, MeshAttributeType::Float | MeshAttributeType::Float2
+                | MeshAttributeType::FloatVector | MeshAttributeType::Float4x4
+                | MeshAttributeType::FloatColor | MeshAttributeType::Quaternion)
+            {
+                return encode_attribute(ty, MeshAttributeValues::Floats(&values), count, endian).map(Into::into);
+            }
+            let expected = count.checked_mul(ty.width())
+                .ok_or_else(|| ShimError::range("buffer too large"))?;
+            if values.len() != expected {
+                return Err(ShimError::value(format!("expected {expected} values, got {}", values.len())));
+            }
+            if !floats_finite(&values) {
+                return Err(ShimError::value("non-finite float in buffer"));
+            }
+            Ok(ColumnBytes::from_words(std::borrow::Cow::Owned(values), endian))
+        })
+    }
+
+    fn mesh_attribute_set_typed(
+        &mut self, h: Handle, name: &str, domain: MeshAttributeDomain, ty: MeshAttributeType,
+        encode: impl FnOnce(usize, Endian) -> Result<ColumnBytes>,
+    ) -> Result<()> {
         if name.is_empty() || name.contains('\0') {
             return Err(ShimError::value("expected an attribute name"));
         }
@@ -5410,7 +5445,7 @@ impl NativeEngine {
                 fixed.1, fixed.0
             )));
         }
-        self.mesh_attribute_set_encoded(h,name,domain,ty.code(),false,|count,endian|encode_attribute(ty,values,count,endian))
+        self.mesh_attribute_set_encoded(h, name, domain, ty.code(), false, encode)
     }
 
     /// Write one typed attribute of a Curves geometry, on curves or on points.
@@ -5451,7 +5486,7 @@ impl NativeEngine {
             if layer.len() != count {
                 return Err(ShimError::value(format!("attribute '{}' does not fit its domain", layer.name)));
             }
-            Ok(layer_bytes(layer, endian, single))
+            Ok(layer_bytes(layer, endian, single).into())
         })
     }
 
@@ -5464,13 +5499,13 @@ impl NativeEngine {
                 put_i16(endian,dst,a);
                 put_i16(endian,&mut dst[2..],b);
             }
-            Ok(data)
+            Ok(data.into())
         })
     }
 
     fn mesh_attribute_set_encoded(
         &mut self,h:Handle,name:&str,domain:MeshAttributeDomain,data_type:i64,single:bool,
-        encode:impl FnOnce(usize,Endian)->Result<Vec<u8>>,
+        encode:impl FnOnce(usize,Endian)->Result<ColumnBytes>,
     )->Result<()> {
         let (mesh_old, count, endian, slot) = {
             let (mesh, _) = self.mesh_and_object(h)?;
@@ -5528,7 +5563,7 @@ impl NativeEngine {
                 domain,
                 data_type,
                 count,
-                &payload,
+                payload,
                 single,
             )
         })
@@ -5563,7 +5598,7 @@ impl NativeEngine {
         let payload = vec![0u8; count.checked_mul(stride).ok_or_else(|| ShimError::range("attribute too large"))?];
         let mesh_handle = self.handle(Key::id(mesh_old))?;
         self.writable(mesh_handle)?;
-        self.edit(|e| store_attribute(e, mesh_old, None, name, domain, code, count, &payload, false))
+        self.edit(|e| store_attribute(e, mesh_old, None, name, domain, code, count, payload.into(), false))
     }
 
     /// Removes the named attribute from a mesh, matching Blender 5.3's
@@ -6381,13 +6416,23 @@ impl NativeEngine {
         mesh: Handle,
         weights: &[Vec<(u32, f32)>],
     ) -> Result<()> {
+        self.replace_mesh_weight_rows(mesh, weights.iter().map(Vec::as_slice))
+    }
+
+    pub(super) fn replace_mesh_weight_rows<'a>(
+        &mut self, mesh: Handle, weights: impl ExactSizeIterator<Item = &'a [(u32, f32)]>,
+    ) -> Result<()> {
         let mesh_old = mesh.old();
         let (cleanup, layer) = {
             let value = self.value(mesh)?;
             let old_verts = value.int("verts_num").max(value.int("totvert")).max(0) as usize;
             dvert_cleanup_and_layer(value, old_verts)?
         };
-        self.edit(|e| rebuild_weights(e, mesh_old, weights, &cleanup, layer))
+        let nverts = weights.len();
+        self.edit(|e| rebuild_weight_rows(
+            e, mesh_old, nverts, weights.enumerate().filter(|(_, row)| !row.is_empty()),
+            &cleanup, layer, false,
+        ))
     }
 
     /// Weight rows of the given vertices, empty for unassigned ones.
@@ -6608,7 +6653,7 @@ impl NativeEngine {
             placement = placement_local;
             object_old = object_old_local;
             let extracted = extracted_mesh(mesh)?;
-            all_weights = extracted.weights;
+            all_weights = extracted.weights.to_rows();
             if all_weights.len() < nverts {
                 all_weights.resize_with(nverts, Vec::new);
             } else if all_weights.len() > nverts {
@@ -7539,7 +7584,7 @@ mod tests {
             MeshAttributeDomain::Point,
             MeshAttributeType::Float.code(),
             3,
-            &[0; 12],
+            vec![0; 12].into(),
             false,
         )
         .unwrap_err();

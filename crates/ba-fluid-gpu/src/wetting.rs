@@ -77,6 +77,8 @@ pub(crate) struct Chart {
     topology: OnceLock<Arc<skin::Topology>>,
     #[serde(skip)]
     source_faces: Vec<u32>,
+    #[serde(skip)]
+    open_mesh: bool,
 }
 
 impl Chart {
@@ -89,6 +91,7 @@ impl Chart {
             normals: Vec::new(),
             topology: OnceLock::new(),
             source_faces: vec![],
+            open_mesh: false,
         }
     }
 
@@ -252,7 +255,7 @@ pub(crate) fn triangles(charts: &[Chart], domain: &DomainConfig) -> Vec<GpuChart
                     v: (p(c) - p(a)).extend(0.).to_array(),
                     flow: [
                         f32::from_bits(offset + c),
-                        0.,
+                        f32::from(u8::from(chart.open_mesh)),
                         domain.frame_dt(),
                         domain.voxel_size(),
                     ],

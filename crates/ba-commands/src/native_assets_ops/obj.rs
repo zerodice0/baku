@@ -220,38 +220,51 @@ impl Pending {
         self.mesh.face_offsets.is_empty() && self.mesh.edges.is_empty()
     }
 
-    fn finish(mut self,out:&mut Model,positions:&[[f32;3]],colors:&HashMap<usize,[f32;4]>) {
+    fn finish(
+        mut self, out: &mut Model, positions: &[[f32; 3]], colors: &HashMap<usize, [f32; 4]>,
+        remap: &mut Vec<u32>,
+    ) {
         if self.is_empty() {
             return;
         }
         let all_indices = || self.mesh.corners.iter().chain(self.mesh.edges.iter().flatten()).copied();
         let (first, last) = all_indices().fold((u32::MAX, 0), |(lo, hi), i| (lo.min(i), hi.max(i)));
         let span = last.checked_sub(first).map_or(0, |n| n as usize + 1);
-        let mut used = Vec::new();
-        let mut map = Vec::new();
-        if span <= self.mesh.corners.len().saturating_add(self.mesh.edges.len().saturating_mul(2)) {
-            map.resize(span, u32::MAX);
+        let dense = span <= self.mesh.corners.len().saturating_add(self.mesh.edges.len().saturating_mul(2));
+        remap.clear();
+        let count = if dense {
+            remap.resize(span, u32::MAX);
             for index in all_indices() {
-                map[(index - first) as usize] = 0;
+                remap[(index - first) as usize] = 0;
             }
-            for (offset, value) in map.iter_mut().enumerate() {
-                if *value == 0 {
-                    *value = used.len() as u32;
-                    used.push(first + offset as u32);
-                }
+            let mut count = 0usize;
+            for value in remap.iter_mut().filter(|value| **value == 0) {
+                *value = count as u32;
+                count += 1;
             }
+            count
         } else {
-            used.extend(all_indices());
-            used.sort_unstable();
-            used.dedup();
-        }
+            remap.extend(all_indices());
+            remap.sort_unstable();
+            remap.dedup();
+            remap.len()
+        };
         let ids = self.mesh.corners.iter_mut().chain(self.mesh.edges.iter_mut().flatten());
-        if map.is_empty() {
-            for i in ids { *i = used.binary_search(i).unwrap() as u32; }
-        } else if first != 0 || used.len() != span {
-            for i in ids { *i = map[(*i - first) as usize]; }
+        if !dense {
+            for i in ids { *i = remap.binary_search(i).unwrap() as u32; }
+        } else if first != 0 || count != span {
+            for i in ids { *i = remap[(*i - first) as usize]; }
         }
-        self.mesh.positions = used.iter().map(|&i| positions[i as usize]).collect();
+        let source_vertices = || remap.iter().enumerate().filter_map(|(offset, &v)| {
+            if dense { (v != u32::MAX).then(|| first as usize + offset) } else { Some(v as usize) }
+        });
+        self.mesh.positions = if count != 0 && count == span {
+            positions[first as usize..=last as usize].to_vec()
+        } else {
+            let mut points = Vec::with_capacity(count);
+            points.extend(source_vertices().map(|i| positions[i]));
+            points
+        };
         if !self.mesh.normals.is_empty() {
             self.mesh.sharp_faces = Some(self.mesh.faces().map(|face| {
                 if face.len() < 3 { return true; }
@@ -268,25 +281,25 @@ impl Pending {
         }
         // Blender adds a point colour attribute only when every vertex has one.
         let point_colors: Option<Vec<[f32; 4]>> = (!colors.is_empty())
-            .then(|| used.iter().map(|&i| colors.get(&(i as usize)).copied()).collect())
+            .then(|| source_vertices().map(|i| colors.get(&i).copied()).collect())
             .flatten();
         if let Some(rows) = point_colors.as_ref().filter(|rows| !rows.is_empty()) {
             self.mesh.colors.push(("Color".into(),self.mesh.corners.iter().map(|&i|rows[i as usize]).collect()));
         }
         // The file's coordinates stay local; Blender turns the object instead.
         self.mesh.set_matrix(y_up_to_z_up());
-        let group_vertices = self.groups.iter().enumerate().map(|(group, name)| {
-            let mut vertices: Vec<u32> = self.face_groups.iter().enumerate()
-                .filter(|(_, held)| **held == Some(group))
-                .flat_map(|(face, _)| {
-                    let start = self.mesh.face_offsets[face] as usize;
-                    let end = self.mesh.face_offsets[face + 1] as usize;
-                    self.mesh.corners[start..end].iter().copied()
-                }).collect();
+        let mut group_vertices: Vec<_> = self.groups.into_iter().map(|name| (name, Vec::new())).collect();
+        for (face, group) in self.face_groups.into_iter().enumerate() {
+            if let Some(group) = group {
+                let start = self.mesh.face_offsets[face] as usize;
+                let end = self.mesh.face_offsets[face + 1] as usize;
+                group_vertices[group].1.extend_from_slice(&self.mesh.corners[start..end]);
+            }
+        }
+        for (_, vertices) in &mut group_vertices {
             vertices.sort_unstable();
             vertices.dedup();
-            (name.clone(), vertices)
-        }).collect();
+        }
         out.obj.groups.push(group_vertices);
         out.obj.point_colors.push(point_colors);
         out.meshes.push(self.mesh);
@@ -617,6 +630,7 @@ pub fn read_with(
     let (mut positions, mut uvs, mut normals) = (Vec::new(), Vec::new(), Vec::new());
     let mut colors=HashMap::new();
     let mut weights = HashMap::new();
+    let mut remap = Vec::new();
     let mut curve: Option<CurveStatement> = None;
     let mut pending = Pending::new(default_name);
     let mut material = None;
@@ -667,7 +681,7 @@ pub fn read_with(
                     pending.mesh.name = line_name(rest);
                 } else {
                     std::mem::replace(&mut pending, Pending::new(&line_name(rest)))
-                        .finish(&mut model,&positions,&colors);
+                        .finish(&mut model, &positions, &colors, &mut remap);
                 }
             }
             // A group is part of its object: it names vertex groups.
@@ -768,10 +782,11 @@ pub fn read_with(
         }
         joined.clear();
     }
-    pending.finish(&mut model,&positions,&colors);
+    pending.finish(&mut model, &positions, &colors, &mut remap);
     if let Some(done) = curve.and_then(|c| c.finish(&positions, &weights, options.close_spline_loops)) {
         model.obj.curves.push(done);
     }
+    drop((positions, uvs, normals, colors, weights, remap));
     if skipped > 0 {
         model.warnings.push(format!("{skipped} point element(s) were not imported"));
     }

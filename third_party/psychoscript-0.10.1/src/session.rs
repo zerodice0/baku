@@ -787,7 +787,63 @@ impl<'a> HostCtx<'a> {
             self.vm.gc_shade_value(set);
             self.vm.gc_shade_value(delete);
         }
-        let obj = crate::object::Obj::new(proto, Kind::HostItems(Box::new([get.v, set, delete])));
+        let obj = crate::object::Obj::new(proto, Kind::HostItems(Arc::new([get.v, set, delete])));
+        Ok(Val::of(Value::Obj(self.vm.alloc(obj))))
+    }
+
+    /// Read a weak host-interned identity. An entry lives only as long as the
+    /// program itself keeps the object alive.
+    pub fn weak_object(&mut self, namespace: u32, key: u32) -> Option<Val<'a>> {
+        self.vm.host_object(namespace, key).map(Val::of)
+    }
+
+    /// Weakly intern an object; each object belongs to at most one identity.
+    pub fn intern_weak_object(&mut self, namespace: u32, key: u32, value: Val<'a>) {
+        if let Value::Obj(id) = value.v {
+            self.vm.intern_host_object(namespace, key, id);
+        }
+    }
+
+    /// Clone an ordinary or host-items template and replace one existing data
+    /// property with a number, preserving the template's prototype and shape.
+    pub fn clone_with_number(
+        &mut self,
+        template: Val<'a>,
+        property: &str,
+        number: f64,
+    ) -> Result<Val<'a>, Val<'a>> {
+        let key = self.key(property);
+        self.copy_object_template(template, Some((key, number)))
+    }
+
+    /// Clone the shape, own properties and handlers of an ordinary or host-items template.
+    pub fn clone_object_template(&mut self, template: Val<'a>) -> Result<Val<'a>, Val<'a>> {
+        self.copy_object_template(template, None)
+    }
+
+    fn copy_object_template(
+        &mut self, template: Val<'a>, replacement: Option<(crate::strings::Atom, f64)>,
+    ) -> Result<Val<'a>, Val<'a>> {
+        if self.vm.heap.marking {
+            self.vm.gc_shade_value(template.v);
+        }
+        let Value::Obj(id) = template.v else { return Err(self.type_error("expected an object template")); };
+        let obj = &self.vm.heap[id as usize];
+        if !matches!(&obj.kind, Kind::Ordinary | Kind::HostItems(_)) {
+            return Err(self.type_error("expected an ordinary or host-items template"));
+        }
+        let slot = if let Some((key, number)) = replacement {
+            let Some(slot) = obj.props.find(key, &self.vm.shapes) else {
+                return Err(self.type_error("missing template property"));
+            };
+            Some((slot, number))
+        } else { None };
+        let mut obj = obj.clone_boot().expect("ordinary and host-items objects are cloneable");
+        if let Some((slot, number)) = slot {
+            obj.props.set_slot_at(slot, Slot::pack(Value::Num(number)), &self.vm.shapes);
+        }
+        obj.visit = 0;
+        obj.contained = false;
         Ok(Val::of(Value::Obj(self.vm.alloc(obj))))
     }
 
@@ -798,6 +854,17 @@ impl<'a> HostCtx<'a> {
         if !slots.is_empty() {
             self.vm.heap.mark_contained_slots(&slots);
         }
+        Val::of(self.vm.new_array_marked_slots(slots))
+    }
+
+    /// The standard `{value, done}` object produced by iterator methods.
+    pub fn iterator_result(&mut self, value: Val<'a>, done: bool) -> Val<'a> {
+        Val::of(self.vm.iter_result(value.v, done))
+    }
+
+    /// Pack a numeric iterator straight into the array's dense storage.
+    pub fn number_array(&mut self, values: impl IntoIterator<Item = f64>) -> Val<'a> {
+        let slots = values.into_iter().map(Slot::num).collect();
         Val::of(self.vm.new_array_marked_slots(slots))
     }
 

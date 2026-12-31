@@ -86,8 +86,9 @@ impl NativeEngine {
         let mut changed = false;
         let amount = expand.abs();
         let remaining = 1.0 - amount;
+        let mut rows = geometry.weights.to_rows();
         for (group, _) in valid.iter().enumerate().filter(|&(_, &valid)| valid) {
-            for (p, row) in previous.iter_mut().zip(&geometry.weights) {
+            for (p, row) in previous.iter_mut().zip(&rows) {
                 *p = row.iter().find_map(|&(g, w)| (g as usize == group).then_some(w)).unwrap_or(0.0);
             }
             current.copy_from_slice(&previous);
@@ -112,7 +113,7 @@ impl NativeEngine {
                 }
                 std::mem::swap(&mut previous, &mut current);
             }
-            for (row, &weight) in geometry.weights.iter_mut().zip(&previous) {
+            for (row, &weight) in rows.iter_mut().zip(&previous) {
                 changed |= put_weight(row, group, weight);
             }
         }
@@ -127,15 +128,15 @@ impl NativeEngine {
                 scratch.clear();
                 for (index, &enabled) in valid.iter().enumerate() {
                     if enabled {
-                        let weight = geometry.weights[source].iter().find_map(|&(g, w)| (g as usize == index).then_some(w)).unwrap_or(0.0);
+                        let weight = rows[source].iter().find_map(|&(g, w)| (g as usize == index).then_some(w)).unwrap_or(0.0);
                         scratch.push((groups[index] as usize, weight));
                     }
                 }
-                for &(group, weight) in &scratch { changed |= put_weight(&mut geometry.weights[target], group, weight); }
+                for &(group, weight) in &scratch { changed |= put_weight(&mut rows[target], group, weight); }
                 selected[target] = true;
             }
         }
-        if changed { self.replace_object_weights(object, &geometry.weights)?; }
+        if changed { self.replace_object_weights(object, &rows)?; }
         Ok(true)
     }
 

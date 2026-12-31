@@ -772,7 +772,7 @@ fn load_library(
 }
 
 pub(super) const IDP_FLAG_OVERRIDABLE_LIBRARY: i64 = 1;
-const IDOVERRIDE_LIBRARY_OP_REPLACE: i64 = 1;
+pub(super) const IDOVERRIDE_LIBRARY_OP_REPLACE: i64 = 1;
 pub(super) const LIBOVERRIDE_OP_FLAG_IDPOINTER_MATCH_REFERENCE: i64 = 1 << 8;
 const LIBOVERRIDE_OP_FLAG_IDPOINTER_ITEM_USE_ID: i64 = 1 << 9;
 const PROP_COLLECTION: i64 = 6;
@@ -832,8 +832,8 @@ fn idprop_equals(a: ba_blend::Value<'_>, b: ba_blend::Value<'_>) -> bool {
     }
 }
 
-/// Collect custom properties on `local_group` that will revert on reopen (absent from
-/// `ref_group`, or differing without `IDP_FLAG_OVERRIDABLE_LIBRARY` and un-animated).
+/// Collect custom properties absent from the reference or changed without a
+/// current override, a stored replacement, or animation.
 fn collect_reset_custom_props(
     owner_id: ba_blend::Value<'_>,
     local_group: Option<ba_blend::Value<'_>>,
@@ -866,15 +866,27 @@ fn collect_reset_custom_props(
         });
         if let Some(rp) = ref_prop {
             let overridable = prop.int("flag") & IDP_FLAG_OVERRIDABLE_LIBRARY != 0;
+            // Resync restores the reference's flag but still applies a saved REPLACE.
             if overridable
                 || idprop_equals(prop, rp)
                 || animated(&path)
+                || owner_id.follow("id.override_library").is_some_and(|over| {
+                    over.list("properties").any(|property| {
+                        property.string("rna_path") == path
+                            && property.list("operations").any(|op| op.int("operation") == IDOVERRIDE_LIBRARY_OP_REPLACE)
+                    })
+                })
             {
                 continue;
             }
         }
         out.push(path);
     }
+}
+
+pub(super) fn material_slot_property(path: &str) -> Option<(usize, &str)> {
+    let (index, field) = path.strip_prefix("material_slots[")?.split_once("].")?;
+    Some((index.parse().ok()?, field))
 }
 
 /// Detect stale override operations on `id` (matching Blender's `stale_operations`):
@@ -891,11 +903,7 @@ fn collect_stale_operations(
     let mut link_op: HashMap<usize, usize> = HashMap::new();
     for (order, prop) in over.list("properties").enumerate() {
         let rna_path = prop.string("rna_path");
-        if code == "OB"
-            && let Some(rest) = rna_path.strip_prefix("material_slots[")
-            && let Some((idx_str, field)) = rest.split_once("].")
-            && let Ok(slot) = idx_str.parse::<usize>()
-        {
+        if code == "OB" && let Some((slot, field)) = material_slot_property(rna_path) {
             match field {
                 "material" => {
                     material_op.insert(slot, order);
@@ -1029,10 +1037,7 @@ fn duplicate_overrides(file: &Blend<'_>) -> Vec<(u64, u64, &'static str)> {
 }
 
 /// What a reopen loses from library override data and unresolved libraries.
-fn reopen_losses(engine: &NativeEngine, payload: &Map<String, Json>) -> Result<String> {
-    let limit = payload.get("limit").and_then(Json::as_u64).unwrap_or(3) as usize;
-    let file = engine.document();
-    let document_path = engine.file_path();
+pub(super) fn reopen_losses(file: &Blend<'_>, document_path: &str, limit: usize) -> Json {
     let mut out = Map::new();
 
     let copies = duplicate_overrides(file);
@@ -1063,7 +1068,7 @@ fn reopen_losses(engine: &NativeEngine, payload: &Map<String, Json>) -> Result<S
     let resolved_libs = file
         .libraries()
         .next()
-        .and_then(|_| ba_blend::library::resolve_file_libraries(file, Path::new(&document_path)));
+        .and_then(|_| ba_blend::library::resolve_file_libraries(file, Path::new(document_path)));
 
     let mut prop_losses: Vec<(String, String, String)> = Vec::new();
     let mut stale_losses: Vec<(String, String, String)> = Vec::new();
@@ -1174,17 +1179,17 @@ fn reopen_losses(engine: &NativeEngine, payload: &Map<String, Json>) -> Result<S
     }
 
     let mut used_libraries: HashSet<u64> = HashSet::new();
-    let mut codes: Vec<String> = Vec::new();
+    let mut codes = Vec::new();
     for block in file.blocks() {
         if block.code == *b"DATA" || block.code[2..] != [0, 0] {
             continue;
         }
-        let code = String::from_utf8_lossy(&block.code[..2]).into_owned();
-        if !codes.contains(&code) {
-            codes.push(code);
+        let code = [block.code[0], block.code[1]];
+        if codes.contains(&code) {
+            continue;
         }
-    }
-    for code in codes {
+        codes.push(code);
+        let code = String::from_utf8_lossy(&code);
         for value in file.ids(&code) {
             let (lib, users) = if value.ty() == "ID" {
                 (value.ptr("lib"), value.int("us"))
@@ -1209,7 +1214,7 @@ fn reopen_losses(engine: &NativeEngine, payload: &Map<String, Json>) -> Result<S
         } else {
             library.string("name")
         };
-        let resolved = stored_library_path(&document_path, stored);
+        let resolved = stored_library_path(document_path, stored);
         if resolved.is_empty() || library.ptr("packedfile") != 0 || Path::new(&resolved).exists() {
             continue;
         }
@@ -1229,7 +1234,7 @@ fn reopen_losses(engine: &NativeEngine, payload: &Map<String, Json>) -> Result<S
         );
     }
 
-    Ok(Json::Object(out).to_string())
+    Json::Object(out)
 }
 
 fn plural_name_singular(plural: &str) -> &'static str {
@@ -1307,11 +1312,35 @@ fn editable_field(value: ba_blend::Value<'_>, field: &'static str) -> &'static s
     }
 }
 
+/// Full scalar fields with stored REPLACE operations already have the right
+/// local value. A difference there alone does not warrant rebuilding the ID.
+pub(super) fn scalar_override_ranges(value: ba_blend::Value<'_>) -> Vec<std::ops::Range<usize>> {
+    let mut ranges = Vec::new();
+    let fields = override_values(value.ty());
+    for prop in value.follow("id.override_library").into_iter().flat_map(|over| over.list("properties")) {
+        if let Some(entry) = fields.iter().find(|entry| entry.path == prop.string("rna_path"))
+            && prop.list("operations").any(|op| {
+                op.int("operation") == IDOVERRIDE_LIBRARY_OP_REPLACE
+                    && op.int("subitem_local_index") < 0 && op.int("subitem_reference_index") < 0
+            })
+        {
+            ranges.extend(entry.fields.iter().filter_map(|field| {
+                let field = value.field(editable_field(value, field))?;
+                Some(field.offset()..field.offset() + field.bytes().len())
+            }));
+        }
+    }
+    ranges.sort_unstable_by_key(|range| range.start);
+    ranges
+}
+
 #[derive(Clone, Copy)]
 struct OverrideOp {
     local: u64,
     reference: u64,
     collection: bool,
+    /// An indexed replacement is a user edit, not an automatic ID match.
+    index: Option<i64>,
 }
 
 fn add_override_property(
@@ -1328,14 +1357,16 @@ fn add_override_property(
     for relation in relation_iter.chain(scalar.then_some(None)) {
         let op = e.add(over.owner, "IDOverrideLibraryPropertyOperation", 1)?;
         e.int(op, "operation", IDOVERRIDE_LIBRARY_OP_REPLACE)?;
-        e.int(op, "subitem_reference_index", -1)?;
-        e.int(op, "subitem_local_index", -1)?;
+        let index = relation.and_then(|relation| relation.index).unwrap_or(-1);
+        e.int(op, "subitem_reference_index", index)?;
+        e.int(op, "subitem_local_index", index)?;
         if let Some(relation) = relation {
-            let flag = LIBOVERRIDE_OP_FLAG_IDPOINTER_MATCH_REFERENCE
+            let flag = if relation.index.is_none() { LIBOVERRIDE_OP_FLAG_IDPOINTER_MATCH_REFERENCE } else { 0 }
                 | if relation.collection { LIBOVERRIDE_OP_FLAG_IDPOINTER_ITEM_USE_ID } else { 0 };
             e.int(op, "flag", flag)?;
             if relation.collection {
                 for (role, address) in [("reference", relation.reference), ("local", relation.local)] {
+                    if address == 0 { continue; }
                     let name = e.value(Key::id(address))?.id_name();
                     let mut text = name.as_bytes().to_vec();
                     text.push(0);
@@ -1483,7 +1514,7 @@ impl NativeEngine {
                             let target = file.get(destination)?;
                             let original = target.follow("id.override_library")?;
                             (original.ptr("reference") == reference).then_some(OverrideOp {
-                                local: destination, reference, collection,
+                                local: destination, reference, collection, index: None,
                             })
                         };
                         match code {
@@ -1537,8 +1568,13 @@ impl NativeEngine {
                                 }
                             }
                             "ME" | "CU" | "MB" if !existing.contains("materials") => {
-                                let ops = value.pointers("mat").zip(ref_val.pointers("mat"))
-                                    .filter_map(|(a, b)| relation(a, b, true))
+                                let ops = value.pointers("mat").zip(ref_val.pointers("mat")).enumerate()
+                                    .filter_map(|(i, (local, reference))| {
+                                        if local == reference { return None; }
+                                        relation(local, reference, true).or_else(|| {
+                                            Some(OverrideOp { local, reference, collection: true, index: Some(i as i64) })
+                                        })
+                                    })
                                     .collect::<Vec<_>>();
                                 if !ops.is_empty() {
                                     missing_paths.push(("materials".into(), PROP_COLLECTION as i32, ops));
@@ -1650,7 +1686,10 @@ impl NativeEngine {
             "list" => list_library(self, &payload, &mut read, &mut project),
             "previews" => library_previews(self, &payload, &mut read),
             "load" => load_library(self, &payload, &mut read, &mut project),
-            "reopen_losses" => reopen_losses(self, &payload),
+            "reopen_losses" => {
+                let limit = payload.get("limit").and_then(Json::as_u64).unwrap_or(3) as usize;
+                Ok(reopen_losses(self.document(), &self.file_path(), limit).to_string())
+            }
             other => Err(ShimError::invalid(format!("Unknown library op: {other}"))),
         }
     }

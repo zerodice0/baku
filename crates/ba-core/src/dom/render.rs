@@ -316,6 +316,12 @@ struct CachedPointCloud {
     last_gen: u64,
 }
 
+struct CachedPreviewScene {
+    inputs: [ba_scene_graph::H; 4],
+    polygons: Option<std::sync::Weak<im::HashMap<ba_scene_graph::Id, Arc<crate::blend_bridge::PreviewPolygons>>>>,
+    scene: Arc<preview_raster::PreparedScene>,
+}
+
 /// Persistent content-addressed cache of [`preview_raster::PreparedMesh`]
 /// keyed by BSG1 `MeshRecord` CAS hashes, volume-only slot mask, and optional
 /// `PreviewPolygons` content digest, plus decoded `BAINST01`/`BAPCLD02`
@@ -324,6 +330,7 @@ struct CachedPointCloud {
 /// 100% cached without leaking stale edits.
 #[derive(Default)]
 pub(super) struct PreviewMeshCache {
+    scene: Option<CachedPreviewScene>,
     entries: HashMap<preview_raster::MeshKey, CachedPreviewMesh>,
     poly_digests: HashMap<usize, CachedPolyDigest>,
     instance_clouds: HashMap<preview_raster::MeshKey, CachedInstanceCloud>,
@@ -434,6 +441,8 @@ impl PreviewMeshCache {
     }
 
     fn clear(&mut self) {
+        self.scene = None;
+        self.generation = self.generation.wrapping_add(1);
         self.entries.clear();
         self.poly_digests.clear();
         self.instance_clouds.clear();
@@ -711,12 +720,24 @@ fn preview_scene_with_sidecar(
     snapshot: &Snapshot,
     sidecar: Option<&crate::blend_bridge::BlendSidecar>,
     cache: &Mutex<PreviewMeshCache>,
-) -> Result<preview_raster::PreparedScene> {
-    let frame_gen = cache
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .begin_frame();
+) -> Result<Arc<preview_raster::PreparedScene>> {
+    let root = snapshot.root_record();
+    let inputs = [root.pages, root.geometry, root.materials, root.assets];
     let poly_map = sidecar.map(crate::blend_bridge::BlendSidecar::polygons_map);
+    let frame_gen = {
+        let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cached) = &cache.scene
+            && cached.inputs == inputs
+            && match (&cached.polygons, &poly_map) {
+                (Some(old), Some(new)) => old.as_ptr() == Arc::as_ptr(new),
+                (None, None) => true,
+                _ => false,
+            }
+        {
+            return Ok(Arc::clone(&cached.scene));
+        }
+        cache.begin_frame()
+    };
     let mut volume_cache: HashMap<ba_scene_graph::Id, bool> = HashMap::new();
     let mut is_vol = |mat_id: ba_scene_graph::Id| -> bool {
         *volume_cache
@@ -905,10 +926,16 @@ fn preview_scene_with_sidecar(
         }
     }
 
-    cache
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .end_frame(frame_gen);
+    let scene = Arc::new(scene);
+    let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if cache.generation == frame_gen {
+        cache.end_frame(frame_gen);
+        cache.scene = Some(CachedPreviewScene {
+            inputs,
+            polygons: poly_map.as_ref().map(Arc::downgrade),
+            scene: Arc::clone(&scene),
+        });
+    }
     Ok(scene)
 }
 
@@ -2160,6 +2187,26 @@ mod tests {
         assert_eq!(named.rgba.len(), 48 * 32 * 4);
         assert_eq!(named.engine, "workbench");
         assert_eq!(named.revision, engine.snapshot().revision());
+        Ok(())
+    }
+
+    #[test]
+    fn workbench_view_change_reuses_prepared_meshes_without_a_scene_walk() -> Result<()> {
+        let engine = NativeEngine::from_bytes(&ResetSpec { factory: true, ..Default::default() }.encode()?)?;
+        let (snapshot, sidecar) = engine.preview_snapshot_and_sidecar();
+        let scene = preview_scene_with_sidecar(&snapshot, Some(&sidecar), &engine.preview_cache)?;
+        let before = engine.preview_cache_stats();
+        assert!(before.1 > 0);
+
+        let settings = preview_raster::Settings { width: 48, height: 32, ..Default::default() };
+        let preset_camera = snapshot_camera(&snapshot, 48, 32)?;
+        let orbit = Camera { eye: preset_camera.eye + Vec3::X, ..preset_camera };
+        let cached = preview_scene_with_sidecar(&snapshot, Some(&sidecar), &engine.preview_cache)?;
+        assert_eq!(engine.preview_cache_stats(), before, "no per-mesh cache lookups on a camera-only change");
+        let cold = preview_scene_with_sidecar(&snapshot, Some(&sidecar), &Mutex::default())?;
+        let render = |scene| preview_raster::render_scene_opts(scene, orbit, settings, preview_raster::Device::Cpu, true)
+            .map(|(frame, _)| frame);
+        assert_eq!(render(&cached)?, render(&cold)?);
         Ok(())
     }
 

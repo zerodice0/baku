@@ -1510,6 +1510,26 @@ pub struct Gc {
     cache: Option<Box<GcCache>>,
 }
 
+#[derive(Default)]
+pub(crate) struct HostObjects {
+    by_key: rustc_hash::FxHashMap<(u32, u32), Id>,
+    by_object: rustc_hash::FxHashMap<Id, (u32, u32)>,
+}
+
+impl HostObjects {
+    pub(crate) fn table_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            .saturating_add(crate::mem_stats::hash_table_bytes::<((u32, u32), Id)>(self.by_key.capacity()))
+            .saturating_add(crate::mem_stats::hash_table_bytes::<(Id, (u32, u32))>(self.by_object.capacity()))
+    }
+
+    fn forget(&mut self, id: Id) {
+        if let Some(key) = self.by_object.remove(&id) {
+            self.by_key.remove(&key);
+        }
+    }
+}
+
 /// Cold per-VM GC caches released completely (`Gc::cache = None`) on `Full` trim.
 #[derive(Default)]
 struct GcCache {
@@ -3033,10 +3053,11 @@ impl Vm {
             self.host.functions.pop();
         }
         let after = self.host.functions.len();
-        if after < before
-            && let Some(live) = self.live.as_deref_mut()
-        {
-            live.fn_free.retain(|&idx| idx < after);
+        if after < before {
+            self.host.returned_function_free.retain(|&idx| idx < after);
+            if let Some(live) = self.live.as_deref_mut() {
+                live.fn_free.retain(|&idx| idx < after);
+            }
         }
         before - after
     }
@@ -3927,6 +3948,28 @@ impl Vm {
         }
     }
 
+    pub(crate) fn host_object(&mut self, namespace: u32, key: u32) -> Option<Value> {
+        let &id = self.host_objects.as_ref()?.by_key.get(&(namespace, key))?;
+        let value = Value::Obj(id);
+        if self.gc_is_doomed(value) {
+            return None;
+        }
+        if self.heap.marking {
+            self.gc_shade_value(value);
+        }
+        Some(value)
+    }
+
+    pub(crate) fn intern_host_object(&mut self, namespace: u32, key: u32, id: Id) {
+        let cache = self.host_objects.get_or_insert_with(Default::default);
+        cache.forget(id);
+        let key = (namespace, key);
+        if let Some(old) = cache.by_key.insert(key, id) {
+            cache.by_object.remove(&old);
+        }
+        cache.by_object.insert(id, key);
+    }
+
     /// Whether `v` refers to a heap object or string that is already freed or doomed to be swept
     /// by the current GC cycle (white in `SweepWeak`, or white ahead of the sweep cursor in
     /// `Sweep`). Live slots behind the sweep cursor (already reset to `WHITE`) or allocated past
@@ -4413,7 +4456,8 @@ impl Vm {
     /// Drops reclaimed `LiveSession` local closures only after all GC bookkeeping finishes so a
     /// panicking user `Drop` impl cannot leave collector invariants half-updated.
     fn gc_sweep(&mut self, budget: usize) {
-        let (reclaimed_locals, finished_mode) = self.gc_sweep_inner(budget);
+        let mut reclaimed_functions = Vec::new();
+        let (reclaimed_locals, finished_mode) = self.gc_sweep_inner(budget, &mut reclaimed_functions);
         if !reclaimed_locals.is_empty() {
             crate::live_session::reclaim_local_fns(&reclaimed_locals);
             if let Some(GcShrinkMode::Full) = finished_mode
@@ -4425,9 +4469,12 @@ impl Vm {
                 );
             }
         }
+        drop(reclaimed_functions);
     }
 
-    fn gc_sweep_inner(&mut self, budget: usize) -> (Vec<(u64, u32, u32)>, Option<GcShrinkMode>) {
+    fn gc_sweep_inner(
+        &mut self, budget: usize, reclaimed_functions: &mut Vec<crate::HostFunction>,
+    ) -> (Vec<(u64, u32, u32)>, Option<GcShrinkMode>) {
         #[cfg(feature = "gc-stats")]
         self.publish_stats();
         let mut work = 0;
@@ -4454,6 +4501,9 @@ impl Vm {
             match self.heap.marks.color.get_at(at) {
                 WHITE => {
                     self.heap.marks.color.set(at, FREE);
+                    if let Some(cache) = &mut self.host_objects {
+                        cache.forget(at as Id);
+                    }
                     if let Some(ids) = self.object_ids.get_mut().as_deref_mut() {
                         ids.forget(at as Id);
                     }
@@ -4478,16 +4528,18 @@ impl Vm {
                                 entry.label = String::new();
                                 let old =
                                     std::mem::replace(&mut entry.f, crate::host::Callee::Reclaimed);
-                                if let crate::host::Callee::Local {
-                                    live_id,
-                                    slot,
-                                    generation,
-                                } = old
-                                {
-                                    if let Some(live) = self.live.as_deref_mut() {
-                                        live.fn_free.push(idx);
+                                match old {
+                                    crate::host::Callee::Local { live_id, slot, generation } => {
+                                        if let Some(live) = self.live.as_deref_mut() {
+                                            live.fn_free.push(idx);
+                                        }
+                                        reclaimed_locals.push((live_id, slot, generation));
                                     }
-                                    reclaimed_locals.push((live_id, slot, generation));
+                                    crate::host::Callee::Fn(f) => {
+                                        self.host.returned_function_free.push(idx);
+                                        reclaimed_functions.push(f);
+                                    }
+                                    _ => {}
                                 }
                             }
                         }
@@ -4651,6 +4703,24 @@ mod tests {
         vm.gc.debt = vm.gc.debt.max(STEP);
         vm.gc_step();
         true
+    }
+
+    #[test]
+    fn weak_host_identities_survive_only_while_the_objects_are_reachable() {
+        let mut vm = Vm::new(RunHost::bare(), Limits::default(), Strings::fresh());
+        vm.setup();
+        vm.snapshot_base = Base::of(&vm);
+        let discarded = vm.alloc(Obj::new(None, Kind::Ordinary));
+        let retained = vm.alloc(Obj::new(None, Kind::Ordinary));
+        vm.intern_host_object(0, 3, discarded);
+        vm.intern_host_object(0, 4, retained);
+        vm.push(Value::Obj(retained));
+        collect_full(&mut vm);
+        assert!(vm.host_object(0, 3).is_none());
+        assert!(matches!(vm.host_object(0, 4), Some(Value::Obj(id)) if id == retained));
+        let new = vm.alloc(Obj::new(None, Kind::Ordinary));
+        assert_eq!(new, discarded);
+        assert!(vm.host_object(0, 3).is_none());
     }
 
     #[test]

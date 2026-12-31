@@ -1,6 +1,6 @@
 use glam::Vec3;
 use rayon::prelude::*;
-use crate::{Behavior, Source, grid::{AXIS, Grid, advect, advect_mac, fill, fill_cells, update, update_cells}, pressure::Pressure};
+use crate::{Behavior, Source, grid::{AXIS, Grid, advect, advect_mac, fill, fill_cells, update, update_cells, update_pair_cells}, pressure::Pressure};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode { Gas, Flip, Apic }
@@ -400,6 +400,11 @@ fn evolve_smoke(settings: &Settings, dt: f32, fire: bool,
 fn add_if_lower(current:f32,force:f32)->f32 {
     if force>0. {(current+force).min(current.max(force))}
     else {(current+force).max(current.min(force))}
+}
+
+// Min and the radius shift commute with sqrt for nonnegative distances.
+fn finish_particle_levelset(distance_sq: f32, radius: f32) -> f32 {
+    if distance_sq.is_finite() { radius.min(distance_sq.sqrt() - radius) } else { radius }
 }
 
 fn insert_buffered(particles:&mut Vec<Particle>,first:usize,limit:usize,seed:u32) {
@@ -1117,17 +1122,18 @@ impl Solver {
         });
         std::mem::swap(&mut self.scratch,&mut self.levelset);
         crate::grid::advect_liquid_mac(g,&self.fluid,dt,&mut self.velocity,&mut self.old,&mut self.v2);
-        self.particle_levelset.fill(radius);
+        self.particle_levelset.fill(f32::INFINITY);
         self.v1.fill([0.;3]);
         self.weights.fill([0.;3]);
         let apic = self.settings.mode == Mode::Apic;
+        let distance_limit_sq = 4. * radius * radius;
         for part in &self.particles {
             if part.flags&PARTICLE_DELETED!=0 {continue;}
             let p = Vec3::from_array(part.position);
             let center = p.floor().to_array().map(|v|v as usize);
-            let r = radius as usize + 1;
-            let lo: [usize;3] = std::array::from_fn(|a|center[a].saturating_sub(r));
-            let hi: [usize;3] = std::array::from_fn(|a|center[a].saturating_add(r).min(g.dims[a]-1));
+            let radius_cells = radius as usize + 1;
+            let lo: [usize;3] = std::array::from_fn(|a|center[a].saturating_sub(radius_cells));
+            let hi: [usize;3] = std::array::from_fn(|a|center[a].saturating_add(radius_cells).min(g.dims[a]-1));
             for z in lo[2]..=hi[2] {
                 let zf=z as f32+0.5;
                 for y in lo[1]..=hi[1] {
@@ -1136,7 +1142,9 @@ impl Solver {
                     for x in lo[0]..=hi[0] {
                         let i = base+x;
                         let d=(Vec3::new(x as f32+0.5,yf,zf)-p).length_squared();
-                        if d<4.*radius*radius {self.particle_levelset[i]=self.particle_levelset[i].min(d.sqrt()-radius);}
+                        if d < distance_limit_sq {
+                            self.particle_levelset[i] = self.particle_levelset[i].min(d);
+                        }
                     }
                 }
             }
@@ -1159,14 +1167,10 @@ impl Solver {
                 }
             }
         }
-        for z in 0..g.dims[2] {for y in 0..g.dims[1] {
-            let row=g.index([0,y,z]);
-            for x in 0..g.dims[0] {
-                let i=row+x;
-                if g.boundary([x,y,z]) {self.particle_levelset[i]=0.5;}
-                self.levelset[i]=self.levelset[i].min(self.particle_levelset[i]);
-            }
-        }}
+        update_pair_cells(g, &mut self.particle_levelset, &mut self.levelset, |_, c, particle, phi| {
+            *particle = if g.boundary(c) { 0.5 } else { finish_particle_levelset(*particle, radius) };
+            *phi = phi.min(*particle);
+        });
         extend_levelset(g,&mut self.levelset,&mut self.counts,&mut self.band_queue,5,-1.);
         extend_levelset(g,&mut self.levelset,&mut self.counts,&mut self.band_queue,3,1.);
         for z in 0..g.dims[2] {for y in 0..g.dims[1] {
@@ -1465,6 +1469,29 @@ mod tests {
         let mut solver=Solver::new(settings).unwrap();
         solver.step(&sources);
         assert_eq!([solver.density[i],solver.density[j]],[1.,1.]);
+    }
+
+    #[test]
+    fn liquid_particle_levelset_matches_per_splat_square_root() {
+        for radius in [0.875_f32, 0., -0., -1., f32::INFINITY, f32::NEG_INFINITY, f32::NAN] {
+            let limit = 4. * radius * radius;
+            for distances in [
+                &[1.5_f32, 0.25, 2., 0.125, 3., 0.25][..],
+                &[0.875 * 0.875, 0.0, 0.0],
+                &[f32::NAN, f32::INFINITY, 17.],
+                &[],
+            ] {
+                let mut reference = radius;
+                let mut distance_sq = f32::INFINITY;
+                for &d in distances {
+                    if d < limit {
+                        reference = reference.min(d.sqrt() - radius);
+                        distance_sq = distance_sq.min(d);
+                    }
+                }
+                assert_eq!(finish_particle_levelset(distance_sq, radius).to_bits(), reference.to_bits());
+            }
+        }
     }
 
     #[test]

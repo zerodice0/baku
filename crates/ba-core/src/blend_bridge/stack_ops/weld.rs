@@ -178,8 +178,8 @@ mod tests {
     #[test]
     fn parity_modifiers_weld_connected_updates_cluster_center() {
         let mesh = Mesh {
-            positions: vec![[0., 0., 0.], [1., 0., 0.], [2., 0., 0.]],
-            edges: vec![[0, 1], [1, 2]],
+            positions: vec![[0., 0., 0.], [1., 0., 0.], [2., 0., 0.]].into(),
+            edges: vec![[0, 1], [1, 2]].into(),
             ..Default::default()
         };
         assert_eq!(connected(&mesh, &[true; 3], 1.1, false), [(1, 0)]);

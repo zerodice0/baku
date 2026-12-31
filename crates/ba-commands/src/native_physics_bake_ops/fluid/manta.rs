@@ -269,7 +269,7 @@ fn sample_plan(engine:&NativeEngine,object:Handle,domain:Handle)->Result<Plan> {
 
 struct Input {
     object:Handle,modifier:Handle,data:Handle,flow:bool,source:Source,subframes:Source,old_transform:Option<Mat4>,
-    old_shift:[i32;3],vertices:Vec<[f32;3]>,triangles:Vec<[usize;3]>,corners:Vec<[usize;3]>,
+    old_shift:[i32;3],vertices:ba_blend::mesh::MeshColumn<[f32;3]>,triangles:Vec<[usize;3]>,corners:Vec<[usize;3]>,
     static_mesh:bool,cage:Option<ba_blend::mesh::Mesh>,
     local:Vec<[f32;3]>,motion:Vec<[f32;3]>,normals:Vec<[f32;3]>,weights:Vec<f32>,was_moving:bool,
     raster_params:Option<(Behavior,bool,bool,[f32;4],i32,Option<usize>,[f32;3])>,
@@ -290,7 +290,7 @@ fn scene_inputs(engine:&NativeEngine,domain:Handle,plan:&Plan)->Result<Vec<Input
             else if plan.effectors.as_ref().is_none_or(|g|g.contains(&object)) {effector.map(|h|(h,false))}else{None};
             if let Some((data,flow))=candidate {
                 out.push(Input{object,modifier:m.handle,data,flow,source:Source::new(Behavior::Geometry),subframes:Source::new(Behavior::Geometry),old_transform:None,
-                    old_shift:[0;3],vertices:Vec::new(),triangles:Vec::new(),corners:Vec::new(),static_mesh,cage:None,local:Vec::new(),motion:Vec::new(),normals:Vec::new(),
+                    old_shift:[0;3],vertices:Default::default(),triangles:Vec::new(),corners:Vec::new(),static_mesh,cage:None,local:Vec::new(),motion:Vec::new(),normals:Vec::new(),
                     weights:Vec::new(),was_moving:false,raster_params:None});
             }
         }

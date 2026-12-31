@@ -188,8 +188,16 @@ fn save_into(
     let identity = read_identity(engine)?;
     // The semantic digest complements the supervisor's file checksums. It is of the stream
     // the scene file is written from.
-    let digest = digest_of(engine.document(), &identity.cameras)
-        .map_err(|e| format!("checkpoint: could not digest the scene: {e}"))?;
+    let stamp = crate::state::DigestStamp::of(state, engine);
+    let digest = if let Some((key, digest)) = &state.digest_cache.scene && *key == stamp {
+        digest_value(digest)
+    } else {
+        let digest = crate::blend_digest::digest_document(engine.document(), &identity.cameras)
+            .map_err(|e| format!("checkpoint: could not digest the scene: {e}"))?;
+        let result = digest_value(&digest);
+        state.digest_cache.scene = Some((stamp, digest));
+        result
+    };
 
     let started = Instant::now();
     let tmp = staged.tmp.as_path();
@@ -513,82 +521,18 @@ fn restore_frame(engine: &mut NativeEngine, expected: i64) -> Result<(), String>
 }
 
 fn read_identity(engine: &NativeEngine) -> Result<Identity, String> {
-    let raw = engine
-        .scene_inspect_json()
+    let scene = engine.active_scene().and_then(|scene| engine.value(scene))
         .map_err(|e| format!("checkpoint: could not inspect the scene: {}", e.message))?;
-    let report: Value = serde_json::from_str(&raw)
-        .map_err(|e| format!("checkpoint: scene.inspect returned invalid JSON: {e}"))?;
-    let mut identity = identity_from_inspect(&report)?;
-    identity.filepath = engine.file_path();
-    identity.view_layer = view_layers(engine)?.into_iter().next();
-    Ok(identity)
-}
-
-/// The scene fields a checkpoint verifies, from the engine's scene.inspect report.
-fn identity_from_inspect(report: &Value) -> Result<Identity, String> {
-    let scene = report
-        .get("scene_name")
-        .and_then(Value::as_str)
-        .map(str::to_string)
-        .ok_or_else(|| "checkpoint: scene.inspect reported no 'scene_name'".to_string())?;
-    let frame = report
-        .get("frame_current")
-        .and_then(Value::as_i64)
-        .ok_or_else(|| "checkpoint: scene.inspect reported no 'frame_current'".to_string())?;
-    let objects = report
-        .get("objects_total")
-        .and_then(Value::as_i64)
-        .ok_or_else(|| "checkpoint: scene.inspect reported no 'objects_total'".to_string())?;
-    // The report always carries the object list, empty for a scene with no objects. A missing or
-    // unreadable list would drop every camera from the digest, so it fails closed.
-    let rows = report
-        .get("objects")
-        .and_then(Value::as_array)
-        .ok_or_else(|| "checkpoint: scene.inspect reported no 'objects' list".to_string())?;
-    if rows.len() as i64 != objects {
-        return Err("checkpoint: incomplete objects list".into());
-    }
-    let mut cameras = Vec::new();
-    for row in rows {
-        let name = row.get("name").and_then(Value::as_str).ok_or_else(|| {
-            "checkpoint: scene.inspect reported an object without a name".to_string()
-        })?;
-        if row
-            .get("type")
-            .and_then(Value::as_str)
-            .ok_or("checkpoint: missing object type")?
-            == "CAMERA"
-        {
-            cameras.push(name.to_string());
-        }
-    }
+    let layer = scene.list("view_layers").next().ok_or_else(||
+        "checkpoint: the scene reports no view layer; the active one cannot be recorded".to_owned())?;
     Ok(Identity {
-        scene,
-        frame,
-        objects,
-        filepath: String::new(),
-        view_layer: None,
-        cameras,
+        scene: scene.id_name().to_owned(),
+        frame: scene.int("r.cfra"),
+        objects: engine.document().id_count("OB") as i64,
+        filepath: engine.file_path(),
+        view_layer: Some(layer.string("name").to_owned()),
+        cameras: super::session::camera_names(engine),
     })
-}
-
-/// `scene.view_layers` names, in order: the headless active view layer is the first. A scene
-/// always has one, so an unreadable list is an error, never a checkpoint with no view layer.
-fn view_layers(engine: &NativeEngine) -> Result<Vec<String>, String> {
-    let raw = engine.rna_get_json("scene.view_layers").map_err(|e| {
-        format!(
-            "checkpoint: could not read the scene's view layers: {}",
-            e.message
-        )
-    })?;
-    let layers: Vec<String> = serde_json::from_str(&raw)
-        .map_err(|e| format!("checkpoint: scene.view_layers is not a list of names: {e}"))?;
-    if layers.is_empty() {
-        return Err(
-            "checkpoint: the scene reports no view layer; the active one cannot be recorded".into(),
-        );
-    }
-    Ok(layers)
 }
 
 /// The manifest's recorded identity.
@@ -640,18 +584,21 @@ fn verify_identity(expected: &Identity, got: &Identity) -> Result<(), String> {
 /// The checkpoint's content digest: the scene hash `session.info digest=true` reports for the
 /// same camera list, and the number of hashed datablocks.
 fn digest_of(document: &ba_blend::Blend<'_>, cameras: &[String]) -> Result<Value, String> {
-    let digest = crate::blend_digest::digest_document(document, cameras)?;
+    Ok(digest_value(&crate::blend_digest::digest_document(document, cameras)?))
+}
+
+fn digest_value(digest: &crate::blend_digest::SceneDigest) -> Value {
     let cameras: Map<String, Value> = digest
         .cameras
         .iter()
         .filter(|(_, camera)| camera.isolated)
         .map(|(name, camera)| (name.clone(), json!(format!("{:016x}", camera.local))))
         .collect();
-    Ok(json!({
+    json!({
         "scene": format!("{:016x}", digest.global),
         "cameras": cameras,
         "datablocks": digest.datablocks,
-    }))
+    })
 }
 
 /// After the load, the recorded digest must describe this copy and the camera set that came

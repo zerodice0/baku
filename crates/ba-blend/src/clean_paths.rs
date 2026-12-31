@@ -9,6 +9,42 @@ use std::ops::Range;
 const SEPARATOR: u8 = std::path::MAIN_SEPARATOR as u8;
 const OTHER: u8 = if cfg!(windows) { b'/' } else { b'\\' };
 
+#[derive(Clone, Copy)]
+enum PathKind {
+    Fixed(&'static str),
+    Image,
+    Library,
+    Text,
+    Shader,
+    Socket,
+    NodesModifier,
+    Sequence,
+}
+
+impl PathKind {
+    fn for_type(name: &str) -> Option<Self> {
+        Some(match name {
+            "bSound" | "MovieClip" | "VFont" => Self::Fixed("name"),
+            "CacheFile" | "Volume" | "MeshCacheModifierData" => Self::Fixed("filepath"),
+            "LibraryWeakReference" => Self::Fixed("library_filepath"),
+            "Camera" => Self::Fixed("custom_filepath"),
+            "CustomDataExternal" => Self::Fixed("filename"),
+            "Scene" => Self::Fixed("r.pic"),
+            "FluidDomainSettings" => Self::Fixed("cache_directory"),
+            "FluidsimSettings" => Self::Fixed("surfdataPath"),
+            "OceanModifierData" => Self::Fixed("cachepath"),
+            "Image" => Self::Image,
+            "Library" => Self::Library,
+            "Text" => Self::Text,
+            "NodeShaderTexIES" | "NodeShaderScript" => Self::Shader,
+            "bNodeSocketValueString" => Self::Socket,
+            "NodesModifierData" => Self::NodesModifier,
+            "Sequence" => Self::Sequence,
+            _ => return None, // PointCache is skipped by BKE_BPATH_FOREACH_PATH_SKIP_MULTIFILE.
+        })
+    }
+}
+
 #[derive(Default)]
 struct Paths(Vec<Range<usize>>);
 
@@ -44,25 +80,15 @@ impl Paths {
         }
     }
 
-    fn record(&mut self, v: Value<'_>) {
-        match v.ty() {
-            "Image" if matches!(v.int("source"), 1..=3 | 6) => self.fixed(v, "name"),
-            "Library" if v.ptr("packedfile") == 0 => self.fixed(v, "name"),
-            "bSound" | "MovieClip" | "VFont" => self.fixed(v, "name"),
-            "CacheFile" | "Volume" | "MeshCacheModifierData" => self.fixed(v, "filepath"),
-            "LibraryWeakReference" => self.fixed(v, "library_filepath"),
-            "Camera" => self.fixed(v, "custom_filepath"),
-            "CustomDataExternal" => self.fixed(v, "filename"),
-            "Text" => self.allocated(v, "name"),
-            "Scene" => self.fixed(v, "r.pic"),
-            "FluidDomainSettings" => self.fixed(v, "cache_directory"),
-            "FluidsimSettings" => self.fixed(v, "surfdataPath"),
-            "OceanModifierData" => self.fixed(v, "cachepath"),
-            "NodeShaderTexIES" | "NodeShaderScript" if v.int("mode") == 1 => {
-                self.fixed(v, "filepath");
-            }
-            "bNodeSocketValueString" if v.int("subtype") == 1 => self.fixed(v, "value"),
-            "NodesModifierData" => {
+    fn record(&mut self, kind: PathKind, v: Value<'_>) {
+        match kind {
+            PathKind::Fixed(field) => self.fixed(v, field),
+            PathKind::Image if matches!(v.int("source"), 1..=3 | 6) => self.fixed(v, "name"),
+            PathKind::Library if v.ptr("packedfile") == 0 => self.fixed(v, "name"),
+            PathKind::Text => self.allocated(v, "name"),
+            PathKind::Shader if v.int("mode") == 1 => self.fixed(v, "filepath"),
+            PathKind::Socket if v.int("subtype") == 1 => self.fixed(v, "value"),
+            PathKind::NodesModifier => {
                 const CUSTOM_PATH: i64 = 1 << 1;
                 let mut shared = false;
                 for bake in v.array("bakes").take(v.int("bakes_num").max(0) as usize) {
@@ -76,7 +102,7 @@ impl Paths {
                     self.allocated(v, "simulation_bake_directory");
                 }
             }
-            "Sequence" if matches!(v.int("type"), 0 | 3 | 4 | 5) => {
+            PathKind::Sequence if matches!(v.int("type"), 0 | 3 | 4 | 5) => {
                 if let Some(data) = v.follow("data").or_else(|| v.follow("strip")) {
                     self.fixed(data, "dir");
                     // `BKE_BPATH_FOREACH_PATH_SKIP_MULTIFILE` only visits the first image.
@@ -87,7 +113,7 @@ impl Paths {
                     }
                 }
             }
-            _ => {} // PointCache is excluded by BKE_BPATH_FOREACH_PATH_SKIP_MULTIFILE.
+            _ => {}
         }
     }
 }
@@ -96,10 +122,14 @@ impl Blend<'_> {
     /// Replace path separators in saved file paths without rebuilding the ID
     /// layout or touching string datablocks that merely contain a slash.
     pub fn clean_file_paths(&mut self) -> Result<bool> {
+        let kinds: Vec<_> = self.dna().structures().iter()
+            .map(|st| PathKind::for_type(&st.name)).collect();
         let mut paths = Paths::default();
         for block in self.blocks() {
-            if let Some(v) = Value::new(self, block, 0) {
-                paths.record(v);
+            if let Some(&Some(kind)) = kinds.get(block.sdna)
+                && let Some(v) = Value::new(self, block, 0)
+            {
+                paths.record(kind, v);
             }
         }
         if paths.0.is_empty() {

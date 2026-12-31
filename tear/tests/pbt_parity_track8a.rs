@@ -53,7 +53,7 @@ mod cases {
         cube.material_indices = (0..6).collect();
         // Extruded L with a diagonal spoke meeting each reflex sector.
         let mut prism = Mesh {
-            face_offsets: vec![0],
+            face_offsets: vec![0].into(),
             ..Default::default()
         };
         for z in [0., 1.] {
@@ -82,9 +82,9 @@ mod cases {
             })
             .collect();
         let mut plain = Mesh {
-            positions: prism.positions.clone(),
-            face_offsets: vec![0, 6, 12],
-            corner_verts: vec![5, 4, 3, 2, 1, 0, 6, 7, 8, 9, 10, 11],
+            positions: prism.positions.clone().into(),
+            face_offsets: vec![0, 6, 12].into(),
+            corner_verts: vec![5, 4, 3, 2, 1, 0, 6, 7, 8, 9, 10, 11].into(),
             ..Default::default()
         };
         plain
@@ -105,7 +105,7 @@ mod cases {
             let offset = i as f32 / 2048.;
             // Continuous planar projection; all four corners of the
             // bounding rectangle occur, so it is the exact convex hull.
-            cube.sharp_edge = vec![false; cube.edges.len()];
+            cube.sharp_edge = vec![false; cube.edges.len()].into();
             cube.sharp_edge[i % 12] = true;
             cube.uvs = cube
                 .corner_verts
@@ -154,7 +154,7 @@ mod cases {
             )?;
             assert_eq!(mesh.uvs.len(), mesh.corner_verts.len());
             assert_eq!(mesh.positions.len(), if segments == 2 { 56 } else { 96 });
-            assert_eq!(&mesh.material_indices[..6], &cube.material_indices);
+            assert_eq!(&mesh.material_indices[..6], cube.material_indices.as_slice());
             assert!(mesh.material_indices[6..].iter().all(|&x| x == 6));
             assert_eq!(mesh.sharp_edge.iter().filter(|&&x| x).count(), 2);
             let mut first = std::collections::HashMap::new();

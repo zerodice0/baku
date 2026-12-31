@@ -16,9 +16,7 @@ use ba_commands::{CommandContext, HandlerRegistry, SessionState};
 #[cfg(feature = "script")]
 use ba_protocol::{BaConfig, CommandError};
 use ba_spec::SpecRegistry;
-use serde_json::Value;
-#[cfg(feature = "script")]
-use serde_json::json;
+use serde_json::{Value, json};
 use std::collections::BTreeSet;
 #[cfg(feature = "script")]
 use std::fs;

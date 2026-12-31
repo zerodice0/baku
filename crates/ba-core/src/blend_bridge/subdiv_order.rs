@@ -536,13 +536,13 @@ pub(super) fn restore(coarse: &Mesh, levels: u32, mesh: &mut Mesh) -> Option<()>
             }
         }
     }
-    mesh.edges = layout.edges;
-    mesh.corner_edges = layout.corner_edges;
-    mesh.sharp_edge = sharp_edge;
+    mesh.edges = layout.edges.into();
+    mesh.corner_edges = layout.corner_edges.into();
+    mesh.sharp_edge = sharp_edge.into();
     if already_ordered { return Some(()); }
-    mesh.corner_verts = layout.corner_verts;
-    mesh.material_indices = materials;
-    mesh.sharp_face = sharp;
+    mesh.corner_verts = layout.corner_verts.into();
+    mesh.material_indices = materials.into();
+    mesh.sharp_face = sharp.into();
     mesh.uvs = uvs.into();
     for (idx, layer) in mesh.uv_maps.iter_mut().enumerate() {
         if Some(idx) == active_idx {

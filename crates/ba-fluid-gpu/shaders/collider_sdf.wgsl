@@ -17,7 +17,8 @@ override AERATION: bool = true;
 //       bit 3      : has_friction_override (vel_ang_adh.w >= 0)
 //       bits 4..16 : 13-bit adhesion override * 20.0  (0..409.55)
 //       bits 17..29: 13-bit friction override * 100.0 (0..81.91)
-//       bits 30..31: 0 (exponent <= 0x7F -> never NaN/Inf)
+//       bit 30     : 0 (exponent <= 0x7F -> never NaN/Inf)
+//       bit 31     : two-sided wall with a stencil-expanded distance
 //
 // Bindings:
 //   0: ColliderParams (uniform)
@@ -59,8 +60,14 @@ fn safe_normalize(v: vec3<f32>, fallback: vec3<f32>) -> vec3<f32> {
   return v * inverseSqrt(len2);
 }
 
+const OPEN_MESH_FLAG: u32 = 4u;
+const OPEN_WALL_MATERIAL_BIT: u32 = 1u << 31u;
+
 fn pack_wall_material(prim: GpuColliderPrim) -> f32 {
   var bits: u32 = 1u; // bit 0: valid collider
+  if ((prim.kind_flags.y & OPEN_MESH_FLAG) != 0u) {
+    bits |= OPEN_WALL_MATERIAL_BIT;
+  }
   if ((prim.kind_flags.y & 1u) != 0u) {
     bits = bits | 2u; // bit 1: sticky
   }
@@ -283,7 +290,8 @@ fn voxelize_colliders(@builtin(global_invocation_id) gid: vec3<u32>) {
     } else {
       sd = rigid_sdf(prim, p, 0.0);
     }
-    let d = sd.w;
+    let sheet = (prim.kind_flags.y & OPEN_MESH_FLAG) != 0u;
+    let d = sd.w - select(0.0, mesh_half_width(), sheet);
     var n = sd.xyz;
 
     if (!(abs(d) <= 1e30)) {
@@ -308,7 +316,7 @@ fn voxelize_colliders(@builtin(global_invocation_id) gid: vec3<u32>) {
       if (kind == 6u) {
         v = deform_vel;
       } else {
-        v = surface_velocity(prim, p - n * d, 0.0);
+        v = surface_velocity(prim, p - n * sd.w, 0.0);
       }
       let mat_packed = pack_wall_material(prim);
       best_sdf = vec4<f32>(n, d);
@@ -505,17 +513,29 @@ fn drift(start: vec3<f32>, velocity: vec3<f32>, momentum: vec3<f32>, radius: f32
     let stride = select(0.5*dx, clamp(radius, 0.125*dx, 0.5*dx), ballistic);
     let steps = clamp(u32(ceil(length(v) * left / stride)), 1u, select(64u, 4096u, ballistic));
     for (var j = 0u; j < steps; j++) {
+      let previous = p;
       p += v * (left / f32(steps));
       let index = cell_of(p);
       let a = grid_obs_sdf[index];
       if (a.w > dx + radius) { continue; }
-      let n = safe_normalize(a.xyz, vec3<f32>(0.0, 0.0, 1.0));
+      var n = safe_normalize(a.xyz, vec3<f32>(0.0, 0.0, 1.0));
       let pc = params.domain_min_dx.xyz + (floor((p - params.domain_min_dx.xyz) / dx) + vec3<f32>(0.5)) * dx;
-      let gap = a.w + dot(p - pc, n) - radius;
+      let wall = grid_obs_vel[index];
+      var distance = a.w + dot(p - pc, n);
+      if ((bitcast<u32>(wall.w) & OPEN_WALL_MATERIAL_BIT) != 0u) {
+        // Recover the geometric surface and keep the side the particle
+        // approached from, even when a march step crosses that surface.
+        let half_width = mesh_half_width();
+        let center_distance = a.w + half_width;
+        let side = select(1.0, -1.0, center_distance + dot(previous - pc, n) < 0.0);
+        distance = side * (distance + half_width);
+        n *= side;
+      }
+      let gap = distance - radius;
       if (gap < 0.0) {
         p -= n * gap;
-        v -= n * ((1.0 + restitution) * min(dot(v - grid_obs_vel[index].xyz, n), 0.0));
-        if (separate) { carried -= n * min(dot(carried - grid_obs_vel[index].xyz, n), 0.0); }
+        v -= n * ((1.0 + restitution) * min(dot(v - wall.xyz, n), 0.0));
+        if (separate) { carried -= n * min(dot(carried - wall.xyz, n), 0.0); }
       }
     }
   } else {
@@ -557,7 +577,9 @@ fn drift(start: vec3<f32>, velocity: vec3<f32>, momentum: vec3<f32>, radius: f32
   }
   if ((params.flags.x & 1u) != 0u && (params.flags.w & 65535u) != 0u) {
     let band = radius + select(0.42 * dx, 0.04 * dx, secondary);
-    if (grid_obs_sdf[cell_of(p)].w <= band + dx) { deposit_mesh(p, band, secondary, params.flags.w >> 16u, arrayLength(&charts)); }
+    if (grid_obs_sdf[cell_of(p)].w <= band + dx) {
+      deposit_mesh(p, band, secondary, !secondary && !ballistic, params.flags.w >> 16u, arrayLength(&charts));
+    }
   }
   let speed = length(v);
   if (speed > sim.rheology.w) {
@@ -735,11 +757,15 @@ fn deposit(i: u32, prim: GpuColliderPrim, point: vec3<f32>, normal: vec3<f32>,
 
 // A contact marks the three vertices of the skin triangle under it. The
 // film lives on the welded mesh, so nothing stops at a triangle edge.
-fn deposit_mesh(p: vec3<f32>, reach: f32, secondary: bool, first: u32, end: u32) {
+fn deposit_mesh(p: vec3<f32>, reach: f32, secondary: bool, grid_coupled: bool, first: u32, end: u32) {
   var k = first;
   while (k < end) {
     let c = charts[k];
-    if (any(p < c.lo.xyz - vec3<f32>(reach)) || any(p > c.hi.xyz + vec3<f32>(reach))) {
+    // The solid stencil can stop grid-coupled fluid before its markers
+    // reach the actual sheet. Count that contact, but still only from the
+    // outward face. Ballistic and secondary drops touch the exact surface.
+    let capture = reach + select(0.0, mesh_half_width(), grid_coupled && c.flow.y != 0.0);
+    if (any(p < c.lo.xyz - vec3<f32>(capture)) || any(p > c.hi.xyz + vec3<f32>(capture))) {
       k = u32(c.lo.w);
       continue;
     }
@@ -751,7 +777,7 @@ fn deposit_mesh(p: vec3<f32>, reach: f32, secondary: bool, first: u32, end: u32)
     if (area < 1e-12) { continue; }
     let d = p - c.origin.xyz;
     let gap = dot(d, normal) / area;
-    if (gap < -0.002 * c.flow.w || gap > reach) { continue; }
+    if (gap < -0.002 * c.flow.w || gap > capture) { continue; }
     let d00 = dot(e1, e1);
     let d01 = dot(e1, e2);
     let d11 = dot(e2, e2);
@@ -954,10 +980,14 @@ fn mesh_distance(p: vec3<f32>, root: u32) -> vec4<f32> {
 
 // A two-sided sheet needs a solid band even when it lies between grid
 // centres. The half-diagonal covers every cell touched by its triangles.
+fn mesh_half_width() -> f32 {
+  return 0.8660254 * params.domain_min_dx.w;
+}
+
+// Physical contact is with the surface itself, not the grid stencil band.
 fn mesh_boundary(sd: vec4<f32>, flags: u32) -> vec4<f32> {
-  if ((flags & 4u) == 0u) { return sd; }
-  return vec4<f32>(select(sd.xyz, -sd.xyz, sd.w < 0.0),
-                   abs(sd.w) - 0.8660254 * params.domain_min_dx.w);
+  if ((flags & OPEN_MESH_FLAG) == 0u) { return sd; }
+  return vec4<f32>(select(sd.xyz, -sd.xyz, sd.w < 0.0), abs(sd.w));
 }
 
 fn mesh_sdf(prim: GpuColliderPrim, p: vec3<f32>) -> vec4<f32> {
@@ -1053,8 +1083,7 @@ fn deform_mesh_query(prim: GpuColliderPrim, p: vec3<f32>) -> DeformHit {
   let outside = deform_box_delta(p, root, alpha);
   let band = 4.0 * params.domain_min_dx.w;
   if (dot(outside, outside) > band * band) {
-    let sd = mesh_boundary(vec4<f32>(normalize(outside), length(outside)), prim.kind_flags.y);
-    return DeformHit(sd, vec3<f32>(0.0));
+    return DeformHit(vec4<f32>(normalize(outside), length(outside)), vec3<f32>(0.0));
   }
   var uk = root;
   loop {
@@ -1171,6 +1200,7 @@ fn mesh_contacts(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_wor
   var p: vec3<f32>;
   var v: vec3<f32>;
   var radius: f32;
+  var grid_coupled = false;
   if (secondary) {
     if (i >= u32(sim.whitewater_cfg.w)) { return; }
     let w = spray[i];
@@ -1182,7 +1212,9 @@ fn mesh_contacts(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_wor
     if (i >= sim.grid_dims.w || (bitcast<u32>(particles[i].c2_flags.w) & 1u) == 0u) { return; }
     p = particles[i].pos_mass.xyz;
     v = particles[i].vel_vol.xyz;
-    radius = primary_radius(particles[i].vel_vol.w, ballistic_primary(bitcast<u32>(particles[i].c2_flags.w)));
+    let ballistic = ballistic_primary(bitcast<u32>(particles[i].c2_flags.w));
+    radius = primary_radius(particles[i].vel_vol.w, ballistic);
+    grid_coupled = !ballistic;
   }
   let band = radius + select(0.24*dx,0.04*dx,secondary);
   if (grid_obs_sdf[cell_of(p)].w > band + dx) { return; }
@@ -1225,7 +1257,7 @@ fn mesh_contacts(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_wor
         local = prim.pivot.xyz + rotate(inv, p - prim.pivot.xyz - prim.translation.xyz);
       }
       let end = u32(root.lo.w);
-      deposit_mesh(local, band, secondary, k, end);
+      deposit_mesh(local, band, secondary, grid_coupled, k, end);
       k = end;
     }
   }

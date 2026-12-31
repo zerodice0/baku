@@ -94,24 +94,8 @@ pub(super) fn rna(
 pub(super) fn direct(
     f: impl for<'a> Fn(&mut HostCtx<'a>, Args<'a>) -> std::result::Result<Val<'a>, Val<'a>> + Send + Sync + 'static,
 ) -> HostFunction {
-    direct_with_boundary(|_| Boundary::Document, f)
-}
-
-pub(super) fn direct_location(
-    f: impl for<'a> Fn(&mut HostCtx<'a>, Args<'a>) -> std::result::Result<Val<'a>, Val<'a>> + Send + Sync + 'static,
-) -> HostFunction {
-    direct_with_boundary(
-        |args| args.get(0).as_f64().map_or(Boundary::Document, Boundary::ObjectLocation),
-        f,
-    )
-}
-
-fn direct_with_boundary(
-    classify: impl for<'a> Fn(&Args<'a>) -> Boundary<'static> + Send + Sync + 'static,
-    f: impl for<'a> Fn(&mut HostCtx<'a>, Args<'a>) -> std::result::Result<Val<'a>, Val<'a>> + Send + Sync + 'static,
-) -> HostFunction {
     HostFunction::direct(move |ctx, args| {
-        if let Some(Err(error)) = with_run(|run| publish(run, classify(&args))) {
+        if let Some(Err(error)) = with_run(|run| publish(run, Boundary::Document)) {
             return Err(ctx.error(&error.message));
         }
         f(ctx, args)

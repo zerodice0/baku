@@ -363,7 +363,7 @@ pub(super) fn encode_normals(
             && offsets[1..].windows(2).all(|w| face(w) == Some(geometric))
             && m.corner_edges.iter().all(|&e| (e as usize) < m.edges.len())
         {
-            return Ok((vec![[0; 2]; count], sharp));
+            return Ok((vec![[0; 2]; count], sharp.into_vec()));
         }
     }
     let mut normals = if normalized {
@@ -435,7 +435,7 @@ pub(super) fn encode_normals(
             result[c] = pair;
         }
     })?;
-    Ok((result, sharp))
+    Ok((result, sharp.into_vec()))
 }
 
 fn normal_is_default(n: Vec3, custom: Vec3) -> bool {
@@ -490,10 +490,10 @@ mod tests {
     #[test]
     fn corners_without_faces_are_invalid() {
         let mut m = Mesh {
-            positions: vec![[0.; 3]; 3],
-            edges: vec![[0, 1], [1, 2], [2, 0]],
-            corner_verts: vec![0, 1, 2],
-            corner_edges: vec![0, 1, 2],
+            positions: vec![[0.; 3]; 3].into(),
+            edges: vec![[0, 1], [1, 2], [2, 0]].into(),
+            corner_verts: vec![0, 1, 2].into(),
+            corner_edges: vec![0, 1, 2].into(),
             custom_normals: Some(CustomNormals::Encoded(
                 MeshDomain::Corner,
                 vec![[1000, 0]; 3],
@@ -512,9 +512,9 @@ mod tests {
                 [0., 1., -0.5],
                 [-1., 0., -0.5],
                 [0., -1., -0.5],
-            ],
-            face_offsets: vec![0, 3, 6, 9, 12],
-            corner_verts: vec![0, 1, 2, 0, 2, 3, 0, 3, 4, 0, 4, 1],
+            ].into(),
+            face_offsets: vec![0, 3, 6, 9, 12].into(),
+            corner_verts: vec![0, 1, 2, 0, 2, 3, 0, 3, 4, 0, 4, 1].into(),
             edges: vec![
                 [0, 2],
                 [0, 1],
@@ -524,9 +524,9 @@ mod tests {
                 [0, 4],
                 [3, 4],
                 [1, 4],
-            ],
-            corner_edges: vec![1, 2, 0, 0, 4, 3, 3, 6, 5, 5, 7, 1],
-            sharp_edge: vec![false, true, false, false, false, false, false, false],
+            ].into(),
+            corner_edges: vec![1, 2, 0, 0, 4, 3, 3, 6, 5, 5, 7, 1].into(),
+            sharp_edge: vec![false, true, false, false, false, false, false, false].into(),
             custom_normals: Some(CustomNormals::Encoded(
                 MeshDomain::Corner,
                 [[11395, 30757], [0, 0], [0, 0]].repeat(4),
@@ -547,11 +547,11 @@ mod tests {
     #[test]
     fn right_angle_fan() {
         let mut m = Mesh {
-            positions: vec![[0., 0., 0.], [1., 0., 0.], [1., 1., 0.], [0., 1., 0.]],
-            face_offsets: vec![0, 3, 6],
-            corner_verts: vec![0, 1, 2, 0, 2, 3],
-            edges: vec![[0, 1], [1, 2], [2, 0], [2, 3], [3, 0]],
-            corner_edges: vec![0, 1, 2, 2, 3, 4],
+            positions: vec![[0., 0., 0.], [1., 0., 0.], [1., 1., 0.], [0., 1., 0.]].into(),
+            face_offsets: vec![0, 3, 6].into(),
+            corner_verts: vec![0, 1, 2, 0, 2, 3].into(),
+            edges: vec![[0, 1], [1, 2], [2, 0], [2, 3], [3, 0]].into(),
+            corner_edges: vec![0, 1, 2, 2, 3, 4].into(),
             custom_normals: Some(CustomNormals::Encoded(
                 MeshDomain::Corner,
                 vec![

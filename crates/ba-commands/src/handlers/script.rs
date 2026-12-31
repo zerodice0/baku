@@ -53,11 +53,19 @@ struct SessionCommands<'a> {
     /// The document as the session's dirty flag last accounted for it: at the start of the
     /// run, and after each command the program called.
     clean: Checkpoint,
+    atomic: bool,
+    inputs_before: Option<crate::render_inputs::Inputs>,
     clipboard_input: Option<Option<&'a str>>,
     clipboard_output: Option<Vec<u8>>,
 }
 
 impl SessionCommands<'_> {
+    fn checkpoint_inputs(&mut self) {
+        if self.atomic && self.inputs_before.is_none() {
+            self.inputs_before = Some(self.state.inputs.clone());
+        }
+    }
+
     /// The session as a handler sees it.
     fn context<'a>(&'a mut self, engine: &'a mut NativeEngine) -> CommandContext<'a> {
         CommandContext {
@@ -110,9 +118,11 @@ impl CommandHost for SessionCommands<'_> {
     }
 
     fn factory_startup_opened(&mut self) {
+        self.checkpoint_inputs();
         crate::render_executor::reset();
         self.state.metal_tile_cap = None;
         self.state.digest_cache = Default::default();
+        self.state.save_plan = Default::default();
         self.state.replica_sync = None;
         self.state.blood_scene = None;
         self.state.loaded_source = None;
@@ -196,6 +206,7 @@ impl CommandHost for SessionCommands<'_> {
             ));
         }
         let warnings = canonicalize(cmd, &mut params)?;
+        self.checkpoint_inputs();
         // What the program wrote through D, C and bulk since the last command is the
         // session's to save, whatever this command leaves the flag at.
         if engine.authored_changed_since(&self.clean) {
@@ -270,10 +281,12 @@ impl CommandHost for SessionCommands<'_> {
     }
 
     fn before_media_import(&mut self, engine: &NativeEngine) {
+        self.checkpoint_inputs();
         let _ = self.state.inputs.refresh(engine);
     }
 
     fn media_imported(&mut self, engine: &NativeEngine, path: Option<&Path>) {
+        self.checkpoint_inputs();
         if let Some(p) = path {
             self.state.inputs.file_loaded(p);
             let _ = self.state.inputs.refresh(engine);
@@ -283,10 +296,12 @@ impl CommandHost for SessionCommands<'_> {
     }
 
     fn media_id_loaded(&mut self, engine: &NativeEngine, media: ba_core::dom::Handle) {
+        self.checkpoint_inputs();
         self.state.inputs.media_loaded(engine, media);
     }
 
     fn media_reloaded(&mut self, engine: &NativeEngine, path: Option<&Path>) {
+        self.checkpoint_inputs();
         if let Some(p) = path {
             self.state.inputs.file_loaded(p);
         }
@@ -334,7 +349,13 @@ pub(crate) fn path_use(cmd: &str, key: &str) -> Option<PathUse> {
         ("bake.cycles" | "bake.maps" | "bake.snow", _) | ("snow.solve", "output_dir") => Adapter,
         _ if crate::native_assets_ops::handler(cmd).is_some() => Adapter,
         ("camera.fit", "reference" | "render") => Read,
-        ("mesh.compare", "heatmap_out") => Write,
+        ("macro.list" | "macro.show" | "macro.run", "project")
+        | ("macro.show", "name")
+        | ("macro.run", "inputs" | "macro")
+        | ("macro.save", "from") => Read,
+        ("macro.record" | "macro.rm" | "macro.save", "project")
+        | ("macro.run", "out")
+        | ("mesh.compare", "heatmap_out") => Write,
         ("mocap.apply_bmot" | "mocap.info", "path") => Read,
         ("mocap.export_bmot", "path") => Write,
         ("mocap.import_bvh", "bvh_path") => Read,
@@ -429,6 +450,7 @@ fn confine(
 /// the snapshots', so a write of a run that is not atomic still keeps what a snapshot needs.
 impl FileTracking for SessionCommands<'_> {
     fn begin(&mut self, atomic: bool) {
+        self.atomic = atomic;
         self.state.file_run = atomic.then(|| self.state.files.next_seq());
     }
 
@@ -453,6 +475,9 @@ impl FileTracking for SessionCommands<'_> {
         let Some(point) = self.state.file_run else {
             return Ok(Default::default());
         };
+        if let Some(inputs) = self.inputs_before.take() {
+            self.state.inputs = inputs;
+        }
         let plan = self.state.plan_files(point, self.cap, true, false)?;
         let restored = self.state.apply_files(plan);
         // The files put back are what the session reads again: a render must not refuse
@@ -462,6 +487,8 @@ impl FileTracking for SessionCommands<'_> {
     }
 
     fn end(&mut self) {
+        self.atomic = false;
+        self.inputs_before = None;
         self.state.file_run = None;
         self.state.forget_files();
     }
@@ -481,6 +508,8 @@ fn with_session<T>(
     let command_count = ctx.state.command_count;
     let mut commands = SessionCommands {
         clean: ctx.engine.checkpoint(),
+        atomic: false,
+        inputs_before: None,
         state: &mut *ctx.state,
         config: &mut *ctx.config,
         specs: ctx.registry,

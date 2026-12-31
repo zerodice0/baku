@@ -343,13 +343,18 @@ fn apply_to_targets(
     args: &Kwargs,
     targets: &Targets,
     warnings: &mut Vec<String>,
+    checks_users: bool,
     bake: impl Fn(&mut NativeEngine, Handle, Handle) -> Rna<Option<&'static str>>,
 ) -> Rna<&'static str> {
     let name = text(args, "modifier", "")?;
     let report = flag(args, "report", false)?;
     let before = warnings.len();
     let mut changed = false;
-    for object in edit_targets(engine, targets, args)? {
+    let objects = edit_targets(engine, targets, args)?;
+    if checks_users {
+        engine.prepare_modifier_apply_users(&objects, name);
+    }
+    for object in objects {
         if let Some(h) = engine.modifier_named(object, name)? {
             if let Some(warning) = bake(engine, object, h)? {
                 warnings.push(warning.into());
@@ -372,7 +377,7 @@ fn apply(
     let single_user = flag(args, "single_user", false)?;
     let merge = flag(args, "merge_customdata", true)?;
     let _ = flag(args, "all_keyframes", false)?;
-    apply_to_targets(engine, args, targets, warnings, |engine, object, h| {
+    apply_to_targets(engine, args, targets, warnings, true, |engine, object, h| {
         engine.apply_modifier(object, h, single_user, merge)
     })
 }
@@ -384,7 +389,7 @@ fn apply_as_shapekey(
     warnings: &mut Vec<String>,
 ) -> Rna<&'static str> {
     let keep = flag(args, "keep_modifier", false)?;
-    apply_to_targets(engine, args, targets, warnings, |engine, object, h| {
+    apply_to_targets(engine, args, targets, warnings, false, |engine, object, h| {
         engine.apply_modifier_as_shapekey(object, h, keep)
     })
 }

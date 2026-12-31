@@ -715,7 +715,7 @@ pub struct DeformingBvh {
     swept_hi: [f32; 3],
 }
 
-pub(super) fn mesh_is_open(triangles: &[[u32; 3]]) -> bool {
+fn mesh_is_open(triangles: &[[u32; 3]]) -> bool {
     let mut keys: Vec<u64> = Vec::with_capacity(triangles.len() * 3);
     for tri in triangles {
         if tri[0] == tri[1] || tri[1] == tri[2] || tri[0] == tri[2] {

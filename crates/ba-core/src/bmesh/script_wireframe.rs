@@ -34,7 +34,7 @@ impl Mesh {
         let point:FxHashMap<_,_>=ids.iter().enumerate().map(|(i,&v)|(v,i as i32)).collect();
         let mut source=ba_blend::mesh::Mesh {
             positions:ids.iter().map(|&i|self.positions[i].to_array()).collect(),
-            face_offsets:vec![0],..Default::default()
+            face_offsets:vec![0].into(),..Default::default()
         };
         let mut relative=if options.relative {vec![0.;ids.len()]}else{Vec::new()};
         let mut degrees=if options.relative {vec![0;ids.len()]}else{Vec::new()};

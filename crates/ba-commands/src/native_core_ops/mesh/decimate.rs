@@ -578,7 +578,7 @@ mod tests {
         let read = h.engine.mesh_read(mesh).unwrap();
         assert!(read.uvs.iter().all(|uv| *uv == [0.25, 0.75]));
         assert!(read.sharp_edge.iter().all(|sharp| !sharp));
-        assert!(read.weights.iter().all(Vec::is_empty));
+        assert!(!read.weights.has_entries());
         assert!(h.engine.mesh_vertex_group_names(object).unwrap().is_empty());
         assert_eq!(h.engine.get_json(mesh, "name").unwrap(), name);
         assert_eq!(

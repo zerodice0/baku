@@ -35,9 +35,9 @@ pub fn mesh_color_bytes(rgba: [f32; 4]) -> [u8; 4] {
 }
 pub fn mesh_from_sample(sample: ba_alembic::Mesh) -> (Mesh, Vec<GenericAttribute>, Vec<String>) {
     let mut mesh = Mesh {
-        positions: sample.positions,
-        corner_verts: bytemuck::allocation::cast_vec(sample.indices),
-        face_offsets: Vec::with_capacity(sample.counts.len() + 1),
+        positions: sample.positions.into(),
+        corner_verts: bytemuck::allocation::cast_vec(sample.indices).into(),
+        face_offsets: Vec::with_capacity(sample.counts.len() + 1).into(),
         ..Default::default()
     };
     let corner_count = mesh.corner_verts.len();
@@ -62,6 +62,9 @@ pub fn mesh_from_sample(sample: ba_alembic::Mesh) -> (Mesh, Vec<GenericAttribute
         mesh.face_offsets.push(end as i32);
         start = end;
     }
+    // Only subdivision creases need the edge lookup after constructing the topology.
+    let edge_map = sample.subdivision.as_ref().is_some_and(|subd| !subd.edges.is_empty())
+        .then_some(edge_map);
     if let Some(normals) = sample.normals {
         if normals.extent == 3
             && let Values::Floats(values) = normals.values
@@ -134,7 +137,7 @@ pub fn mesh_from_sample(sample: ba_alembic::Mesh) -> (Mesh, Vec<GenericAttribute
     let warnings = Vec::new();
     if let Some(subd) = sample.subdivision {
         let weight = |sharp: f32| (sharp * 0.1).max(0.).sqrt().min(1.);
-        if !subd.edges.is_empty() {
+        if let Some(edge_map) = edge_map {
             let mut weights = vec![0.; mesh.edges.len()];
             for ([a, b], sharpness) in subd.edges {
                 let key = if a < b {
@@ -146,7 +149,7 @@ pub fn mesh_from_sample(sample: ba_alembic::Mesh) -> (Mesh, Vec<GenericAttribute
                     weights[i as usize] = weight(sharpness);
                 }
             }
-            mesh.crease_edges.clone_from(&weights);
+            mesh.crease_edges = weights.clone().into();
             generic.push(GenericAttribute {
                 name: "crease_edge".into(),
                 domain: MeshDomain::Edge,
@@ -159,7 +162,7 @@ pub fn mesh_from_sample(sample: ba_alembic::Mesh) -> (Mesh, Vec<GenericAttribute
             for (i, sharpness) in subd.corners {
                 weights[i as usize] = weight(sharpness);
             }
-            mesh.crease_vertices.clone_from(&weights);
+            mesh.crease_vertices = weights.clone().into();
             generic.push(GenericAttribute {
                 name: "crease_vert".into(),
                 domain: MeshDomain::Point,
@@ -191,16 +194,16 @@ pub fn mesh_from_sample(sample: ba_alembic::Mesh) -> (Mesh, Vec<GenericAttribute
         // every other geometry parameter.
         let values = match (extent, values) {
             (2, Values::Floats(v)) if domain == MeshDomain::Corner && interpretation == "vector" => {
-                let rows = v.as_chunks::<2>().0;
                 let data = if single {
-                    vec![rows[0]; count].into()
+                    vec![v.as_chunks::<2>().0[0]; count]
                 } else {
-                    rows.into()
+                    bytemuck::allocation::try_cast_vec(v)
+                        .unwrap_or_else(|(_, values)| values.as_chunks::<2>().0.to_vec())
                 };
                 let layer = Float2Attribute {
                     name,
                     domain,
-                    values: data,
+                    values: data.into(),
                 };
                 mesh.uv_maps.push(layer.clone());
                 mesh.float2_attributes.push(layer);
@@ -244,7 +247,8 @@ pub fn mesh_from_sample(sample: ba_alembic::Mesh) -> (Mesh, Vec<GenericAttribute
                 continue;
             }
             (3, Values::Floats(v)) if name == "velocity" && domain == MeshDomain::Point => {
-                AttributeValues::Vector(v.as_chunks::<3>().0.to_vec())
+                AttributeValues::Vector(bytemuck::allocation::try_cast_vec(v)
+                    .unwrap_or_else(|(_, values)| values.as_chunks::<3>().0.to_vec()))
             }
             _ => continue,
         };

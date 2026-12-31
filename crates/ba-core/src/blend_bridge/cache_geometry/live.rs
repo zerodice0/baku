@@ -124,7 +124,7 @@ impl LivePhysics {
                 } else { Vec::new() };
                 let local_targets = (object.modifiers.first().is_some_and(|m| m.old == modifier.old())
                     && file.get(object.data).is_some_and(|data| data.ptr("key") == 0))
-                    .then_some(mesh.positions);
+                    .then(|| mesh.positions.into_vec());
                 entry.insert(Motion { start, frames, state, targets, local_targets, bodies, inputs: ExternalCacheInputs::default() })
             }
         };
@@ -137,7 +137,7 @@ impl LivePhysics {
                 if cancelled() { break; }
                 let pose = history.sample(number as f32)?;
                 let cage;
-                let positions = if let Some(positions) = &motion.local_targets {
+                let positions: &[[f32; 3]] = if let Some(positions) = &motion.local_targets {
                     positions
                 } else {
                     cage = pose.cage(file, object.old, modifier.old())?;

@@ -112,7 +112,7 @@ pub(in crate::blend_bridge::eval) fn archive_geometry(
     budget: &mut usize,
 ) -> Result<Geo> {
     let settings = SurfaceSettings { mode: i64::from(mode), voxel_size, voxel_amount, iso, adaptivity };
-    let mut mesh = Mesh { face_offsets: vec![0], ..Mesh::default() };
+    let mut mesh = Mesh { face_offsets: vec![0].into(), ..Mesh::default() };
     for (label, tree) in ba_manta::cache::vdb::scalar_grid_labels(bytes, imported)? {
         let Some(grid) = ba_manta::cache::vdb::read_typed_grid(bytes, label, tree, *budget)? else { continue; };
         let part = archive_mesh(grid, Mat4::IDENTITY, &settings, budget)?;
@@ -127,8 +127,8 @@ pub(in crate::blend_bridge::eval) fn archive_geometry(
     stack_geometry::calc_edges(&mut mesh)?;
     let faces = mesh.face_count();
     let mut result = Geo {
-        positions: mesh.positions, edges: mesh.edges.into(), corner_verts: mesh.corner_verts.into(),
-        corner_edges: mesh.corner_edges.into(), face_offsets: mesh.face_offsets.into(), ..Geo::default()
+        positions: mesh.positions.into_vec(), edges: mesh.edges.shared_vec().map(Into::into).unwrap_or_default(), corner_verts: mesh.corner_verts.shared_vec().map(Into::into).unwrap_or_default(),
+        corner_edges: mesh.corner_edges.shared_vec().map(Into::into).unwrap_or_default(), face_offsets: mesh.face_offsets.shared_vec().map(Into::into).unwrap_or_default(), ..Geo::default()
     };
     if faces != 0 {
         use crate::blend_bridge::eval::mesh_nodes::{Data, Domain, Storage};
@@ -231,7 +231,7 @@ fn scalar_mesh<T: Copy>(
         .collect();
     corners.extend(contour.triangles.into_iter().flatten());
     corners.extend(contour.quads.into_iter().flatten());
-    Ok(Mesh { positions: contour.positions, corner_verts: corners, face_offsets: offsets, ..Mesh::default() })
+    Ok(Mesh { positions: contour.positions.into(), corner_verts: corners.into(), face_offsets: offsets, ..Mesh::default() })
 }
 
 /// The grid `name` of the Volume object `target`, in that object's space.
@@ -305,8 +305,8 @@ fn object_grid(
                 .iter()
                 .map(|&p| into.transform_point3(p.into()).to_array())
                 .collect(),
-            corner_verts: mesh.corner_verts.clone().into(),
-            face_offsets: mesh.face_offsets.clone().into(),
+            corner_verts: mesh.corner_verts.shared_vec().map(Into::into).unwrap_or_default(),
+            face_offsets: mesh.face_offsets.shared_vec().map(Into::into).unwrap_or_default(),
             ..Geo::default()
         });
         let volume = gn_volume::mesh_to_volume(

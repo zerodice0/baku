@@ -146,7 +146,7 @@ impl Mesh {
         let mut mesh = PolygonMesh {
             positions: self.positions.iter().map(|p| p.to_array()).collect(),
             edges: self.edges.iter().map(|edge| edge.map(|v| v as i32)).collect(),
-            face_offsets: vec![0],
+            face_offsets: vec![0].into(),
             ..Default::default()
         };
         let mut uvs = Vec::new();
@@ -171,7 +171,7 @@ impl Mesh {
                     .map(|&[a, b]| attr.values.get(&key(a, b)) == Some(&attrs::AttrElem::Bool(true)))
                     .collect();
                 if name == "sharp_edge" {
-                    mesh.sharp_edge = marked;
+                    mesh.sharp_edge = marked.into();
                 } else {
                     mesh.layers.push(ba_blend::mesh::AttributeLayer::from_bools(name, ba_blend::mesh::MeshDomain::Edge, &marked));
                 }

@@ -136,6 +136,12 @@ impl<T> From<Vec<T>> for MeshArray<T> {
     }
 }
 
+impl<T> From<Arc<Vec<T>>> for MeshArray<T> {
+    fn from(data: Arc<Vec<T>>) -> Self {
+        Self(Some(data))
+    }
+}
+
 impl<T> FromIterator<T> for MeshArray<T> {
     fn from_iter<I: IntoIterator<Item = T>>(items: I) -> Self {
         items.into_iter().collect::<Vec<_>>().into()
@@ -157,6 +163,10 @@ impl<T: Clone> DerefMut for MeshArray<T> {
             None => &mut [],
         }
     }
+}
+
+impl<T> AsRef<[T]> for MeshArray<T> {
+    fn as_ref(&self) -> &[T] { self.as_slice() }
 }
 
 impl<T> MeshArray<T> {

@@ -36,7 +36,8 @@ pub struct Dna {
     pub(crate) attribute: Members<5>,
     pub(crate) attribute_array: Members<3>,
     pub(crate) attribute_single: Members<1>,
-    pub(crate) object: Members<15>,
+    pub(crate) object: Box<[OnceLock<Box<crate::scene::ObjectFields>>]>,
+    pub(crate) material_slots: Box<[OnceLock<Box<crate::scene::DataMaterialFields>>]>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -207,7 +208,8 @@ impl Dna {
             attribute: OnceLock::new(),
             attribute_array: OnceLock::new(),
             attribute_single: OnceLock::new(),
-            object: OnceLock::new(),
+            object: (0..struct_count).map(|_| OnceLock::new()).collect(),
+            material_slots: (0..struct_count).map(|_| OnceLock::new()).collect(),
         };
         // Resolve the two ID members without filling the per-structure field maps.
         let field = |sdna: usize, name: &str| {

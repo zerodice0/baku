@@ -295,7 +295,7 @@ mod cases {
             animation::viewport_stack(&mut mesh_only);
             let render = lower(&file, &mut plane, ob, &[[1; 16]], None, &mut 4096)?;
             let viewport = lower(&file, &mut plane, &mesh_only, &[[1; 16]], None, &mut 4096)?;
-            assert_eq!(viewport.positions, plane.positions);
+            assert_eq!(viewport.positions.as_slice(), plane.positions.as_slice());
             assert_eq!(render.positions.len() - viewport.positions.len(), 54);
             let roots = &render.positions[viewport.positions.len()..];
             assert!((Vec3::from(roots[0]).distance(Vec3::from(roots[3])) - diameter).abs() < 1e-5);
@@ -345,7 +345,7 @@ mod cases {
     #[test]
     fn pc36_parallel_normals_and_device_array() -> Result<()> {
         let mut m = Mesh {
-            face_offsets: vec![0],
+            face_offsets: vec![0].into(),
             ..Default::default()
         };
         let mut topology = Topology::default();

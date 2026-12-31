@@ -501,6 +501,25 @@ impl ViewCamera {
         }
     }
 
+    pub(super) fn stage(eng: &mut NativeEngine, view: &View, ortho_scale: Option<f64>) -> Result<Self, CommandError> {
+        // The frame pipeline flushes after its own frame/simplify overrides.
+        // Don't publish intermediate cameras or evaluate the scene for each RNA write.
+        eng.defer_edit_no_flush(|eng| {
+            Ok((|| {
+                let camera = Self::new(eng)?;
+                let configured = camera.aim(eng, view).and_then(|()| match ortho_scale {
+                    Some(scale) => camera.set_orthographic(eng, scale),
+                    None => Ok(()),
+                });
+                if let Err(err) = configured {
+                    camera.restore(eng);
+                    return Err(err);
+                }
+                Ok(camera)
+            })())
+        }).map_err(|err| failed(err.to_string()))?
+    }
+
     pub(super) fn aim(&self, eng: &mut NativeEngine, view: &View) -> Result<(), CommandError> {
         match &view.pose {
             Pose::LookAt {

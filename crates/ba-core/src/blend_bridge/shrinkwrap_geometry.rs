@@ -39,7 +39,7 @@ pub(in crate::blend_bridge) fn constraint_mesh(
     if raw.ptr("modifiers.first") == 0 {
         let mut mesh = file.mesh(data.old())?;
         if data.ptr("key") != 0 {
-            mesh.positions = super::super::shapes::positions_for_object(file, target, &mesh, frame)?;
+            mesh.positions = super::super::shapes::positions_for_object(file, target, &mesh, frame)?.into();
             mesh.normals.clear();
             mesh.custom_normals = None;
         }
@@ -126,7 +126,7 @@ fn constraint_normals(mesh: &mut Mesh) -> Result<()> {
     smooth.sharp_face.clear();
     smooth.sharp_edge.clear();
     smooth.custom_normals = None;
-    mesh.normals = super::geometry::lower(&smooth, vec![[1; 16]])?.normals.into_vec();
+        mesh.normals = super::geometry::lower(&smooth, vec![[1; 16]])?.normals.into_vec().into();
     ensure!(mesh.normals.len() == mesh.positions.len(), "missing constraint vertex normals");
     Ok(())
 }
@@ -381,7 +381,7 @@ pub(super) fn apply(
         if lowered.normals.len() != target_mesh.positions.len() {
             return None;
         }
-        target_mesh.normals = lowered.normals.into_vec();
+        target_mesh.normals = lowered.normals.into_vec().into();
     }
     if settings.mode == ABOVE_SURFACE
         && settings.keep_dist != 0.0
@@ -981,7 +981,7 @@ fn deform_nearest_vertex(
         return None;
     }
     let mut output = source.clone();
-    output.positions = positions;
+    output.positions = positions.into();
     output.custom_normals = None;
     output.normals.clear();
     Some(output)
@@ -1204,9 +1204,9 @@ mod tests {
 
     fn triangle() -> Mesh {
         Mesh {
-            positions: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
-            face_offsets: vec![0, 3],
-            corner_verts: vec![0, 1, 2],
+            positions: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]].into(),
+            face_offsets: vec![0, 3].into(),
+            corner_verts: vec![0, 1, 2].into(),
             ..Default::default()
         }
     }
@@ -1225,9 +1225,9 @@ mod tests {
     fn projects_to_nearest_surface_point_and_offset() {
         let target = triangle();
         let source = Mesh {
-            positions: vec![[0.25, 0.25, 1.0], [2.0, 0.0, 0.0], [-1.0, 0.5, 2.0]],
-            face_offsets: vec![0, 3],
-            corner_verts: vec![0, 1, 2],
+            positions: vec![[0.25, 0.25, 1.0], [2.0, 0.0, 0.0], [-1.0, 0.5, 2.0]].into(),
+            face_offsets: vec![0, 3].into(),
+            corner_verts: vec![0, 1, 2].into(),
             ..Default::default()
         };
         let out = deform(
@@ -1266,16 +1266,16 @@ mod tests {
     fn weights_and_transform_interpolate_in_source_space() {
         let target = triangle();
         let source = Mesh {
-            positions: vec![[0.25, 0.25, 2.0], [0.25, 0.25, 2.0]],
-            face_offsets: vec![0, 3],
-            corner_verts: vec![0, 1, 2],
+            positions: vec![[0.25, 0.25, 2.0], [0.25, 0.25, 2.0]].into(),
+            face_offsets: vec![0, 3].into(),
+            corner_verts: vec![0, 1, 2].into(),
             ..Default::default()
         };
         let to_target = Mat4::from_translation(Vec3::new(0.0, 0.0, -1.0));
         let from_target = to_target.inverse();
         let mut weighted = source.clone();
         weighted.vertex_groups = vec!["Half".into()];
-        weighted.weights = vec![vec![(0, 0.5)], vec![], vec![]];
+        weighted.weights = vec![vec![(0, 0.5)], vec![], vec![]].into();
         let s = Settings {
             shrink_type: NEAREST_SURFACE,
             mode: 0,
@@ -1374,10 +1374,10 @@ mod tests {
 
         let mut state = 0x9e3779b97f4a7c15u64;
         let mut target = Mesh {
-            face_offsets: Vec::with_capacity(301),
-            corner_verts: Vec::with_capacity(900),
-            positions: Vec::with_capacity(900),
-            normals: Vec::with_capacity(900),
+            face_offsets: Vec::with_capacity(301).into(),
+            corner_verts: Vec::with_capacity(900).into(),
+            positions: Vec::with_capacity(900).into(),
+            normals: Vec::with_capacity(900).into(),
             ..Default::default()
         };
         target.face_offsets.push(0);
@@ -1440,9 +1440,9 @@ mod tests {
             source_positions.push(p);
         }
         let source = Mesh {
-            positions: source_positions,
-            face_offsets: vec![0, 3],
-            corner_verts: vec![0, 1, 2],
+            positions: source_positions.into(),
+            face_offsets: vec![0, 3].into(),
+            corner_verts: vec![0, 1, 2].into(),
             ..Default::default()
         };
 

@@ -20,7 +20,7 @@ impl Mesh {
                 .iter()
                 .map(|&[a, b]| sharp.is_some_and(|s| s.values.get(&key(a, b)) == Some(&AttrElem::Bool(true))))
                 .collect(),
-            face_offsets: vec![0],
+            face_offsets: vec![0].into(),
             ..Default::default()
         };
         for face in &self.faces {

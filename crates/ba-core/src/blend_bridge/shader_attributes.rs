@@ -499,7 +499,7 @@ pub(super) fn stage(file: &Blend<'_>, m: &Material, graph: &mut MaterialGraph, s
             if let Ok(positions) = super::super::shapes::positions_for_object(file, o.old, &base_mesh, frame)
                 && positions.len() == base_mesh.positions.len()
             {
-                base_mesh.positions = positions;
+                base_mesh.positions = positions.into();
                 base_mesh.normals.clear();
                 base_mesh.custom_normals = None;
             }
@@ -870,7 +870,7 @@ fn apply_shape_keys(
         && let Ok(positions) = super::super::shapes::positions_for_object(file, object.old, mesh, frame)
         && positions.len() == mesh.positions.len()
     {
-        mesh.positions = positions;
+        mesh.positions = positions.into();
         mesh.normals.clear();
         mesh.custom_normals = None;
     }

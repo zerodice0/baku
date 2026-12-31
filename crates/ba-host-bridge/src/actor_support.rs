@@ -367,12 +367,13 @@ pub(crate) fn poll_engine_jobs(
     (changed, error)
 }
 
-/// These paths can consume authored geometry or replace it without lowering it first.
+/// Authored-only operations do not publish geometry: scripts and metadata reads request
+/// evaluation where they consume it, and replacing the document must not lower the old scene.
 pub(crate) fn defer_preview(engine: &NativeEngine, command: &str) -> bool {
     match command {
         "session.save" => !engine.save_needs_evaluation(),
         "script.run" | "program.run" | "session.info" | "session.open" | "session.reset"
-        | "snapshot.restore" => engine.can_defer_mesh_row_evaluation(),
+        | "snapshot.restore" => true,
         _ => false,
     }
 }

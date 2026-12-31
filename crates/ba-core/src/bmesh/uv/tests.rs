@@ -3,8 +3,8 @@ use std::collections::BTreeMap;
 
 fn mesh(points: &[[f32; 3]], faces: &[&[i32]]) -> Mesh {
     let mut m = Mesh {
-        positions: points.to_vec(),
-        face_offsets: vec![0],
+        positions: points.to_vec().into(),
+        face_offsets: vec![0].into(),
         ..Mesh::default()
     };
     let mut edges = BTreeMap::new();

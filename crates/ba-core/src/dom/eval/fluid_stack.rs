@@ -35,7 +35,7 @@ pub(in crate::blend_bridge) fn load(file: &ba_blend::Blend<'_>, cache:&Playback,
                 Err(e)=>return Err(e.into()),
             }
         };
-        if surface.triangles.is_empty(){return Ok(Stage::Mesh(Mesh{face_offsets:vec![0],..Default::default()}));}
+        if surface.triangles.is_empty(){return Ok(Stage::Mesh(Mesh{face_offsets:vec![0].into(),..Default::default()}));}
         let n=surface.triangles.len();
         charge(remaining,n.saturating_mul(3).max(surface.positions.len()))?;
         let factor=(cell*Vec3::from_array(c.dims.map(|n|n as f32))*scale).max_element()/scale;
@@ -44,11 +44,11 @@ pub(in crate::blend_bridge) fn load(file: &ba_blend::Blend<'_>, cache:&Playback,
             old: source.old,
             name:source.name.clone(),
             positions:surface.positions.into_iter().map(|p|(center+Vec3::from_array(p)*factor).to_array()).collect(),
-            normals:surface.normals,
+            normals:surface.normals.into(),
             face_offsets:(0..=n).map(|i|i32::try_from(i*3)).collect::<std::result::Result<_,_>>()?,
             corner_verts:surface.triangles.into_iter().flatten().map(|i|i32::try_from(i)).collect::<std::result::Result<_,_>>()?,
-            material_indices:vec![source.material_indices.first().copied().unwrap_or(0);n],
-            sharp_face:vec![source.sharp_face.first().copied().unwrap_or(false);n],
+            material_indices:vec![source.material_indices.first().copied().unwrap_or(0);n].into(),
+            sharp_face:vec![source.sharp_face.first().copied().unwrap_or(false);n].into(),
             ..Default::default()
         };
         if domain.int("flags") & (1 << 11) != 0 {

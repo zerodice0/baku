@@ -1089,7 +1089,7 @@ mod tests {
         let mut initial = flat_mesh(1.0, [0.0; 4], None, None);
         initial.velocities.resize(initial.positions.len(), [0.0; 3]);
         let save = |mesh| SnowFrame { mesh, ..Default::default() };
-        let cached_initial = cache::decode(&cache::encode(&save(initial)).unwrap()).unwrap();
+        let cached_initial = cache::decode_v1(&cache::encode(&save(initial)).unwrap()).unwrap();
         let cached_current = cache::decode(&cache::encode_v2(&save(current.clone())).unwrap()).unwrap();
         let params = region_params(4, 1, SnowNormalSpace::World, 0);
         for mesh in [&current, &cached_current.mesh] {

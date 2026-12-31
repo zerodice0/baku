@@ -293,7 +293,7 @@ fn blender_53_modifier_edge_case_parity() {
                 let exp_vol = exp.volume.unwrap();
                 let vol_err = (vol - exp_vol).abs();
                 let h = boolean_edge_hausdorff(&mesh, &exp.positions);
-                let mut mats: Vec<i32> = mesh.material_indices.clone();
+                let mut mats = mesh.material_indices.to_vec();
                 if mats.is_empty() {
                     mats.push(0);
                 }

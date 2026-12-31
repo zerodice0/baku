@@ -57,11 +57,11 @@ impl Mesh {
         }
         let base=self.trim_columns();
         let cut=ba_blend::mesh::Mesh{
-            positions:points,
+            positions:points.into(),
             edges:edges.iter().map(|&e|e.map(|v|v as i32)).collect(),
             corner_verts:tris.iter().flatten().map(|&v|v as i32).collect(),
             face_offsets:(0..=tris.len()).map(|i|(3*i) as i32).collect(),
-            sharp_face:vec![true;tris.len()],
+            sharp_face:vec![true;tris.len()].into(),
             ..Default::default()
         };
         let (output,sources)=crate::blend_bridge::eval::sculpt_trim_mesh(&base,cut,union)?;

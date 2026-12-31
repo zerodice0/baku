@@ -837,7 +837,7 @@ pub(super) fn apply_with_options(
     let profile = BevelProfile::new(options.profile, segments).ok()?;
     let shape = octant(options.profile, segments);
     let mut out = Mesh {
-        face_offsets: vec![0],
+        face_offsets: vec![0].into(),
         ..Default::default()
     };
     let mut out_orig_vertex = Vec::new();
@@ -1134,8 +1134,8 @@ mod tests {
             [1, 2, 6, 5],
         ];
         let mut mesh = Mesh {
-            positions,
-            face_offsets: vec![0],
+            positions: positions.into(),
+            face_offsets: vec![0].into(),
             ..Mesh::default()
         };
         let mut edge_ids = std::collections::HashMap::new();
@@ -1157,7 +1157,7 @@ mod tests {
             mesh.sharp_face.push(false);
             mesh.material_indices.push(0);
         }
-        mesh.edges = edges;
+        mesh.edges = edges.into();
 
         let angle = 30.0_f32.to_radians();
         assert!(apply(&mesh, 0.1, 2, angle).is_some());

@@ -334,7 +334,7 @@ pub(super) fn evaluate_with_pose_base(
     programs: Option<(u64, &SkinPrograms)>,
     pose_edits: Option<PoseEdits<'_>>,
 ) -> Sample {
-    let mut sample = evaluate_pose_impl(file, dir, objects, frame, std::iter::empty(), programs, pose_edits, true, true);
+    let mut sample = evaluate_pose_impl(file, dir, objects, frame, std::iter::empty(), programs, pose_edits, true, true, None);
     super::eval::cache_geometry::stage(
         file,
         dir,
@@ -344,7 +344,22 @@ pub(super) fn evaluate_with_pose_base(
         &mut sample.skins,
         &mut sample.cache_meshes,
         &mut sample.cache_warnings,
-        programs.map(|(rev, programs)| (rev, programs.physics(file.evaluation()))),
+        programs.map(|(rev, programs)| (rev, programs.physics(file.evaluation()))), None,
+    );
+    sample
+}
+
+pub(super) fn evaluate_geometry_for(
+    file: &Blend<'_>, dir: &Path, stem: Option<&std::ffi::OsStr>,
+    objects: &[Object], frame: f32, owners: &HashSet<u64>, programs: Option<(u64, &SkinPrograms)>,
+) -> Sample {
+    // A demand read of one skin must not replace a program bound to all
+    // users of the same armature.
+    let mut sample = evaluate_pose_impl(file, dir, objects, frame, std::iter::empty(), None, None, true, false, Some(owners));
+    super::eval::cache_geometry::stage(
+        file, dir, stem, objects, frame, &mut sample.skins, &mut sample.cache_meshes,
+        &mut sample.cache_warnings, programs.map(|(rev, programs)| (rev, programs.physics(file.evaluation()))),
+        Some(owners),
     );
     sample
 }
@@ -360,6 +375,13 @@ pub(super) fn evaluate_pose(
     evaluate_pose_with_targets(file, dir, objects, frame, std::iter::empty())
 }
 
+/// Object constraints and bone parents need poses, not linked/render geometry.
+pub(super) fn transform_poses(
+    file: &Blend<'_>, dir: &Path, objects: &[Object], frame: f32,
+) -> HashMap<u64, Pose> {
+    evaluate_pose_impl(file, dir, objects, frame, std::iter::empty(), None, None, false, false, None).poses
+}
+
 /// [`evaluate_pose`] without binding or deforming any skin.
 pub(super) fn evaluate_poses(
     file: &Blend<'_>,
@@ -367,7 +389,7 @@ pub(super) fn evaluate_poses(
     objects: &[Object],
     frame: f32,
 ) -> Sample {
-    evaluate_pose_impl(file, dir, objects, frame, std::iter::empty(), None, None, false, true)
+    evaluate_pose_impl(file, dir, objects, frame, std::iter::empty(), None, None, false, true, None)
 }
 
 pub(super) fn evaluate_pose_with_targets(
@@ -377,15 +399,15 @@ pub(super) fn evaluate_pose_with_targets(
     frame: f32,
     extra_targets: impl Iterator<Item = u64>,
 ) -> Sample {
-    evaluate_pose_impl(file, dir, objects, frame, extra_targets, None, None, true, true)
+    evaluate_pose_impl(file, dir, objects, frame, extra_targets, None, None, true, true, None)
 }
 
 pub(super) fn surface_pose(file: &Blend<'_>, objects: &[Object], frame: f32) -> Sample {
-    evaluate_pose_impl(file, Path::new("."), objects, frame, std::iter::empty(), None, None, true, false)
+    evaluate_pose_impl(file, Path::new("."), objects, frame, std::iter::empty(), None, None, true, false, None)
 }
 
 pub(super) fn node_pose(file: &Blend<'_>, dir: &Path, objects: &[Object], frame: f32, armature: u64) -> Option<Pose> {
-    evaluate_pose_impl(file, dir, objects, frame, std::iter::once(armature), None, None, false, false)
+    evaluate_pose_impl(file, dir, objects, frame, std::iter::once(armature), None, None, false, false, None)
         .poses.remove(&armature)
 }
 
@@ -551,6 +573,7 @@ fn evaluate_pose_impl(
     pose_edits: Option<PoseEdits<'_>>,
     skins: bool,
     collect_geometry: bool,
+    geometry_owners: Option<&HashSet<u64>>,
 ) -> Sample {
     let mut sample = Sample::default();
     if collect_geometry {
@@ -613,6 +636,7 @@ fn evaluate_pose_impl(
             continue;
         };
         if !skins
+            || geometry_owners.is_some_and(|owners| !owners.contains(&o.old))
             || first.kind != "ARMATURE"
             || active().filter(|m| m.kind == "ARMATURE").count() != 1
         {
@@ -847,7 +871,7 @@ pub(super) fn skin_generated(
         .get(modifier.old)
         .context("missing armature modifier")?;
     if raw.int("deformflag") & 3 == 0 {
-        return Ok(mesh.positions.clone());
+        return Ok(mesh.positions.to_vec());
     }
     let sources = ba_anim::rig::WeightSources::from_deformflag(raw.int("deformflag"));
     let target = modifier

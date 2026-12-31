@@ -65,7 +65,7 @@ fn grid(raw: Value<'_>, source: &Mesh, size: f32, n: usize, remaining: &mut usiz
     offsets.push(corners as i32);
     let uv = Float2Attribute { name: "UVMap".into(), domain: MeshDomain::Corner, values: uv.into() };
     let mut mesh = Mesh {
-        old: source.old, name: source.name.clone(), positions, face_offsets: offsets, corner_verts: indices,
+        old: source.old, name: source.name.clone(), positions: positions.into(), face_offsets: offsets.into(), corner_verts: indices.into(),
         uvs: uv.values.clone(), uv_maps: vec![uv.clone()], float2_attributes: vec![uv],
         ..Mesh::default()
     };

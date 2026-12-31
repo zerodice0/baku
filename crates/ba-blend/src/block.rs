@@ -24,6 +24,11 @@ impl Block {
     /// validating that the payload lies within `bytes`.
     pub fn parse(bytes: &[u8], offset: usize, header: Header) -> Result<Self> {
         header.validate()?;
+        Self::parse_indexed(bytes, offset, header)
+    }
+
+    /// The file header has already been validated.
+    pub(crate) fn parse_indexed(bytes: &[u8], offset: usize, header: Header) -> Result<Self> {
         let header_end = offset
             .checked_add(header.block_size())
             .ok_or(Error::Invalid("block header offset overflow"))?;
@@ -32,6 +37,34 @@ impl Block {
             .ok_or(Error::Invalid("truncated block header"))?;
 
         Self::from_fields(read_fields(head)?, header_end, bytes.len())
+    }
+
+    /// Fast path for the already validated v1 file-header format. It reads one block
+    /// header and no payload; the cold parser reports the same field-specific errors.
+    #[inline]
+    pub(crate) fn scan(bytes: &[u8], offset: usize) -> Option<Self> {
+        let head = bytes.get(offset..)?.first_chunk::<32>()?;
+        let [prefix, old, len, count] = *head.as_chunks::<8>().0.first_chunk::<4>().unwrap();
+        let [code, sdna] = *prefix.as_chunks::<4>().0.first_chunk::<2>().unwrap();
+        let sdna = u32::from_le_bytes(sdna);
+        let len = u64::from_le_bytes(len);
+        let count = u64::from_le_bytes(count);
+        let start = offset + head.len();
+        if sdna > i32::MAX as u32
+            || (len | count) > (i64::MAX as u64).min(usize::MAX as u64)
+            || len as usize > bytes.len() - start
+        {
+            return None;
+        }
+        Some(Self {
+            code, old: u64::from_le_bytes(old), sdna: sdna as usize,
+            count: count as usize, len: len as usize, start,
+        })
+    }
+
+    #[cold]
+    pub(crate) fn scan_error(bytes: &[u8], offset: usize, header: Header) -> Error {
+        Self::parse_indexed(bytes, offset, header).unwrap_err()
     }
 
     /// Decode a block header without touching its payload.

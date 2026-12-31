@@ -4,12 +4,69 @@
 use super::super::NativeCommandContext;
 use super::super::support::{bool_param, shim, str_param};
 use super::{source, unused};
-use ba_blend::Compression;
+use ba_blend::{Compression, codec::PayloadRevision};
 use ba_core::dom::{NativeEngine, ShimError, file_phase};
 use ba_core::file_source::{self, SpliceFile};
 use ba_protocol::CommandError;
 use serde_json::{Value, json};
-use std::path::Path;
+use std::{path::Path, sync::Arc};
+
+/// A write plan contains only changed ranges, never a retained copy of the scene.
+#[derive(Default)]
+pub(crate) struct SavePlanCache {
+    last: Option<(SavePlanStamp, Arc<PlannedSave>)>,
+    graph: Option<(PayloadRevision, unused::Graph)>,
+}
+
+struct PlannedSave {
+    plan: unused::WritePlan,
+    linked: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct SavePlanStamp {
+    revision: u64,
+    frame: i32,
+    subframe: u32,
+}
+
+impl SavePlanCache {
+    fn plan(&mut self, engine: &NativeEngine, file: &ba_blend::Blend<'_>) -> Arc<PlannedSave> {
+        let revision = engine.save_graph_revision().filter(|_| {
+            !engine.has_apidata_user_overrides() && file.same_backing(engine.document())
+        });
+        let Some(revision) = revision else {
+            let graph = unused::Graph::new(file);
+            return Arc::new(PlannedSave {
+                plan: unused::plan_with_users(&graph, file, |id| engine.apidata_session_users(id)),
+                linked: graph.linked(file),
+            });
+        };
+        let stamp = SavePlanStamp {
+            revision,
+            frame: engine.frame(),
+            subframe: engine.subframe().to_bits(),
+        };
+        if let Some((key, plan)) = &self.last && *key == stamp {
+            return Arc::clone(plan);
+        }
+        let cursor = file.payload_revision();
+        let changed = self.graph.as_mut().and_then(|(previous, graph)| {
+            graph.refresh(file, file.payload_edits_since(*previous)?)
+        });
+        if changed.is_none() {
+            self.graph = Some((cursor, unused::Graph::new(file)));
+        }
+        let (previous, graph) = self.graph.as_mut().unwrap();
+        *previous = cursor;
+        let plan = match (&self.last, changed) {
+            (Some((_, plan)), Some(false)) => Arc::clone(plan),
+            _ => Arc::new(PlannedSave { plan: graph.plan(file), linked: graph.linked(file) }),
+        };
+        self.last = Some((stamp, Arc::clone(&plan)));
+        plan
+    }
+}
 
 pub(super) fn handle_save(
     ctx: &mut NativeCommandContext<'_>,
@@ -75,12 +132,14 @@ pub(super) fn handle_save(
 
     // Blender's pre-save hooks (wm_file_write): synthesize override diff operations
     // and autopack external files when D.use_autopack (G_FILE_AUTOPACK) is enabled.
-    let _ = ctx.engine.synthesize_override_operations().map_err(shim)?;
-    let packed = if ctx.engine.use_autopack() {
-        ctx.engine.pack_all_external().map_err(shim)?
-    } else {
-        0
-    };
+    let packed = ctx.engine.defer_edit_no_flush(|engine| {
+        engine.synthesize_override_operations()?;
+        if engine.use_autopack() {
+            engine.pack_all_external()
+        } else {
+            Ok(0)
+        }
+    }).map_err(shim)?;
     drop(hooks);
 
     // BLO_WRITE_PATH_REMAP_RELATIVE: when saving to a different directory than the
@@ -108,8 +167,9 @@ pub(super) fn handle_save(
 
     let bytes = if needs_remap && copy {
         let (from, to) = (old_dir.unwrap(), new_dir.unwrap());
-        match ctx.engine.with_remapped_copy(&from, &to, |scratch| {
-            write_scene(scratch, &dest, compress, None, false)
+        match ctx.engine.remapped_save_copy(&from, &to).and_then(|remapped| {
+            let authored = remapped.as_ref().unwrap_or_else(|| ctx.engine.document());
+            write_scene(ctx.engine, authored, &mut ctx.state.save_plan, &dest, compress, None, false)
         }).map_err(shim) {
             Ok(bytes) => bytes,
             Err(err) => {
@@ -124,14 +184,15 @@ pub(super) fn handle_save(
         let remapped_backup = if needs_remap {
             let (from, to) = (old_dir.unwrap(), new_dir.unwrap());
             let backup = ctx.engine.checkpoint();
-            ctx.engine.remap_relative_paths(&from, &to).map_err(shim)?;
+            ctx.engine.defer_edit_no_flush(|engine| engine.remap_relative_paths(&from, &to)).map_err(shim)?;
             Some(backup)
         } else {
             None
         };
         // An autosave is written behind the edits; loads, saves and exit wait for it.
         let behind = recovery && save.is_none();
-        let written = write_scene(ctx.engine, &dest, compress, recovery.then_some(old_path.as_str()), behind).map_err(shim);
+        let written = write_scene(ctx.engine, ctx.engine.document(), &mut ctx.state.save_plan,
+            &dest, compress, recovery.then_some(old_path.as_str()), behind).map_err(shim);
         match written {
             Ok(bytes) => bytes,
             Err(err) => {
@@ -182,15 +243,15 @@ pub(super) fn handle_save(
 /// session.
 fn write_scene(
     engine: &NativeEngine,
+    authored: &ba_blend::Blend<'static>,
+    cache: &mut SavePlanCache,
     dest: &Path,
     compress: bool,
     recovery_path: Option<&str>,
     behind: bool,
 ) -> Result<Option<u64>, ShimError> {
     let _plan_phase = file_phase("save.plan");
-    let authored = engine.document();
-    let recovery = ba_blend::linker::save_recovery_filepath(authored,recovery_path)?;
-    let authored = recovery.as_ref().unwrap_or(authored);
+    let recovery = ba_blend::linker::save_recovery_filepath(authored, recovery_path)?;
     // Blender keeps numbered backups of saved files, not of autosaves, quit.blend or the
     // startup file.
     let startup = dest.file_name().is_some_and(|name| name == "startup.blend")
@@ -201,11 +262,13 @@ fn write_scene(
         engine.with_user_preferences(|u| Ok(u.int(u.root(), "versions").unwrap_or(1)))?
     };
     let versions = u32::try_from(versions).unwrap_or(0);
-    let plan = unused::write_plan(authored, |id| engine.apidata_session_users(id));
+    // The recovery variant only changes FileGlobal's fixed-width filename.
+    let save = cache.plan(engine, authored);
+    let authored = recovery.as_ref().unwrap_or(authored);
     drop(_plan_phase);
-    let linked = authored.ids("LI").next().is_some() || authored.linked_ids().next().is_some();
     let encode = move |file: &ba_blend::Blend<'_>, out: &mut std::io::BufWriter<SpliceFile<'_>>| -> Result<(), ShimError> {
-        if !linked {
+        let plan = &save.plan;
+        if !save.linked {
             return if compress {
                 Ok(plan.write_zstd(file, out)?)
             } else {
@@ -264,11 +327,7 @@ fn write_file(
 /// resolve from where the file is and what the save left out is not counted.
 fn reopen_problems(engine: &NativeEngine, dest: &Path) -> Option<Value> {
     engine.document().ids("LI").next()?;
-    let mut written = NativeEngine::open(dest).ok()?;
-    let raw = written
-        .library_json("reopen_losses", &json!({"limit": 3}).to_string())
-        .ok()?;
-    let losses = serde_json::from_str::<Value>(&raw).ok()?;
+    let losses = NativeEngine::inspect_written_libraries(dest, 3).ok()?;
     crate::handlers::scene::problems(reopen_loss_issues(&losses), None)
 }
 /// One kind of loss the engine's "reopen_losses" reports, as its save warning.
@@ -392,16 +451,47 @@ mod tests {
         h.ok("session.save", json!({"path": path}));
         assert!(!Path::new(&backup).exists());
         let first = std::fs::read(&path).unwrap();
+        let plan = Arc::clone(&h.state.save_plan.last.as_ref().unwrap().1);
         h.ok("session.save", json!({"path": path}));
+        assert!(Arc::ptr_eq(&h.state.save_plan.last.as_ref().unwrap().1, &plan));
+        assert_eq!(std::fs::read(&path).unwrap(), first);
         assert_eq!(std::fs::read(&backup).unwrap(), first);
+        let cube = h.engine.find(Kind::Object, "Cube").unwrap();
+        h.engine.set_json(cube, "location", json!([2.0, 3.0, 4.0])).unwrap();
+        h.ok("session.save", json!({"path": path}));
+        assert!(Arc::ptr_eq(&h.state.save_plan.last.as_ref().unwrap().1, &plan));
+        assert_eq!(std::fs::read(&path).unwrap(), h.engine.document().as_bytes());
+        assert_ne!(h.engine.document().as_bytes(), first.as_slice());
         // Autosaves and quit.blend are not versioned.
         let auto = h.path("auto.blend");
         h.ok("session.save", json!({"path": auto, "recovery": true}));
         h.ok("session.save", json!({"path": auto, "recovery": true}));
+        assert!(Arc::ptr_eq(&h.state.save_plan.last.as_ref().unwrap().1, &plan));
         // Written behind the call, and waited for by whatever comes next.
         file_source::settle().unwrap();
         assert!(Path::new(&auto).is_file());
         assert!(!Path::new(&format!("{auto}1")).exists());
+    }
+
+    #[test]
+    fn save_after_an_id_edit_revisits_only_that_owner() {
+        let mut h = Harness::factory();
+        let spare = h.engine.create(Kind::Material, "Spare").unwrap();
+        let path = h.path("cached.blend");
+        h.ok("session.save", json!({"path": path}));
+        let scans = h.state.save_plan.graph.as_ref().unwrap().1.group_scans;
+        let bytes = std::fs::read(&path).unwrap();
+        assert!(Blend::parse(&bytes).unwrap().ids("MA").all(|id| id.id_name() != "Spare"));
+
+        h.engine.set_json(spare, "use_fake_user", json!(true)).unwrap();
+        h.ok("session.save", json!({"path": path}));
+        assert_eq!(h.state.save_plan.graph.as_ref().unwrap().1.group_scans, scans + 1);
+        let bytes = std::fs::read(&path).unwrap();
+        assert!(Blend::parse(&bytes).unwrap().ids("MA").any(|id| id.id_name() == "Spare"));
+        let file = h.engine.document();
+        let mut rebuilt = Vec::new();
+        unused::write_plan(file, |_| 0).write(file, &mut rebuilt).unwrap();
+        assert_eq!(bytes, rebuilt);
     }
 
     #[test]
@@ -882,7 +972,22 @@ mod tests {
                 let before = std::fs::read(&path).unwrap();
                 h.ok("session.open", json!({"path": path}));
                 h.ok("session.save", json!({"path": path, "copy": true, "compress": override_}));
-                assert!(std::fs::read(&path).unwrap() == before, "copy changed the linked file");
+                let after = std::fs::read(&path).unwrap();
+                if after != before {
+                    let (a, b) = (Blend::parse(&before).unwrap(), Blend::parse(&after).unwrap());
+                    let first_difference = a.blocks().iter().zip(b.blocks()).find_map(|(a_block, b_block)| {
+                        if (a_block.code, a_block.old) != (b_block.code, b_block.old) {
+                            Some((a_block.code, a_block.old, b_block.code, b_block.old, None))
+                        } else if a.payload(a_block) != b.payload(b_block) {
+                            let offset = a.payload(a_block).iter().zip(b.payload(b_block))
+                                .position(|(a, b)| a != b);
+                            Some((a_block.code, a_block.old, b_block.code, b_block.old, offset))
+                        } else {
+                            None
+                        }
+                    });
+                    panic!("copy changed the linked file (override: {override_}, bytes: {} -> {}, first changed block: {first_difference:?})", before.len(), after.len());
+                }
             }
         }
     }
@@ -992,7 +1097,10 @@ mod tests {
 
         // Save-As to a sibling/nested directory must remap //tex/albedo.png -> //../../proj/tex/albedo.png
         let moved = h.path("exports/v2/scene_moved.blend");
+        let eval_cache = h.engine.eval_cache_stats();
         h.ok("session.save", json!({"path": moved}));
+        assert_eq!(h.engine.eval_cache_stats(), eval_cache);
+        assert_eq!(h.engine.image_filepath(img).unwrap(), "//../../proj/tex/albedo.png");
 
         let reopened = NativeEngine::open(&moved).unwrap();
         let reopened_img = reopened.find(Kind::Image, "Albedo").unwrap();

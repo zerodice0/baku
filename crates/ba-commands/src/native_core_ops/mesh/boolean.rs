@@ -1120,7 +1120,7 @@ mod tests {
         let a = author::object_handle(&h.engine, "A").unwrap();
         let mesh = author::mesh_handle(&h.engine, "A").unwrap();
         let read = h.engine.mesh_read(mesh).unwrap();
-        assert!(read.weights.iter().all(Vec::is_empty), "{:?}", read.weights);
+        assert!(!read.weights.has_entries(), "{:?}", read.weights);
         assert!(h.engine.mesh_vertex_group_names(a).unwrap().is_empty());
         // The mesh is still the object's own, under its name and with its properties.
         assert_eq!(h.engine.get_json(mesh, "name").unwrap(), name);

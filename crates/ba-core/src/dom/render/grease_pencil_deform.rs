@@ -151,7 +151,7 @@ impl<'a> PoseCache<'a> {
             }
         }
         let weights = rig
-            .bind_point_weights(pre, &names, &weights, &positions)
+            .bind_point_weights(pre, &names, &weights.into(), &positions)
             .ok()?;
         let engine = Engine::cpu();
         let mesh = Mesh::new(

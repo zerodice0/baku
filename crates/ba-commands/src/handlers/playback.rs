@@ -131,9 +131,9 @@ fn scalar<const N: usize>(bytes: &[u8], at: usize) -> Result<[u8; N]> {
         .map_err(|_| "truncated vertex weights".to_owned())
 }
 
-fn legacy_weights(data: BlendValue<'_>, count: usize) -> Result<Vec<Vec<(u32, f32)>>> {
+fn legacy_weights(data: BlendValue<'_>, count: usize) -> Result<ba_blend::mesh::DeformWeights> {
     let Some(bytes) = data.data("dvert") else {
-        return Ok(vec![Vec::new(); count]);
+        return Ok(ba_blend::mesh::DeformWeights::empty_rows(count));
     };
     let header = data.header();
     let endian = header.endian;
@@ -150,8 +150,7 @@ fn legacy_weights(data: BlendValue<'_>, count: usize) -> Result<Vec<Vec<(u32, f3
             _ => Err("invalid pointer size".into()),
         }
     };
-    let mut weights = Vec::with_capacity(count);
-    for vertex in 0..count {
+    ba_blend::mesh::DeformWeights::try_from_rows(count, 0, |vertex, entries| {
         let base = vertex.checked_mul(stride).ok_or("mesh weight offset")?;
         let dw = read_pointer(base)?;
         let totweight = endian.u32(scalar::<4>(bytes, base + pointer)?) as i32;
@@ -160,8 +159,7 @@ fn legacy_weights(data: BlendValue<'_>, count: usize) -> Result<Vec<Vec<(u32, f3
         }
         let totweight = usize::try_from(totweight).map_err(|_| "vertex weight count")?;
         if totweight == 0 {
-            weights.push(Vec::new());
-            continue;
+            return Ok(());
         }
         if dw == 0 {
             return Err("missing vertex weights".into());
@@ -172,16 +170,14 @@ fn legacy_weights(data: BlendValue<'_>, count: usize) -> Result<Vec<Vec<(u32, f3
         if payload.len() < need {
             return Err("truncated vertex weights".into());
         }
-        let mut entries = Vec::with_capacity(totweight);
         for index in 0..totweight {
             let at = index.checked_mul(8).ok_or("vertex weight offset")?;
             let group = endian.u32(scalar::<4>(payload, at)?);
             let weight = endian.f32(scalar::<4>(payload, at + 4)?);
             entries.push((group, weight));
         }
-        weights.push(entries);
-    }
-    Ok(weights)
+        Ok(())
+    })
 }
 
 fn sample_poses(

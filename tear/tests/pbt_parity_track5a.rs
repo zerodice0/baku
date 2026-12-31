@@ -374,9 +374,9 @@ mod pc15 {
             let t = (k as f32 + 0.5) / 1024.;
             let thickness = 0.05 + 0.75 * t;
             let sheet = Mesh {
-                positions: vec![[1., 0., 0.], [2., 0., 0.], [2., 1., 0.], [1., 1., 0.]],
-                corner_verts: vec![0, 1, 2, 3],
-                face_offsets: vec![0, 4],
+                positions: vec![[1., 0., 0.], [2., 0., 0.], [2., 1., 0.], [1., 1., 0.]].into(),
+                corner_verts: vec![0, 1, 2, 3].into(),
+                face_offsets: vec![0, 4].into(),
                 uvs: vec![[0., 0.], [1., 0.], [1., 1.], [0., 1.]].into(),
                 ..Default::default()
             };

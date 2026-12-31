@@ -13,7 +13,8 @@ pub(super) fn edges(mesh: &mut Mesh) -> Result<()> {
         return Ok(());
     }
     ensure!(mesh.corner_edges.is_empty(), "incomplete corner edge domain");
-    reconstruct(mesh.positions.len(), &mesh.corner_verts, &mesh.face_offsets, &mut mesh.edges, &mut mesh.corner_edges)
+    reconstruct(mesh.positions.len(), &mesh.corner_verts, &mesh.face_offsets,
+        mesh.edges.make_mut(), mesh.corner_edges.make_mut())
 }
 
 /// Rebuild the edges of a mesh without loose edges as `mesh_calc_edges` does:
@@ -154,8 +155,8 @@ pub(super) fn cage_edges(mesh: &mut Mesh) -> Result<()> {
         return edges(mesh);
     }
     if let Some(plan) = cached_edge_columns(mesh) {
-        mesh.edges.clone_from(&plan.edges);
-        mesh.corner_edges.clone_from(&plan.corners);
+        mesh.edges = plan.edges.clone().into();
+        mesh.corner_edges = plan.corners.clone().into();
         Ok(())
     } else {
         edges(mesh)
@@ -168,8 +169,8 @@ pub(in crate::blend_bridge) fn cage_edge_columns(mesh: &Mesh) -> Arc<CageEdgeCol
         let mut corners = Vec::new();
         // As in `complete_cage`, expose the portion reconstructed before a
         // collapsed edge if the original polygon cage was malformed.
-        let _ = reconstruct(mesh.positions.len(), &mesh.corner_verts, &mesh.face_offsets, &mut edges, &mut corners);
-        Arc::new(CageEdgeColumns { edges, corners })
+        let _ = reconstruct(mesh.positions.len(), &mesh.corner_verts, &mesh.face_offsets, edges.make_mut(), &mut corners);
+        Arc::new(CageEdgeColumns { edges: edges.into_vec(), corners })
     })
 }
 
@@ -185,15 +186,15 @@ fn cached_edge_columns(mesh: &Mesh) -> Option<Arc<CageEdgeColumns>> {
         |key| key.corners == mesh.corner_verts && key.offsets == mesh.face_offsets
             && key.existing == mesh.edges,
         || EdgeKey {
-            corners: mesh.corner_verts.clone(),
-            offsets: mesh.face_offsets.clone(),
-            existing: mesh.edges.clone(),
+            corners: mesh.corner_verts.to_vec(),
+            offsets: mesh.face_offsets.to_vec(),
+            existing: mesh.edges.to_vec(),
         },
         || {
             let mut new_edges = mesh.edges.clone();
             let mut corner_edges = Vec::with_capacity(mesh.corner_verts.len());
             let result = reconstruct(
-                mesh.positions.len(), &mesh.corner_verts, &mesh.face_offsets, &mut new_edges, &mut corner_edges,
+                mesh.positions.len(), &mesh.corner_verts, &mesh.face_offsets, new_edges.make_mut(), &mut corner_edges,
             );
             if result.is_err() {
                 return (None, usize::MAX);
@@ -202,7 +203,7 @@ fn cached_edge_columns(mesh: &Mesh) -> Option<Arc<CageEdgeColumns>> {
                 + size_of_val(mesh.corner_verts.as_slice()) + size_of_val(mesh.face_offsets.as_slice())
                 + size_of_val(mesh.edges.as_slice()) + new_edges.capacity() * size_of::<[i32; 2]>()
                 + corner_edges.capacity() * size_of::<i32>();
-            (Some(Arc::new(CageEdgeColumns { edges: new_edges, corners: corner_edges })), bytes)
+            (Some(Arc::new(CageEdgeColumns { edges: new_edges.into_vec(), corners: corner_edges })), bytes)
         },
     )
 }
@@ -211,16 +212,16 @@ fn cached_edge_columns(mesh: &Mesh) -> Option<Arc<CageEdgeColumns>> {
 #[test]
 fn cage_edges_preserves_authored_edge_order_when_reusing_topology() -> Result<()> {
     let src = Mesh {
-        positions: vec![[0.; 3]; 6],
-        corner_verts: vec![0, 1, 2, 0, 2, 3],
-        face_offsets: vec![0, 3, 6],
-        edges: vec![[3, 2], [4, 5], [2, 0]],
+        positions: vec![[0.; 3]; 6].into(),
+        corner_verts: vec![0, 1, 2, 0, 2, 3].into(),
+        face_offsets: vec![0, 3, 6].into(),
+        edges: vec![[3, 2], [4, 5], [2, 0]].into(),
         ..Default::default()
     };
     for (input, expected) in [
         (src.edges.clone(), vec![3, 4, 2, 2, 0, 5]),
         (src.edges.clone(), vec![3, 4, 2, 2, 0, 5]),
-        (vec![[2, 0], [4, 5], [3, 2]], vec![3, 4, 0, 0, 2, 5]),
+        (vec![[2, 0], [4, 5], [3, 2]].into(), vec![3, 4, 0, 0, 2, 5]),
     ] {
         let mut cage = Mesh { edges: input.clone(), ..src.clone() };
         cage_edges(&mut cage)?;
@@ -389,7 +390,7 @@ pub(super) fn array_source(mesh: &Mesh, cage: &super::Cage, copies: usize) -> Op
             .map(|&i| i as i32)
             .collect(),
         corner_verts: cage.topology.indices.iter().map(|&i| i as i32).collect(),
-        edges,
+        edges: edges.into(),
         ..Default::default()
     })
 }
@@ -652,7 +653,7 @@ pub(super) fn corrective(
             // leave vertexCos unchanged when topology changed upstream.
             return Ok(());
         }
-        orig.positions
+        orig.positions.into_vec()
     } else {
         let bind_num = usize::try_from(raw.int("bind_coords_num")).unwrap_or(0);
         let Some(bytes) = raw.data("bind_coords") else {

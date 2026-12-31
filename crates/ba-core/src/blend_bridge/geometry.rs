@@ -659,7 +659,7 @@ pub fn smooth_by_angle(mesh: &mut ba_scene_graph::Mesh, degrees: f32) -> Result<
         "invalid smooth topology"
     );
     let mut m = BlendMesh {
-        positions: std::mem::take(&mut mesh.positions).into_vec(),
+        positions: std::mem::take(&mut mesh.positions).into_vec().into(),
         corner_verts: mesh.indices.iter().flatten().map(|&i| i as i32).collect(),
         face_offsets: (0..=mesh.indices.len()).map(|i| (3 * i) as i32).collect(),
         ..Default::default()
@@ -681,7 +681,7 @@ pub fn smooth_by_angle(mesh: &mut ba_scene_graph::Mesh, degrees: f32) -> Result<
         }
     }
     let normals = fan_normals(&m, &faces, None);
-    mesh.positions = m.positions.into();
+    mesh.positions = m.positions.shared_vec().map(Into::into).unwrap_or_default();
     mesh.normals = normals?.into();
     mesh.corner_normals = true;
     mesh.tri_flags.fill(1);
@@ -717,44 +717,19 @@ pub(super) fn face_normals(m: &BlendMesh, workers: usize) -> Vec<[f32; 3]> {
     result
 }
 
-/// Precomputed vertex->incident-face CSR adjacency and base triangulation for
-/// topology-preserving dynamic meshes (e.g. shape-key / deform-only animation).
-/// Every vertex's incident corners are stored in ascending polygon order so
-/// parallel angle-weighted vertex normal accumulation is bit-identical to
-/// sequential `compute_vertex_normals`.
-pub(super) struct DeformTopologyCache {
-    vertex_count: usize,
-    face_count: usize,
-    /// CSR offsets of length `vertex_count + 1`.
-    csr_offsets: Vec<u32>,
-    /// `(face_idx, prev_vert, next_vert)` per incident corner in ascending face order.
-    csr_entries: Vec<(u32, u32, u32)>,
-    /// Starting triangle index in `prev_indices` for each face (length `face_count + 1`).
-    /// Present only when every face has 3 or 4 corners and zero degenerate triangles were dropped.
-    face_tri_offsets: Option<Vec<u32>>,
-    /// Base triangulation indices from the cached snapshot.
-    prev_indices: ba_scene_graph::MeshArray<[u32; 3]>,
-    /// True when the mesh uses smooth vertex normals (no flat faces, no sharp edges,
-    /// no custom normals) so `normals` is one normal per vertex.
-    #[allow(dead_code)]
-    pub smooth_vertex_normals: bool,
+/// Incident corners in Blender polygon order, for exact per-vertex reductions.
+struct NormalIncidence {
+    offsets: Vec<u32>,
+    entries: Vec<(u32, u32, u32)>,
 }
 
-impl DeformTopologyCache {
-    pub(super) fn build(m: &BlendMesh, base_indices: ba_scene_graph::MeshArray<[u32; 3]>) -> Option<Self> {
+impl NormalIncidence {
+    fn build(m: &BlendMesh) -> Option<Self> {
         let vertex_count = m.positions.len();
         let face_count = m.face_count();
         if vertex_count == 0 || face_count == 0 || vertex_count > u32::MAX as usize {
             return None;
         }
-        // Only accelerate pure smooth vertex-normal meshes (no flat faces, no sharp edges, no custom normals).
-        let any_flat = (0..face_count).any(|f| !is_smooth(m, f));
-        let has_sharp_edges = m.sharp_edge.contains(&true);
-        let smooth_vertex_normals = !any_flat && !has_sharp_edges;
-        if !smooth_vertex_normals {
-            return None;
-        }
-        // Build exact-order CSR vertex->incident-face table.
         let mut counts = vec![0u32; vertex_count];
         for pair in m.face_offsets.windows(2) {
             let start = usize::try_from(pair[0]).ok()?;
@@ -774,7 +749,7 @@ impl DeformTopologyCache {
             total = total.checked_add(c)?;
         }
         csr_offsets.push(total);
-        let mut write_pos = csr_offsets[..vertex_count].to_vec();
+        counts.copy_from_slice(&csr_offsets[..vertex_count]);
         let mut csr_entries = vec![(0u32, 0u32, 0u32); total as usize];
         for (face, pair) in m.face_offsets.windows(2).enumerate() {
             let start = pair[0] as usize;
@@ -785,11 +760,59 @@ impl DeformTopologyCache {
                 let vi = v as usize;
                 let prev = verts[(i + len - 1) % len] as u32;
                 let next = verts[(i + 1) % len] as u32;
-                let pos = write_pos[vi] as usize;
-                write_pos[vi] += 1;
+                let pos = counts[vi] as usize;
+                counts[vi] += 1;
                 csr_entries[pos] = (face as u32, prev, next);
             }
         }
+        Some(Self { offsets: csr_offsets, entries: csr_entries })
+    }
+
+    fn rows(&self, v: usize) -> &[(u32, u32, u32)] {
+        &self.entries[self.offsets[v] as usize..self.offsets[v + 1] as usize]
+    }
+
+    fn lower(&self, positions: &[[f32; 3]], faces: &[[f32; 3]]) -> Vec<[f32; 3]> {
+        use rayon::prelude::*;
+        let normal = |(v, &p): (usize, &[f32; 3])| {
+            let corners = self.rows(v);
+            let mut sum = [0f32; 3];
+            for &(face, prev, next) in corners {
+                let a = normalize(sub(positions[prev as usize], p));
+                let b = normalize(sub(positions[next as usize], p));
+                let angle = corner_angle(dot(a, b));
+                for (s, n) in sum.iter_mut().zip(faces[face as usize]) {
+                    *s += n * angle;
+                }
+            }
+            let n = normalize(if corners.is_empty() { p } else { sum });
+            if dot(n, n) > 0. { n } else { [0., 0., 1.] }
+        };
+        if positions.len() >= 32_768 {
+            positions.par_iter().enumerate().map(normal).collect()
+        } else {
+            positions.iter().enumerate().map(normal).collect()
+        }
+    }
+}
+
+/// Precomputed incidence and base triangulation for topology-preserving deformation.
+pub(super) struct DeformTopologyCache {
+    vertex_count: usize,
+    face_count: usize,
+    incidence: NormalIncidence,
+    face_tri_offsets: Option<Vec<u32>>,
+    prev_indices: ba_scene_graph::MeshArray<[u32; 3]>,
+}
+
+impl DeformTopologyCache {
+    pub(super) fn build(m: &BlendMesh, base_indices: ba_scene_graph::MeshArray<[u32; 3]>) -> Option<Self> {
+        let vertex_count = m.positions.len();
+        let face_count = m.face_count();
+        if (0..face_count).any(|f| !is_smooth(m, f)) || m.sharp_edge.contains(&true) {
+            return None;
+        }
+        let incidence = NormalIncidence::build(m)?;
         // Check if every face is a triangle or quad with non-degenerate vertices so
         // per-face triangulation offsets are exact and 100% parallelizable.
         let mut tri_offsets = Vec::with_capacity(face_count + 1);
@@ -830,11 +853,9 @@ impl DeformTopologyCache {
         Some(Self {
             vertex_count,
             face_count,
-            csr_offsets,
-            csr_entries,
+            incidence,
             face_tri_offsets,
             prev_indices: base_indices,
-            smooth_vertex_normals,
         })
     }
 
@@ -850,7 +871,7 @@ impl DeformTopologyCache {
             return None;
         }
         let tri_offsets = self.face_tri_offsets.as_ref()?;
-        let incidents = |v: usize| &self.csr_entries[self.csr_offsets[v] as usize..self.csr_offsets[v+1] as usize];
+        let incidents = |v| self.incidence.rows(v);
         let corners = |f: u32| {
             let i = f as usize;
             &m.corner_verts[m.face_offsets[i] as usize..m.face_offsets[i+1] as usize]
@@ -1002,50 +1023,7 @@ impl DeformTopologyCache {
             return None;
         }
 
-        // 2) Parallel bit-exact angle-weighted vertex normals using CSR in ascending face order!
-        let mut v_normals = vec![[0.0f32; 3]; self.vertex_count];
-        let csr_offsets = self.csr_offsets.as_slice();
-        let csr_entries = self.csr_entries.as_slice();
-        let f_normals_ref = f_normals.as_slice();
-        let run_verts = |first_v: usize, out: &mut [[f32; 3]]| {
-            for (i, dst) in out.iter_mut().enumerate() {
-                let v = first_v + i;
-                let s = csr_offsets[v] as usize;
-                let e = csr_offsets[v + 1] as usize;
-                if s == e {
-                    let n = normalize(positions[v]);
-                    *dst = if dot(n, n) > 0. { n } else { [0., 0., 1.] };
-                    continue;
-                }
-                let p = positions[v];
-                let mut sum = [0.0f32; 3];
-                for &(face, prev_v, next_v) in &csr_entries[s..e] {
-                    let prev = positions[prev_v as usize];
-                    let next = positions[next_v as usize];
-                    let angle = corner_angle(dot(normalize(sub(prev, p)), normalize(sub(next, p))));
-                    let n = f_normals_ref[face as usize];
-                    sum[0] += n[0] * angle;
-                    sum[1] += n[1] * angle;
-                    sum[2] += n[2] * angle;
-                }
-                let n = normalize(sum);
-                *dst = if dot(n, n) > 0. { n } else { [0., 0., 1.] };
-            }
-        };
-        if workers <= 1 {
-            run_verts(0, &mut v_normals);
-        } else {
-            let chunk = self.vertex_count.div_ceil(workers);
-            std::thread::scope(|scope| {
-                let (first, rest) = v_normals.split_at_mut(chunk);
-                for (i, slice) in rest.chunks_mut(chunk).enumerate() {
-                    let first_v = (i + 1) * chunk;
-                    scope.spawn(move || run_verts(first_v, slice));
-                }
-                run_verts(0, first);
-            });
-        }
-        Some(v_normals)
+        Some(self.incidence.lower(positions, &f_normals))
     }
 }
 
@@ -1162,8 +1140,8 @@ pub(super) fn lower(m: &BlendMesh, slots: Vec<Id>) -> Result<SceneMesh> {
 
 /// Lower a mesh as if `uvs` were its render UV layer.
 pub(super) fn lower_with_uvs(m: &BlendMesh, uvs: &[[f32; 2]], slots: Vec<Id>) -> Result<SceneMesh> {
-    let mut output = lower_attributes(m, uvs, slots, Vec::new())?;
-    output.positions = m.positions.clone().into();
+    let mut output = lower_attributes(m, uvs, slots, Vec::new(), None)?;
+    output.positions = m.positions.shared_vec().map(Into::into).unwrap_or_default();
     Ok(output)
 }
 
@@ -1174,15 +1152,14 @@ pub(super) fn lower_owned(mut m: BlendMesh, slots: Vec<Id>) -> Result<SceneMesh>
 }
 
 pub(super) fn lower_moving_positions(m: &mut BlendMesh, slots: Vec<Id>) -> Result<SceneMesh> {
-    let owned_normals = std::mem::take(&mut m.normals);
-    let mut output = lower_attributes(m, &m.uvs, slots, owned_normals)?;
-    output.positions = std::mem::take(&mut m.positions).into();
+    let owned_normals = std::mem::take(&mut m.normals).into_vec();
+    let mut output = lower_attributes(m, &m.uvs, slots, owned_normals, None)?;
+    output.positions = m.positions.shared_vec().map(Into::into).unwrap_or_default();
+    m.positions.clear();
     Ok(output)
 }
 
-fn validate_mesh_columns(
-    m: &BlendMesh, uvs: &[[f32; 2]], slots: usize, bounded_positions: bool,
-) -> Result<(usize, bool, usize)> {
+fn validate_mesh_positions(m: &BlendMesh, bounded_positions: bool) -> Result<()> {
     if m.positions.len() > i32::MAX as usize {
         bail!("mesh too large");
     }
@@ -1193,7 +1170,13 @@ fn validate_mesh_columns(
     } {
         bail!("non-finite vertex position");
     }
+    Ok(())
+}
 
+fn validate_mesh_columns(
+    m: &BlendMesh, uvs: &[[f32; 2]], slots: usize, bounded_positions: bool,
+) -> Result<(usize, bool, usize)> {
+    validate_mesh_positions(m, bounded_positions)?;
     let mut triangles = 0;
     let face_count = if m.face_offsets.is_empty() {
         if !m.corner_verts.is_empty() {
@@ -1295,11 +1278,145 @@ fn joined<T: Copy + Send + Sync>(runs: &[TriangleRows], rows: impl Fn(&TriangleR
     output
 }
 
+#[derive(Default)]
+pub(super) struct TopologyCache {
+    entries: std::sync::Mutex<TopologyEntries>,
+}
+
+#[derive(Default)]
+struct TopologyEntries {
+    entries: HashMap<usize, std::sync::Arc<TopologyEntry>>,
+    bytes: usize,
+}
+
+struct TopologyEntry {
+    input: BlendMesh,
+    streams: SceneMesh,
+    vertices: usize,
+    slot_count: usize,
+    // (corner offset, triangle offset) for faces whose tessellation can move.
+    quads: Vec<(u32, u32)>,
+    incidence: std::sync::OnceLock<Option<NormalIncidence>>,
+    bytes: usize,
+}
+
+impl TopologyEntry {
+    fn matches(&self, m: &BlendMesh, slots: usize) -> bool {
+        m.positions.len() == self.vertices
+            && slots == self.slot_count
+            && m.corner_verts.shares_storage(&self.input.corner_verts)
+            && m.face_offsets.shares_storage(&self.input.face_offsets)
+            && m.material_indices.shares_storage(&self.input.material_indices)
+            && m.sharp_face.shares_storage(&self.input.sharp_face)
+            && std::sync::Arc::ptr_eq(&m.uvs, &self.input.uvs)
+    }
+
+    fn same_diagonals(&self, m: &BlendMesh) -> bool {
+        self.quads.iter().all(|&(corner, tri)| {
+            let vs = &m.corner_verts[corner as usize..][..4];
+            let flip = corner_tris::quad_flips(|i| m.positions[vs[i] as usize]);
+            // Distinct corners are guaranteed by full triangle count on admission.
+            self.streams.indices[tri as usize][2] == vs[if flip { 3 } else { 2 }] as u32
+        })
+    }
+
+    fn build(m: &BlendMesh, output: &SceneMesh, limit: usize) -> Option<Self> {
+        let (mut triangles, mut quad_count) = (0, 0);
+        for pair in m.face_offsets.windows(2) {
+            match pair[1] - pair[0] {
+                0 => (),
+                3 => triangles += 1,
+                4 => { triangles += 2; quad_count += 1; }
+                _ => return None,
+            }
+        }
+        if triangles != output.indices.len() { return None; }
+        let bytes = size_of_val(output.indices.as_slice()) + size_of_val(output.uv.as_slice())
+            + size_of_val(output.tri_material.as_slice()) + size_of_val(output.tri_flags.as_slice())
+            + size_of_val(m.corner_verts.as_slice()) + size_of_val(m.face_offsets.as_slice())
+            + size_of_val(m.material_indices.as_slice()) + size_of_val(m.sharp_face.as_slice())
+            + size_of_val(m.uvs.as_ref()) + quad_count * size_of::<(u32, u32)>()
+            // Reserve room for the ordered normal incidence if later needed.
+            + (m.positions.len() + 1) * size_of::<u32>()
+            + m.corner_verts.len() * size_of::<(u32, u32, u32)>();
+        if bytes > limit { return None; }
+        let mut quads = Vec::with_capacity(quad_count);
+        if quad_count != 0 {
+            let mut tri = 0;
+            for pair in m.face_offsets.windows(2) {
+                match pair[1] - pair[0] {
+                    3 => tri += 1,
+                    4 => { quads.push((pair[0] as u32, tri)); tri += 2; }
+                    _ => (),
+                }
+            }
+        }
+        Some(Self {
+            input: BlendMesh {
+                corner_verts: m.corner_verts.clone(),
+                face_offsets: m.face_offsets.clone(),
+                material_indices: m.material_indices.clone(),
+                sharp_face: m.sharp_face.clone(),
+                uvs: m.uvs.clone(),
+                ..Default::default()
+            },
+            streams: SceneMesh {
+                indices: output.indices.clone(),
+                uv: output.uv.clone(),
+                tri_material: output.tri_material.clone(),
+                tri_flags: output.tri_flags.clone(),
+                ..Default::default()
+            },
+            vertices: m.positions.len(),
+            slot_count: output.slots.len(),
+            quads,
+            incidence: Default::default(),
+            bytes,
+        })
+    }
+}
+
+impl TopologyCache {
+    pub(super) fn clear(&self) {
+        *self.entries.lock().unwrap_or_else(|e| e.into_inner()) = TopologyEntries::default();
+    }
+
+    pub(super) fn lower(&self, m: &BlendMesh, slots: Vec<Id>) -> Result<SceneMesh> {
+        const LIMIT: usize = super::eval::evaluated_geometry_cache::MAX_BYTES;
+        let key = m.corner_verts.as_ptr() as usize;
+        let large = m.corner_verts.len() >= FACE_RUN;
+        let cached = large.then(|| {
+            let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            entries.entries.get(&key).filter(|entry| entry.matches(m, slots.len())).cloned()
+        }).flatten();
+        let mut output = lower_attributes(m, &m.uvs, slots, Vec::new(), cached.as_deref())?;
+        if large && !output.corner_normals && cached.is_none() {
+            let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            let reclaimed = entries.entries.get(&key).map_or(0, |entry| entry.bytes);
+            let available = LIMIT - (entries.bytes - reclaimed);
+            if let Some(entry) = TopologyEntry::build(m, &output, available) {
+                entries.bytes = entries.bytes - reclaimed + entry.bytes;
+                entries.entries.insert(key, std::sync::Arc::new(entry));
+            }
+        }
+        output.positions = m.positions.shared_vec().map(Into::into).unwrap_or_default();
+        Ok(output)
+    }
+}
+
 fn lower_attributes(
     m: &BlendMesh, source_uvs: &[[f32; 2]], slots: Vec<Id>, mut owned_normals: Vec<[f32; 3]>,
+    cached: Option<&TopologyEntry>,
 ) -> Result<SceneMesh> {
     let validation = crate::dom::modal_phase("mesh-validate-columns");
-    let (face_count, has_uvs, triangle_capacity) = validate_mesh_columns(m, source_uvs, slots.len(), false)?;
+    let (face_count, has_uvs, triangle_capacity) = if let Some(entry) = cached {
+        // Immutable columns and equal vertex/slot counts prove the preceding
+        // topology/UV validation. Position values are the only unchecked input.
+        validate_mesh_positions(m, false)?;
+        (m.face_count(), !source_uvs.is_empty(), entry.streams.indices.len())
+    } else {
+        validate_mesh_columns(m, source_uvs, slots.len(), false)?
+    };
     drop(validation);
     let last_slot = slots.len().saturating_sub(1);
     let workers = if face_count >= 131_072 {
@@ -1389,17 +1506,61 @@ fn lower_attributes(
         // validation above for supplied vertex normals, but do not derive
         // any that the wire mesh will discard.
         Vec::new()
+    } else if let Some(incidence) = cached
+        .and_then(|entry| entry.incidence.get_or_init(|| NormalIncidence::build(m)).as_ref())
+    {
+        incidence.lower(&m.positions, faces())
     } else {
-        compute_vertex_normals(
-            &m.positions,
-            &m.corner_verts,
-            &m.face_offsets,
-            faces(),
-        )
+        compute_vertex_normals(&m.positions, &m.corner_verts, &m.face_offsets, faces())
     };
 
     drop(normals_phase);
     let _phase = crate::dom::modal_phase("mesh-triangulate-and-pack");
+    if !corner_normals {
+        if let Some(cached) = cached
+            && cached.same_diagonals(m)
+        {
+            return Ok(SceneMesh {
+                indices: cached.streams.indices.clone(),
+                uv: cached.streams.uv.clone(),
+                tri_material: cached.streams.tri_material.clone(),
+                tri_flags: cached.streams.tri_flags.clone(),
+                normals: vertex_normals.into(),
+                slots,
+                ..Default::default()
+            });
+        }
+        // A dense triangle list is already in wire order. Write final
+        // streams in disjoint indexed ranges instead of joining run buffers.
+        if face_count >= 2 * FACE_RUN && triangle_capacity == face_count
+            && m.corner_verts.len() == 3 * face_count
+            && m.face_offsets.windows(2).all(|w| w[1] - w[0] == 3)
+        {
+            use rayon::prelude::*;
+            let triangles = m.corner_verts.as_chunks::<3>().0;
+            if triangles.par_iter().all(|&[a, b, c]| a != b && b != c && a != c) {
+                let (indices, (tri_material, tri_flags)) = rayon::join(
+                    || triangles.par_iter().map(|triangle| triangle.map(|v| v as u32)).collect::<Vec<_>>(),
+                    || rayon::join(
+                        || (0..face_count).into_par_iter().map(|f| {
+                            (m.material_indices.get(f).copied().unwrap_or(0).max(0) as usize)
+                                .min(last_slot) as u32
+                        }).collect::<Vec<_>>(),
+                        || (0..face_count).into_par_iter().map(|f| u8::from(is_smooth(m, f))).collect::<Vec<_>>(),
+                    ),
+                );
+                return Ok(SceneMesh {
+                    indices: indices.into(),
+                    normals: vertex_normals.into(),
+                    uv: source_uvs.to_vec().into(),
+                    tri_material: tri_material.into(),
+                    tri_flags: tri_flags.into(),
+                    slots,
+                    ..Default::default()
+                });
+            }
+        }
+    }
     let flat_normals = (any_flat && custom_corner.is_none() && custom_face.is_none()
         && custom_point.is_none()).then(|| faces().as_slice());
     let pack = |range: std::ops::Range<usize>, capacity: usize, exact: bool| -> Result<TriangleRows> {
@@ -2031,17 +2192,53 @@ mod tests {
     fn quad_mesh() -> BlendMesh {
         BlendMesh {
             name: "Quad".into(),
-            positions: vec![[0., 0., 0.], [1., 0., 0.], [1., 1., 0.], [0., 1., 0.]],
-            edges: vec![[0, 1], [1, 2], [2, 3], [3, 0]],
-            corner_verts: vec![0, 1, 2, 3],
-            corner_edges: vec![0, 1, 2, 3],
-            face_offsets: vec![0, 4],
+            positions: vec![[0., 0., 0.], [1., 0., 0.], [1., 1., 0.], [0., 1., 0.]].into(),
+            edges: vec![[0, 1], [1, 2], [2, 3], [3, 0]].into(),
+            corner_verts: vec![0, 1, 2, 3].into(),
+            corner_edges: vec![0, 1, 2, 3].into(),
+            face_offsets: vec![0, 4].into(),
             uvs: vec![[0., 0.], [1., 0.], [1., 1.], [0., 1.]].into(),
-            material_indices: vec![1],
-            sharp_face: vec![false],
-            normals: vec![[0., 0., 1.]; 4],
+            material_indices: vec![1].into(),
+            sharp_face: vec![false].into(),
+            normals: vec![[0., 0., 1.]; 4].into(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn topology_cache_reuses_validated_streams_until_quad_diagonal_flips() {
+        let mut m = quad_mesh();
+        let triangles = FACE_RUN / 3;
+        m.corner_verts.extend((0..triangles).flat_map(|_| [0, 2, 3]));
+        m.face_offsets.extend((1..=triangles).map(|i| (4 + 3 * i) as i32));
+        m.material_indices.clear();
+        m.sharp_face.clear();
+        m.normals.clear();
+        m.uvs = vec![[0.5, 0.5]; m.corner_verts.len()].into();
+        let cache = TopologyCache::default();
+        let slots = || vec![id(1), id(2)];
+        let base = cache.lower(&m, slots()).unwrap();
+        let check = |mesh: &BlendMesh| {
+            let reused = cache.lower(mesh, slots()).unwrap();
+            let full = lower(mesh, slots()).unwrap();
+            assert_eq!(reused.normals.iter().map(|n| n.map(f32::to_bits)).collect::<Vec<_>>(),
+                full.normals.iter().map(|n| n.map(f32::to_bits)).collect::<Vec<_>>());
+            let mut slabs = ba_scene_graph::Resources::default();
+            let expected = slabs.stage_mesh(id(3), full).unwrap();
+            assert_eq!(slabs.stage_mesh(id(4), reused.clone()).unwrap(), expected);
+            reused
+        };
+        m.positions[2][2] = 0.25;
+        let deformed = check(&m);
+        assert!(deformed.indices.is_shared_with(&base.indices));
+        assert!(deformed.uv.is_shared_with(&base.uv));
+        assert!(deformed.tri_material.is_shared_with(&base.tri_material));
+        assert!(deformed.tri_flags.is_shared_with(&base.tri_flags));
+        m.positions[1] = [0.25, 0.75, 0.0];
+        m.positions[2][2] = 0.0;
+        let flipped = check(&m);
+        assert_eq!(&flipped.indices[..2], &[[0, 1, 3], [1, 2, 3]]);
+        assert!(!flipped.indices.is_shared_with(&base.indices));
     }
 
     #[test]
@@ -2049,7 +2246,7 @@ mod tests {
         let m = quad_mesh();
         let slots = vec![id(1), id(2)];
         let out = lower(&m, slots.clone()).unwrap();
-        assert_eq!(out.positions, m.positions);
+        assert_eq!(out.positions.as_slice(), m.positions.as_slice());
         assert_eq!(out.indices, vec![[0, 1, 2], [0, 2, 3]]);
         assert_eq!(
             out.uv,
@@ -2058,7 +2255,7 @@ mod tests {
         assert_eq!(out.tri_material, vec![1, 1]);
         assert_eq!(out.tri_flags, vec![1, 1]);
         assert!(!out.corner_normals);
-        assert_eq!(out.normals, m.normals);
+        assert_eq!(out.normals.as_slice(), m.normals.as_slice());
         assert_eq!(out.slots, slots);
         assert!(out.attrs.is_empty());
         assert_eq!(out.author_topology, NULL);
@@ -2074,12 +2271,12 @@ mod tests {
                 [1., 1., 0.],
                 [0., 1., 0.],
                 [0., 0., 1.],
-            ],
-            corner_verts: vec![0, 1, 2, 3, 0, 1, 4],
-            face_offsets: vec![0, 4, 7],
-            sharp_face: vec![false, true],
-            normals: vec![[0., 0., 1.]; 5],
-            material_indices: vec![0, 0],
+            ].into(),
+            corner_verts: vec![0, 1, 2, 3, 0, 1, 4].into(),
+            face_offsets: vec![0, 4, 7].into(),
+            sharp_face: vec![false, true].into(),
+            normals: vec![[0., 0., 1.]; 5].into(),
+            material_indices: vec![0, 0].into(),
             ..Default::default()
         };
         let out = lower(&m, vec![id(1)]).unwrap();
@@ -2103,10 +2300,10 @@ mod tests {
     fn moving_a_flat_vertex_updates_only_its_polygon_normals() {
         let mut m = BlendMesh {
             positions: vec![[0., 0., 0.], [1., 0., 0.], [0., 1., 0.],
-                            [2., 0., 0.], [3., 0., 0.], [2., 1., 0.]],
-            corner_verts: vec![0, 1, 2, 3, 4, 5],
-            face_offsets: vec![0, 3, 6],
-            sharp_face: vec![true, true],
+                            [2., 0., 0.], [3., 0., 0.], [2., 1., 0.]].into(),
+            corner_verts: vec![0, 1, 2, 3, 4, 5].into(),
+            face_offsets: vec![0, 3, 6].into(),
+            sharp_face: vec![true, true].into(),
             ..Default::default()
         };
         let previous = lower(&m, vec![id(1)]).unwrap();
@@ -2138,9 +2335,9 @@ mod tests {
     #[test]
     fn lower_defaults_missing_uv_material_and_normals() {
         let m = BlendMesh {
-            positions: vec![[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]],
-            corner_verts: vec![0, 1, 2],
-            face_offsets: vec![0, 3],
+            positions: vec![[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]].into(),
+            corner_verts: vec![0, 1, 2].into(),
+            face_offsets: vec![0, 3].into(),
             ..Default::default()
         };
         let out = lower(&m, vec![id(5)]).unwrap();
@@ -2182,11 +2379,11 @@ mod tests {
     #[test]
     fn lower_decodes_encoded_corner_normals() {
         let m = BlendMesh {
-            positions: vec![[0., 0., 0.], [1., 0., 0.], [1., 1., 0.], [0., 1., 0.]],
-            edges: vec![[0, 1], [1, 2], [2, 0], [2, 3], [3, 0]],
-            corner_verts: vec![0, 1, 2, 0, 2, 3],
-            corner_edges: vec![0, 1, 2, 2, 3, 4],
-            face_offsets: vec![0, 3, 6],
+            positions: vec![[0., 0., 0.], [1., 0., 0.], [1., 1., 0.], [0., 1., 0.]].into(),
+            edges: vec![[0, 1], [1, 2], [2, 0], [2, 3], [3, 0]].into(),
+            corner_verts: vec![0, 1, 2, 0, 2, 3].into(),
+            corner_edges: vec![0, 1, 2, 2, 3, 4].into(),
+            face_offsets: vec![0, 3, 6].into(),
             custom_normals: Some(CustomNormals::Encoded(
                 MeshDomain::Corner,
                 vec![
@@ -2214,16 +2411,16 @@ mod tests {
         m.custom_normals = Some(CustomNormals::Encoded(MeshDomain::Corner, vec![[0, 0]; 4]));
         let out = lower(&m, vec![id(1), id(2)]).unwrap();
         assert!(!out.corner_normals);
-        assert_eq!(out.normals, m.normals);
+        assert_eq!(out.normals.as_slice(), m.normals.as_slice());
     }
 
     #[test]
     fn lower_uses_custom_corner_normals() {
         let m = BlendMesh {
-            positions: vec![[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]],
-            corner_verts: vec![0, 1, 2],
-            face_offsets: vec![0, 3],
-            normals: vec![[0., 0., 1.]; 3],
+            positions: vec![[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]].into(),
+            corner_verts: vec![0, 1, 2].into(),
+            face_offsets: vec![0, 3].into(),
+            normals: vec![[0., 0., 1.]; 3].into(),
             custom_normals: Some(CustomNormals::Float(
                 MeshDomain::Corner,
                 vec![[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]],
@@ -2238,19 +2435,19 @@ mod tests {
     #[test]
     fn sharp_edge_separates_smooth_fans_and_free_normals_override_flat_faces() {
         let mut mesh = BlendMesh {
-            positions: vec![[0., 0., 0.], [1., 0., 0.], [0., 1., 0.], [0., 0., 1.]],
-            edges: vec![[0, 1], [1, 2], [2, 0], [0, 3], [3, 1]],
-            corner_verts: vec![0, 1, 2, 1, 0, 3],
-            corner_edges: vec![0, 1, 2, 0, 3, 4],
-            face_offsets: vec![0, 3, 6],
-            sharp_edge: vec![true, false, false, false, false],
-            normals: vec![[1., 0., 0.]; 4],
+            positions: vec![[0., 0., 0.], [1., 0., 0.], [0., 1., 0.], [0., 0., 1.]].into(),
+            edges: vec![[0, 1], [1, 2], [2, 0], [0, 3], [3, 1]].into(),
+            corner_verts: vec![0, 1, 2, 1, 0, 3].into(),
+            corner_edges: vec![0, 1, 2, 0, 3, 4].into(),
+            face_offsets: vec![0, 3, 6].into(),
+            sharp_edge: vec![true, false, false, false, false].into(),
+            normals: vec![[1., 0., 0.]; 4].into(),
             ..Default::default()
         };
         let split = lower(&mesh, vec![id(1)]).unwrap();
         assert_eq!(split.normals[0], [0., 0., 1.]);
         assert_eq!(split.normals[4], [0., 1., 0.]);
-        mesh.sharp_face = vec![true, true];
+        mesh.sharp_face = vec![true, true].into();
         mesh.custom_normals = Some(CustomNormals::Float(
             MeshDomain::Point,
             vec![[-1., 0., 0.]; 4],
@@ -2284,7 +2481,7 @@ mod tests {
         assert!(lower(&m, vec![id(1), id(2)]).is_err());
 
         let mut m = quad_mesh();
-        m.corner_verts = vec![0, 0, 2, 3];
+        m.corner_verts = vec![0, 0, 2, 3].into();
         let degenerate = lower(&m, vec![id(1), id(2)]).unwrap();
         assert!(
             degenerate

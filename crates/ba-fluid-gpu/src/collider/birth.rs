@@ -5,6 +5,7 @@
 //! triangles. For closed solids it also tests whether the point is inside
 //! using a winding number.
 
+#[cfg(test)]
 use std::f64::consts::PI;
 use std::sync::{Mutex, OnceLock};
 
@@ -12,7 +13,7 @@ use glam::{DVec3, Vec3};
 
 use super::{
     ColliderPose, ColliderShape, DeformingBvh, DeformingMeshData, Node, SDF_FAR, TriangleMeshData,
-    closest_point_on_triangle, cross, len, len_sq, mesh_bvh, solid_angle, sub,
+    closest_point_on_triangle, cross, len, len_sq, mesh_bvh, mesh_rim, solid_angle, sub,
 };
 
 #[derive(Debug)]
@@ -133,6 +134,7 @@ impl Clearance {
 }
 
 /// A rim edge joined to the apex. A negative weight turns the triangle around.
+#[cfg(test)]
 #[derive(Debug)]
 struct Cap {
     corners: [DVec3; 3],
@@ -144,7 +146,8 @@ struct MeshClearance {
     nodes: Vec<Node>,
     /// The triangle of each node.
     corners: Vec<[[f32; 3]; 3]>,
-    /// `None` for a rim so long that the sum over every triangle is cheaper.
+    /// Open meshes only use winding in tests. `None` is a rim too long to cap.
+    #[cfg(test)]
     cap: Option<Vec<Cap>>,
     /// Largest coordinate, for the rounding of a closest point.
     reach: f32,
@@ -176,11 +179,23 @@ impl MeshClearance {
         let (lo, hi) = nodes
             .first()
             .map_or((Vec3::ZERO, Vec3::ZERO), |root| (root.lo, root.hi));
-        let open = super::deforming::mesh_is_open(&triangles);
-        let cap = (!open).then(|| cap(vertices, &triangles, (0.5 * (lo + hi)).as_dvec3()));
+        let rim = mesh_rim(vertices, &triangles);
+        let open = !rim.is_empty();
         Self {
-            // A cap triangle costs about four solid angles in single precision.
-            cap: cap.filter(|cap| 4 * cap.len() <= corners.len()),
+            #[cfg(test)]
+            cap: (4 * rim.len() <= corners.len()).then(|| {
+                let apex = (0.5 * (lo + hi)).as_dvec3();
+                rim.into_iter()
+                    .map(|(i, j, weight)| Cap {
+                        corners: [
+                            Vec3::from(vertices[j as usize]).as_dvec3(),
+                            Vec3::from(vertices[i as usize]).as_dvec3(),
+                            apex,
+                        ],
+                        weight,
+                    })
+                    .collect()
+            }),
             reach: lo.abs().max(hi.abs()).max_element(),
             solid: corners.iter().any(|t| has_area(*t)),
             open,
@@ -258,7 +273,6 @@ impl MeshClearance {
             let q = q - origin;
             DVec3::new(sign * q[axis], sign * q[u], q[v])
         };
-        let cap = self.cap.as_ref()?;
         let mut crossings = 0;
         let mut i = 0;
         while let Some(node) = self.nodes.get(i) {
@@ -273,22 +287,27 @@ impl MeshClearance {
             }
             i += 1;
         }
-        let mut angle = 0.0;
-        for cap in cap {
-            crossings += cap.weight * crossing(cap.corners.map(turn))?;
-            let [a, b, c] = cap.corners.map(|q| q - origin);
-            let numer = a.dot(b.cross(c));
-            let (la, lb, lc) = (a.length(), b.length(), c.length());
-            let denom = la * lb * lc + a.dot(b) * lc + b.dot(c) * la + c.dot(a) * lb;
-            // On the cap the angle is the mean of its two sides, and the
-            // nudged ray starts on one of them.
-            let noise = 1.0e-12 * la * lb * lc;
-            if numer.abs() <= noise && denom <= noise {
-                return None;
+        #[cfg(test)]
+        {
+            let mut angle = 0.0;
+            for cap in self.cap.as_ref()? {
+                crossings += cap.weight * crossing(cap.corners.map(turn))?;
+                let [a, b, c] = cap.corners.map(|q| q - origin);
+                let numer = a.dot(b.cross(c));
+                let (la, lb, lc) = (a.length(), b.length(), c.length());
+                let denom = la * lb * lc + a.dot(b) * lc + b.dot(c) * la + c.dot(a) * lb;
+                // On the cap the angle is the mean of its two sides, and the
+                // nudged ray starts on one of them.
+                let noise = 1.0e-12 * la * lb * lc;
+                if numer.abs() <= noise && denom <= noise {
+                    return None;
+                }
+                angle += f64::from(cap.weight) * 2.0 * numer.atan2(denom);
             }
-            angle += f64::from(cap.weight) * 2.0 * numer.atan2(denom);
+            Some(f64::from(crossings) - angle / (4.0 * PI))
         }
-        Some(f64::from(crossings) - angle / (4.0 * PI))
+        #[cfg(not(test))]
+        Some(f64::from(crossings))
     }
 
     /// The solid angle of every triangle, as `mesh_sdf_point` sums it.
@@ -302,40 +321,6 @@ impl MeshClearance {
             .sum();
         f64::from(sum / (4.0 * std::f32::consts::PI))
     }
-}
-
-/// The boundary of the mesh as a chain, closed towards `apex`. Seams repeat a
-/// vertex, so an edge is known by its two positions. A degenerate triangle
-/// stays in the chain: without it, its neighbours would gain a rim.
-fn cap(vertices: &[[f32; 3]], triangles: &[[u32; 3]], apex: DVec3) -> Vec<Cap> {
-    let mut first = std::collections::HashMap::new();
-    let welded: Vec<u32> = vertices
-        .iter()
-        .zip(0u32..)
-        .map(|(v, i)| *first.entry(v.map(|x| (x + 0.0).to_bits())).or_insert(i))
-        .collect();
-    let mut edges: Vec<(u32, u32, i32)> = triangles
-        .iter()
-        .flat_map(|t| {
-            let [a, b, c] = t.map(|i| welded[i as usize]);
-            [(a, b), (b, c), (c, a)]
-        })
-        .filter(|(i, j)| i != j)
-        .map(|(i, j)| if i < j { (i, j, 1) } else { (j, i, -1) })
-        .collect();
-    edges.sort_unstable();
-    let point = |i: u32| Vec3::from(vertices[i as usize]).as_dvec3();
-    edges
-        .chunk_by(|a, b| (a.0, a.1) == (b.0, b.1))
-        .filter_map(|run| {
-            let weight: i32 = run.iter().map(|e| e.2).sum();
-            let (i, j, _) = run[0];
-            (weight != 0).then(|| Cap {
-                corners: [point(j), point(i), apex],
-                weight,
-            })
-        })
-        .collect()
 }
 
 /// `a * d - b * c` with the right sign (Kahan): the error of one product is
@@ -393,9 +378,10 @@ mod tests {
 
     const SKIN: f32 = 0.015;
 
-    /// The test this module replaces.
-    fn reference(mesh: &TriangleMeshData, p: Vec3, skin: f32) -> bool {
-        mesh_sdf_point(mesh, p.to_array()).1 >= skin
+    /// Brute-force distance, made unsigned for a two-sided sheet.
+    fn reference(mesh: &TriangleMeshData, p: Vec3, skin: f32, open: bool) -> bool {
+        let d = mesh_sdf_point(mesh, p.to_array()).1;
+        (if open { d.abs() } else { d }) >= skin
     }
 
     impl MeshClearance {
@@ -580,38 +566,32 @@ mod tests {
     }
 
     /// Agreement with the brute-force test on every point. Away from the
-    /// surface the winding number must also match the sum of solid angles;
-    /// only an open mesh has points where that sum is 1/2, and there the old
-    /// single-precision sum and this one may round to different sides.
-    fn agrees(mesh: &TriangleMeshData, points: &[Vec3]) -> Tally {
+    /// surface the winding number must also match the sum of solid angles,
+    /// even for an open mesh where it does not determine clearance.
+    fn agrees(mesh: &TriangleMeshData, points: &[Vec3], open: bool) -> Tally {
         mesh.validate().expect("valid mesh");
         let fast = MeshClearance::new(mesh);
-        let closed = fast.rim() == 0;
+        assert_eq!(fast.open, open);
         let capped = fast.cap.is_some();
         let mut tally = Tally {
             kept: 0,
             rejected: 0,
         };
         for &p in points {
-            let expected = reference(mesh, p, SKIN);
-            let exact = solid_angles(mesh, p);
+            let expected = reference(mesh, p, SKIN, open);
             let got = fast.clear(p, SKIN);
             if capped && !fast.within(p, SKIN) {
+                let exact = solid_angles(mesh, p);
                 let winding = fast.winding(p).expect("a point off the surface");
-                let tolerance = if closed { 0.0 } else { 1.0e-9 };
+                if !open {
+                    assert_eq!(winding, exact.round(), "closed mesh winding at {p}");
+                }
                 assert!(
-                    (winding - exact.round()).abs() <= tolerance || !closed,
-                    "closed mesh winding {winding} at {p}"
-                );
-                assert!(
-                    (winding - exact).abs() <= tolerance.max(1.0e-9),
+                    (winding - exact).abs() <= 1.0e-9,
                     "winding {winding} != {exact} at {p}"
                 );
             }
-            assert!(
-                got == expected || (!closed && (exact - 0.5).abs() < 1.0e-4),
-                "clear {got} != {expected} at {p} (winding {exact})"
-            );
+            assert_eq!(got, expected, "clearance at {p}");
             if got {
                 tally.kept += 1;
             } else {
@@ -626,7 +606,7 @@ mod tests {
         let mesh = vessel(96);
         let fast = MeshClearance::new(&mesh);
         assert!(fast.rim() == 0, "a lathed solid has no rim");
-        let tally = agrees(&mesh, &samples(&mesh, 3000, 1));
+        let tally = agrees(&mesh, &samples(&mesh, 3000, 1), false);
         assert!(tally.kept > 1000 && tally.rejected > 1000);
         // The cavity is inside the box of the vessel, and outside the vessel.
         assert!(fast.clear(Vec3::new(0.1, 0.2, 0.6), SKIN));
@@ -641,7 +621,7 @@ mod tests {
             *v = (turn * Vec3::from(*v) + Vec3::new(700.0, -1300.0, 250.0)).to_array();
         }
         assert!(MeshClearance::new(&far).rim() == 0);
-        let tally = agrees(&far, &samples(&far, 3000, 16));
+        let tally = agrees(&far, &samples(&far, 3000, 16), false);
         assert!(tally.kept > 1000 && tally.rejected > 1000);
     }
 
@@ -649,19 +629,19 @@ mod tests {
     fn overlapping_and_nested_shells_match_brute_force() {
         let outer = block([-1.0; 3], [1.0; 3]);
         let overlap = merged(&[outer.clone(), block([0.25, -0.5, -0.5], [1.75, 0.5, 0.5])]);
-        let tally = agrees(&overlap, &samples(&overlap, 4000, 2));
+        let tally = agrees(&overlap, &samples(&overlap, 4000, 2), false);
         assert!(tally.kept > 500 && tally.rejected > 2000);
 
         // Twice inside is still inside.
         let nested = merged(&[outer.clone(), block([-0.5; 3], [0.5; 3])]);
-        agrees(&nested, &samples(&nested, 4000, 3));
+        agrees(&nested, &samples(&nested, 4000, 3), false);
         let fast = MeshClearance::new(&nested);
         assert_eq!(fast.winding(Vec3::new(0.1, 0.2, 0.3)), Some(2.0));
         assert!(!fast.clear(Vec3::new(0.1, 0.2, 0.3), SKIN));
 
         // An inner shell that faces inward is a cavity.
         let hollow = merged(&[outer, flipped(block([-0.5; 3], [0.5; 3]))]);
-        agrees(&hollow, &samples(&hollow, 4000, 4));
+        agrees(&hollow, &samples(&hollow, 4000, 4), false);
         let fast = MeshClearance::new(&hollow);
         assert_eq!(fast.winding(Vec3::new(0.1, 0.2, 0.3)), Some(0.0));
         assert!(fast.clear(Vec3::new(0.1, 0.2, 0.3), SKIN));
@@ -669,7 +649,7 @@ mod tests {
 
         // Inside out, nothing is inside: only the skin rejects.
         let inverted = flipped(block([-1.0; 3], [1.0; 3]));
-        agrees(&inverted, &samples(&inverted, 2000, 5));
+        agrees(&inverted, &samples(&inverted, 2000, 5), false);
         assert!(MeshClearance::new(&inverted).clear(Vec3::ZERO, SKIN));
     }
 
@@ -678,19 +658,20 @@ mod tests {
         let mesh = unwelded(&vessel(48));
         let fast = MeshClearance::new(&mesh);
         assert!(fast.rim() == 0, "seams close by position");
-        let tally = agrees(&mesh, &samples(&mesh, 4000, 6));
+        let tally = agrees(&mesh, &samples(&mesh, 4000, 6), false);
         assert!(tally.kept > 1000 && tally.rejected > 1000);
 
-        // A sliver across a face, and a triangle folded onto an edge.
+        // A triangle folded onto an edge does not open the cube.
         let mut cube = block([-1.0; 3], [1.0; 3]);
-        cube.vertices.push([0.0, 0.0, 1.0]);
-        cube.triangles.extend([[0, 8, 0].map(|i| i + 4), [4, 6, 8]]);
-        cube.triangles.retain(|t| t[0] != t[2]);
-        cube.triangles.push([0, 1, 1].map(|i| i * 4));
-        cube.triangles.retain(|t| t[1] != t[2]);
         cube.vertices.push([-1.0, 0.0, -1.0]);
-        cube.triangles.push([0, 9, 2]);
-        agrees(&cube, &samples(&cube, 3000, 7));
+        cube.triangles.push([0, 8, 2]);
+        assert_eq!(MeshClearance::new(&cube).rim(), 0);
+
+        // The superimposed sliver has nonzero area and introduces a real rim.
+        // Winding still matches the brute-force sum; clearance is two-sided.
+        cube.vertices.push([0.0, 0.0, 1.0]);
+        cube.triangles.push([4, 6, 9]);
+        agrees(&cube, &samples(&cube, 3000, 7), true);
     }
 
     /// Rays along faces, along edges and through corners and diagonals: a
@@ -724,7 +705,7 @@ mod tests {
                             let winding = fast.winding_along(p, ray / 2, ray % 2 == 0);
                             assert_eq!(winding, Some(exact), "ray {ray} at {p}");
                         }
-                        assert_eq!(fast.clear(p, SKIN), reference(mesh, p, SKIN), "at {p}");
+                        assert_eq!(fast.clear(p, SKIN), reference(mesh, p, SKIN, false), "at {p}");
                         checked += 1;
                     }
                 }
@@ -738,20 +719,25 @@ mod tests {
         let cup = cup(64);
         let fast = MeshClearance::new(&cup);
         assert_eq!(fast.rim(), 64, "one cap triangle per rim edge");
-        let tally = agrees(&cup, &samples(&cup, 3000, 8));
+        let tally = agrees(&cup, &samples(&cup, 3000, 8), true);
         assert!(tally.kept > 1000 && tally.rejected > 1000);
-        // Deep in the cup is inside; above the rim is not.
-        assert!(!fast.clear(Vec3::new(0.1, 0.2, 0.3), SKIN));
-        assert!(fast.clear(Vec3::new(0.1, 0.2, 1.05), SKIN));
+        // Winding still distinguishes deep in the cup from above the rim,
+        // but both points clear the two-sided surface.
+        let inside = Vec3::new(0.1, 0.2, 0.3);
+        let above = Vec3::new(0.1, 0.2, 1.05);
+        assert!(fast.inside(inside));
+        assert!(!fast.inside(above));
+        assert!(fast.clear(inside, SKIN));
+        assert!(fast.clear(above, SKIN));
 
         // A solid with one face missing, and a vessel with a hole in its floor.
         let mut open = block([-1.0; 3], [1.0; 3]);
         open.triangles.truncate(10);
-        agrees(&open, &samples(&open, 3000, 9));
+        agrees(&open, &samples(&open, 3000, 9), true);
         let mut holed = vessel(48);
         holed.triangles.drain(0..7);
         assert!(MeshClearance::new(&holed).rim() > 0);
-        agrees(&holed, &samples(&holed, 4000, 10));
+        agrees(&holed, &samples(&holed, 4000, 10), true);
 
         // Lattice points on the cap itself fall back to the full sum.
         for mesh in [&cup, &open] {
@@ -761,9 +747,10 @@ mod tests {
                     for k in -6..=6 {
                         let p = Vec3::new(i as f32, j as f32, k as f32) * 0.25;
                         let exact = solid_angles(mesh, p);
-                        if (exact - 0.5).abs() > 1.0e-4 {
-                            assert_eq!(fast.clear(p, SKIN), reference(mesh, p, SKIN), "at {p}");
+                        if !fast.within(p, SKIN) && (exact - 0.5).abs() > 1.0e-4 {
+                            assert_eq!(fast.inside(p), exact > 0.5, "at {p}");
                         }
+                        assert_eq!(fast.clear(p, SKIN), reference(mesh, p, SKIN, true), "at {p}");
                     }
                 }
             }
@@ -776,7 +763,7 @@ mod tests {
             vertices: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
             triangles: vec![[0, 1, 2]],
         };
-        agrees(&triangle, &samples(&triangle, 2000, 11));
+        agrees(&triangle, &samples(&triangle, 2000, 11), true);
         let sheet = TriangleMeshData {
             vertices: vec![
                 [0.0, 0.0, 0.0],
@@ -786,7 +773,7 @@ mod tests {
             ],
             triangles: vec![[0, 1, 2], [0, 2, 3]],
         };
-        agrees(&sheet, &samples(&sheet, 2000, 12));
+        agrees(&sheet, &samples(&sheet, 2000, 12), true);
         let tetrahedron = TriangleMeshData {
             vertices: vec![
                 [0.0, 0.0, 0.0],
@@ -799,14 +786,14 @@ mod tests {
         // Mostly rim: these are summed triangle by triangle, as before.
         assert!(MeshClearance::new(&triangle).cap.is_none());
         assert!(MeshClearance::new(&sheet).cap.is_none());
-        let tally = agrees(&tetrahedron, &samples(&tetrahedron, 4000, 13));
+        let tally = agrees(&tetrahedron, &samples(&tetrahedron, 4000, 13), false);
         assert!(tally.kept > 1000 && tally.rejected > 1000);
         // A vessel a few voxels across: the skin is most of the cavity.
         let mut tiny = vessel(12);
         for v in &mut tiny.vertices {
             *v = v.map(|x| 0.05 * x);
         }
-        let tally = agrees(&tiny, &samples(&tiny, 4000, 14));
+        let tally = agrees(&tiny, &samples(&tiny, 4000, 14), false);
         assert!(tally.kept > 100 && tally.rejected > 1000);
     }
 
@@ -915,7 +902,7 @@ mod tests {
             assert!(batch.len() > 20_000);
             for particle in &batch {
                 let p = Vec3::from_slice(&particle.pos_mass[..3]);
-                let expected = reference(&mesh, p, skin);
+                let expected = reference(&mesh, p, skin, false);
                 assert_eq!(fast.clear(p, skin), expected, "at {p}");
                 if expected {
                     kept += 1;

@@ -517,14 +517,16 @@ impl Gpu {
     }
 
     fn update_meshes(&mut self, device: &w::Device, queue: &Upload<'_>, scene: &Arc<Scene>) {
-        if self.scene.as_ref().is_some_and(|s| Arc::ptr_eq(s, scene)) { return; }
-        let mut candidates = HashMap::new();
-        if let Some(old) = &self.scene {
-            candidates.extend(old.objects.iter().map(|object| (object.name.as_str(), object.mesh)));
-        }
+        // Camera, cursor and area packets can share the previous geometry.
+        if self.scene.as_ref().is_some_and(|old| old.same_geometry(scene)) { return; }
+        let mut candidates = None;
         for object in &scene.objects {
             if self.meshes.contains_key(&object.mesh) { continue; }
-            let old = candidates.get(object.name.as_str()).filter(|hash| !scene.meshes.contains_key(*hash)).and_then(|hash| self.meshes.remove(hash));
+            let old = candidates.get_or_insert_with(|| {
+                self.scene.iter().flat_map(|old| &old.objects)
+                    .map(|object| (object.name.as_str(), object.mesh)).collect::<HashMap<_, _>>()
+            }).get(object.name.as_str()).filter(|hash| !scene.meshes.contains_key(*hash))
+                .and_then(|hash| self.meshes.remove(hash));
             let mesh = &scene.meshes[&object.mesh];
             let usage = [w::BufferUsages::VERTEX | w::BufferUsages::STORAGE, w::BufferUsages::VERTEX,
                 w::BufferUsages::INDEX | w::BufferUsages::STORAGE, w::BufferUsages::STORAGE];
@@ -555,8 +557,12 @@ impl Gpu {
                     out
                 }
             });
-            let storage = device.create_bind_group(&w::BindGroupDescriptor { label: Some("Viewport mesh slabs"), layout: &self.slab_group,
-                entries: &[0, 2, 3].map(|i| w::BindGroupEntry { binding: match i { 0 => 0, 2 => 1, _ => 2 }, resource: columns[i].as_entire_binding() }) });
+            let storage = if let Some(old) = old.filter(|old| [0,2,3].into_iter().all(|i| old.columns[i] == columns[i])) {
+                old.storage
+            } else {
+                device.create_bind_group(&w::BindGroupDescriptor { label: Some("Viewport mesh slabs"), layout: &self.slab_group,
+                    entries: &[0, 2, 3].map(|i| w::BindGroupEntry { binding: match i { 0 => 0, 2 => 1, _ => 2 }, resource: columns[i].as_entire_binding() }) })
+            };
             self.meshes.insert(object.mesh, GpuMesh { source: mesh.clone(), columns, storage });
         }
         self.meshes.retain(|hash, _| scene.meshes.contains_key(hash));
@@ -590,8 +596,12 @@ impl GpuDetail {
                 out
             }
         });
-        let bindings = device.create_bind_group(&w::BindGroupDescriptor { label: Some("Viewport authored object"), layout: group,
-            entries: &std::array::from_fn::<_, 7, _>(|i| w::BindGroupEntry { binding: i as u32, resource: buffers[i].as_entire_binding() }) });
+        let bindings = if let Some(old) = previous.filter(|old| old.buffers == buffers) {
+            old.bindings.clone()
+        } else {
+            device.create_bind_group(&w::BindGroupDescriptor { label: Some("Viewport authored object"), layout: group,
+                entries: &std::array::from_fn::<_, 7, _>(|i| w::BindGroupEntry { binding: i as u32, resource: buffers[i].as_entire_binding() }) })
+        };
         let bounds = previous.filter(|old| old.hashes[0] == hashes[0]).map_or_else(|| {
             let mut bounds = [Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY)];
             for bytes in source[0].chunks_exact(12) {
@@ -875,7 +885,10 @@ impl bridge::CallbackTrait for Preview {
         if self.outline { view.flags[1] |= 16; }
         let overlays=[self.overlays,self.extras,self.xray,self.face_dots,self.bones];
         if self.overlays && !self.xray && self.view.flags[0]==1 { view.flags[1] |= 64; }
-        let same_scene=pane.scene.as_ref().is_some_and(|scene|Arc::ptr_eq(scene,&self.scene));
+        let transfer_id=self.scene.mode_transfer.map(|(transfer,_)|transfer.object);
+        let same_scene=pane.scene.as_ref().is_some_and(|old| old.same_geometry(&self.scene)
+            && old.select_mode==self.scene.select_mode
+            && old.mode_transfer.map(|(transfer,_)|transfer.object)==transfer_id);
         let same_draft=match (&pane.draft,&self.draft) {
             (Some(a),Some(b))=>Arc::ptr_eq(a,b),(None,None)=>true,_=>false,
         };
@@ -923,7 +936,6 @@ impl bridge::CallbackTrait for Preview {
         let mut ids=rebuild_rows.then(||Vec::with_capacity(self.scene.objects.len()+self.scene.details.len()));
         let mut batches=std::mem::take(&mut pane.batches);
         batches.clear();
-        let transfer_id=self.scene.mode_transfer.map(|(transfer,_)|transfer.object);
         let transfer_bit=|id|u32::from(transfer_id==Some(id))<<31;
         for (index, object) in self.scene.objects.iter().enumerate() {
             let selected = object.flags&SELECTED!=0;

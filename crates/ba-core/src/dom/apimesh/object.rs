@@ -1120,7 +1120,7 @@ impl NativeEngine {
                     * matrices[i];
             }
         }
-        Ok(Some((eval.positions,matrices)))
+        Ok(Some((eval.positions.into_vec(),matrices)))
     }
 
     pub fn api_to_curve(&self, h: Handle) -> Result<Option<Handle>> {
@@ -1415,6 +1415,7 @@ fn crazyspace_armature(
         }
         weights.push(vertex);
     }
+    let mut weights = weights.into();
     rig.split_armature_weights(points, &mut weights);
     let dq = (flags & 4 != 0).then(|| {
         palette
@@ -1423,7 +1424,7 @@ fn crazyspace_armature(
             .map(|(&deform, &rest)| decompose_dual(deform, rest))
             .collect::<Vec<_>>()
     });
-    for (i, ((point, matrix), weights)) in points.iter_mut().zip(matrices).zip(weights).enumerate()
+    for (i, ((point, matrix), weights)) in points.iter_mut().zip(matrices).zip(&weights).enumerate()
     {
         let sum: f32 = weights.iter().map(|&(_, w)| w).sum();
         let mask = mask.as_ref().map_or(1., |m| m.influence(i));
@@ -1434,7 +1435,7 @@ fn crazyspace_armature(
             } else {
                 let mut delta = Vec3::ZERO;
                 let mut m = Mat3::ZERO;
-                for (bone, w) in weights {
+                for &(bone, w) in weights {
                     let p = palette[bone as usize];
                     delta += (p.transform_point3(*point) - *point) * w;
                     m += Mat3::from_mat4(p) * w;

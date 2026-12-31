@@ -1305,6 +1305,7 @@ pub struct HostFunction {
     pub(crate) idempotent: bool,
     pub(crate) constructible: bool,
     pub(crate) takes_functions: bool,
+    pub(crate) reclaimable: bool,
     pub(crate) snapshot: Option<SnapshotHooks>,
     /// Whether its name is its own, even when empty; otherwise an unnamed function is named by where it is.
     pub(crate) own_name: bool,
@@ -1396,6 +1397,7 @@ impl HostFunction {
             idempotent: false,
             constructible: false,
             takes_functions: false,
+            reclaimable: false,
             snapshot: None,
             own_name: false,
             properties: Arc::new([]),
@@ -1444,6 +1446,14 @@ impl HostFunction {
         made.name = name.into();
         made.own_name = true;
         made
+    }
+
+    /// Let GC release a callback's captured resources when the returned JS
+    /// function becomes unreachable. Globals and snapshot-owned results keep
+    /// their normal lifetime.
+    pub fn collect_when_unreachable(mut self) -> Self {
+        self.reclaimable = true;
+        self
     }
 
     /// The name the program reads as the function's `name`; by default, the last part of where it is

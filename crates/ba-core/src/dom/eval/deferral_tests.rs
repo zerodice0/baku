@@ -15,9 +15,11 @@ fn isolated_subsurf_keeps_viewport_and_render_levels_distinct() -> Result<()> {
         } else {
             NativeEngine::from_bytes(&bytes)?
         };
-        assert_eq!(engine.doc.plain_mesh_validated, lazy);
+        assert_eq!(engine.has_deferred_eval(), lazy);
+        // File opening no longer scans every mesh to prove the plain-mesh basis.
+        assert!(!engine.doc.plain_mesh_validated);
         engine.depsgraph_update()?;
-        assert_eq!(engine.doc.plain_mesh_validated, lazy);
+        assert!(!engine.doc.plain_mesh_validated);
         let cube = engine.find(Kind::Object, "Cube")?;
         engine.defer_edit_no_flush(|engine| {
             let sub = engine.create_modifier(cube, "SUBSURF", "Subdivision")?;

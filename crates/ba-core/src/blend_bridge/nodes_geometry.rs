@@ -2170,11 +2170,11 @@ mod tests {
             ],
         );
         let source = BlendMesh {
-            positions: vec![[0.0, 0.0, 0.0], [1.0, 2.0, 3.0], [2.0, 0.0, 1.0]],
-            corner_verts: vec![0, 1, 2],
-            face_offsets: vec![0, 3],
-            material_indices: vec![0],
-            sharp_face: vec![false],
+            positions: vec![[0.0, 0.0, 0.0], [1.0, 2.0, 3.0], [2.0, 0.0, 1.0]].into(),
+            corner_verts: vec![0, 1, 2].into(),
+            face_offsets: vec![0, 3].into(),
+            material_indices: vec![0].into(),
+            sharp_face: vec![false].into(),
             ..BlendMesh::default()
         };
         let mesh = run(&t, &[0], &source).unwrap().unwrap();

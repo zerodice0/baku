@@ -6,7 +6,7 @@ use super::{
 };
 use std::{borrow::Cow, collections::HashSet};
 
-const BASE_FLAG: i64 = 726;
+pub(super) const BASE_FLAG: i64 = 726;
 const BASE_SELECTED: i64 = 1;
 const BASE_FLAG_FROM_COLLECTION: i64 = 214;
 const MAX_NAME: usize = 63;

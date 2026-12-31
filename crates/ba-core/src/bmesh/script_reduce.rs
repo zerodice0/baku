@@ -37,7 +37,7 @@ impl Mesh {
         let mut source=FlatMesh {
             positions:self.positions.iter().map(|p|p.to_array()).collect(),
             edges:self.edges.iter().map(|e|e.map(|v|v as i32)).collect(),
-            face_offsets:vec![0],..Default::default()
+            face_offsets:vec![0].into(),..Default::default()
         };
         let edge_lookup:std::collections::HashMap<_,_>=self.edges.iter().copied().enumerate().map(|(i,[a,b])|(key(a,b), i as i32)).collect();
         for f in &self.faces {

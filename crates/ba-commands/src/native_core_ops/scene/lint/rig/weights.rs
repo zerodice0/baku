@@ -228,7 +228,7 @@ pub(super) fn read(
 // One pass over the weights each vertex stores, as (group, weight) pairs.
 fn gather(
     names: Vec<String>,
-    stored: &[Vec<(u32, f32)>],
+    stored: &ba_blend::mesh::DeformWeights,
     n: usize,
     skin: &[Binding],
     arms: &mut BTreeMap<String, Armature>,
@@ -436,7 +436,7 @@ mod tests {
             // Outside the mask, so its missing weights are no defect.
             vec![(2, 0.5)],
             vec![(3, 1.)],
-        ];
+        ].into();
         let mut hits = vec![];
         let mut report = Report {
             frame: 1,

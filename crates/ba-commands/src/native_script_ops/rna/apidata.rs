@@ -295,6 +295,8 @@ struct GraphCopy {
     base: ba_blend::Blend<'static>,
     base_generation: u64,
     frame: (i32, u32),
+    polygon_batch: ba_core::dom::eval::PolygonReadBatch,
+    polygon_readers: Vec<NativeEngine>,
 }
 
 impl GraphCopy {
@@ -304,7 +306,7 @@ impl GraphCopy {
         let engine = Box::new(engine.apidata_evaluated_copy(layer, checkpoint)?);
         let base = engine.document().clone_shared();
         let base_generation = engine.doc_generation();
-        Ok(Self { engine, base, base_generation, frame })
+        Ok(Self { engine, base, base_generation, frame, polygon_batch: Default::default(), polygon_readers: Vec::new() })
     }
 
     fn has_private_edits(&self) -> bool {
@@ -366,6 +368,27 @@ impl ApiGraphs {
 
     pub(super) fn is_active(&self) -> bool {
         self.active.is_some()
+    }
+
+    pub(super) fn polygon_reader_id(&mut self, engine: &NativeEngine) -> Option<usize> {
+        let layer = self.active?.0;
+        let readers = &mut self.copies.get_mut(&layer)?.polygon_readers;
+        if readers.last().is_none_or(|reader| reader.doc_generation() != engine.doc_generation()) {
+            readers.push(engine.frozen_polygon_reader());
+        }
+        Some(readers.len() - 1)
+    }
+
+    pub(super) fn polygon_reader(
+        &mut self, frozen: Option<usize>,
+    ) -> (Option<&NativeEngine>, Option<(Handle, &mut ba_core::dom::eval::PolygonReadBatch)>) {
+        let Some((layer, _)) = self.active else { return (None, None); };
+        let Some(graph) = self.copies.get_mut(&layer) else { return (None, None); };
+        if let Some(i) = frozen {
+            (graph.polygon_readers.get(i), None)
+        } else {
+            (None, Some((layer, &mut graph.polygon_batch)))
+        }
     }
 
     pub(super) fn lattice_bounds_synced(&mut self, engine: &NativeEngine, object: Handle) -> Rna<bool> {
@@ -1325,6 +1348,31 @@ fn guarded_step(
     .unwrap_or_else(|| Err(not_serving("bpy RNA")))
 }
 
+pub(super) fn graph_contains<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'a>> {
+    step_vm(cx, |_, run| {
+        let layer = run.refs.record(vm_number(&args, 0)?)?;
+        let id = run.refs.record(vm_number(&args, 1)?)?;
+        Ok(Val::bool(run.apidata_graphs.contains(run.engine, layer, id)?))
+    })
+}
+
+pub(super) fn graph_enter<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'a>> {
+    step_vm(cx, |_, run| {
+        let layer = run.refs.record(vm_number(&args, 0)?)?;
+        run.apidata_graphs.enter(layer, run.engine, run.touched)?;
+        Ok(Val::undefined())
+    })
+}
+
+pub(super) fn graph_leave<'a>(cx: &mut HostCtx<'a>, _: Args<'a>) -> Result<Val<'a>, Val<'a>> {
+    step_vm(cx, |_, run| {
+        if let Some(touched) = run.apidata_graphs.leave(run.engine) {
+            run.touched = touched;
+        }
+        Ok(Val::undefined())
+    })
+}
+
 pub(super) fn call(args: Vec<HostValue>) -> Host {
     let op = text(&args, 0).map_err(|error| thrown(&error))?;
     let capability = file_capability(&op).or_else(|| {
@@ -1425,12 +1473,6 @@ pub(super) fn call(args: Vec<HostValue>) -> Host {
             return Ok(HostValue::from_json(&value));
         }
         match op.as_str() {
-            "graph_leave" => {
-                if let Some(touched) = run.apidata_graphs.leave(run.engine) {
-                    run.touched = touched;
-                }
-                return Ok(HostValue::Undefined);
-            }
             "temp_start" => {
                 let path = optional_text(&args, 1).unwrap_or_else(|| run.engine.file_path());
                 return Ok(HostValue::Number(run.apidata_mains.start(&path)? as f64));
@@ -2248,14 +2290,6 @@ pub(super) fn call(args: Vec<HostValue>) -> Host {
                     HostValue::Number(run.refs.intern(RnaRef::Record(id)))
                 }))
             }
-            "graph_contains" => {
-                let id = record_of(run, args.get(2))?;
-                HostValue::Bool(run.apidata_graphs.contains(run.engine, h, id)?)
-            }
-            "graph_enter" => {
-                run.apidata_graphs.enter(h, run.engine, run.touched)?;
-                HostValue::Undefined
-            }
             "graph_copy_id" => {
                 let layer = record_of(run, args.get(2))?;
                 let graph = run.apidata_graphs.copies.get(&layer)
@@ -2381,23 +2415,20 @@ pub(super) fn call(args: Vec<HostValue>) -> Host {
             }
             "graph_update" | "graph_ensure" => {
                 let tagged = !run.apidata_graphs.tags.is_empty();
-                let previous = run.apidata_graphs.snapshots.get(&h).map(|cp| cp.doc_generation());
+                let explicit = op == "graph_update";
+                run.engine.prepare_evaluated_view(tagged && !explicit)?;
+                let previous = run.apidata_graphs.snapshots.get(&h);
                 let revision = run.engine.doc_generation();
-                // The graph has already observed these validated rows even
-                // though nobody has requested a render snapshot for them.
-                let already_observed_rows = op == "graph_ensure" && !tagged
-                    && previous == Some(revision) && run.engine.can_defer_graph_render();
+                let time = (run.engine.frame(), run.engine.subframe().to_bits());
                 let rebuild = run.apidata_graphs.relations_dirty.remove(&h);
                 let keep_members = !rebuild && run.apidata_graphs.snapshots.get(&h)
                     .is_some_and(|checkpoint| run.engine.apidata_graph_relations_unchanged(checkpoint));
                 let changed = tagged || rebuild
-                    || previous.is_some_and(|rev| rev != revision)
-                    || (run.engine.has_deferred_eval() && !already_observed_rows);
+                    || previous.is_some_and(|cp| cp.doc_generation() != revision || cp.frame_time() != time);
                 if rebuild {
                     run.apidata_graphs.members.remove(&h);
                 }
                 use std::time::Instant;
-                let explicit = op == "graph_update" || tagged;
                 if !explicit && previous.is_some() && !changed {
                     return Ok(HostValue::Bool(false));
                 }
@@ -2412,19 +2443,20 @@ pub(super) fn call(args: Vec<HostValue>) -> Host {
                     timing.compositor_sockets = refresh_sockets(run.engine)?;
                 }
                 let start = Instant::now();
-                let deferred_rows = (!explicit && run.engine.can_defer_graph_render())
-                    || (!tagged && !run.engine.editor_geometry_timing_enabled()
-                        && (run.engine.update_local_position_viewport()
-                            || run.engine.update_local_modifier_viewport()));
-                if !deferred_rows {
-                    if run.engine.editor_geometry_timing_enabled() {
-                        run.engine.editor_profile_geometry()?;
-                    } else if explicit {
-                        run.engine.depsgraph_update()?;
-                    } else {
-                        run.engine.flush_deferred_eval()?;
-                    }
-                }
+                // Creating an evaluated view does not request any object's
+                // geometry. The checkpoint records the authored revision;
+                // evaluated ID access samples just the domain it reads.
+                let evaluated = if explicit && run.engine.editor_geometry_timing_enabled() {
+                    run.engine.editor_profile_geometry()?;
+                    true
+                } else if explicit && (tagged || !(run.engine.update_local_position_viewport()
+                    || run.engine.update_local_modifier_viewport()))
+                {
+                    run.engine.depsgraph_update()?;
+                    true
+                } else {
+                    false
+                };
                 timing.evaluate = start.elapsed();
                 if explicit {
                     timing.compositor_sockets = refresh_sockets(run.engine)?;
@@ -2444,7 +2476,7 @@ pub(super) fn call(args: Vec<HostValue>) -> Host {
                     timing.synchronize = start.elapsed();
                 }
                 run.apidata_graphs.timings.insert(h, timing);
-                if !deferred_rows {
+                if evaluated {
                     forward_evaluation_warnings(run);
                 }
                 if keep_members && let Some(members) = run.apidata_graphs.members.get_mut(&h) {

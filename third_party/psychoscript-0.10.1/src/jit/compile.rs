@@ -41,6 +41,9 @@ pub(super) fn isa() -> Option<OwnedTargetIsa> {
             ("use_colocated_libcalls", "false"),
             ("is_pic", "false"),
             ("opt_level", "speed"),
+            // This on-demand tier should not keep the backtracking allocator's
+            // scratch resident while scripts continue running.
+            ("regalloc_algorithm", "single_pass"),
             (
                 "enable_verifier",
                 if cfg!(debug_assertions) {

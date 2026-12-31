@@ -13,12 +13,11 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use ba_blend::{
     Blend, Value,
-    mesh::Mesh,
+    mesh::{DeformWeights, Mesh},
     rig::{Action, AnimData, anim_data},
     shape::{ShapeKeys, shape_keys},
 };
 use glam::{Mat4, Quat, Vec3};
-use rayon::prelude::*;
 use std::borrow::Cow;
 use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
@@ -143,7 +142,7 @@ pub struct Skin {
     pub deltas: Vec<Vec<Vec3>>,
     pub indices: Vec<u32>,
     pub face_offsets: Vec<u32>,
-    pub weights: Vec<Vec<(u32, f32)>>,
+    pub weights: ba_blend::mesh::DeformWeights,
     pub dual_quaternion: bool,
     pub mask: Option<crate::armature::ArmatureMask>,
     /// Mesh-to-armature transform at bind time, set for segmented rigs and envelopes.
@@ -152,7 +151,7 @@ pub struct Skin {
     object: u64,
     /// Group weights before envelopes, kept when the final weights depend on
     /// where shape keys put the points.
-    unshaped: Option<Vec<Vec<(u32, f32)>>>,
+    unshaped: Option<ba_blend::mesh::DeformWeights>,
     keys: Option<ShapeKeys>,
     animation: Option<AnimData>,
 }
@@ -185,9 +184,9 @@ fn scalar<const N: usize>(bytes: &[u8], at: usize) -> Result<[u8; N]> {
 
 /// Vertex weights of a legacy mesh whose dvert pointer sits in the Mesh
 /// block instead of a CustomData layer.
-fn legacy_weights(data: Value<'_>, count: usize) -> Result<Vec<Vec<(u32, f32)>>> {
+fn legacy_weights(data: Value<'_>, count: usize) -> Result<ba_blend::mesh::DeformWeights> {
     let Some(bytes) = data.data("dvert") else {
-        return Ok(vec![Vec::new(); count]);
+        return Ok(ba_blend::mesh::DeformWeights::empty_rows(count));
     };
     let header = data.header();
     let endian = header.endian;
@@ -202,43 +201,39 @@ fn legacy_weights(data: Value<'_>, count: usize) -> Result<Vec<Vec<(u32, f32)>>>
             _ => anyhow::bail!("invalid pointer size"),
         }
     };
-    let mut weights = Vec::with_capacity(count);
-    for vertex in 0..count {
+    ba_blend::mesh::DeformWeights::try_from_rows(count, 0, |vertex, entries| {
         let base = vertex.checked_mul(stride).context("mesh weight offset")?;
         let dw = read_pointer(base)?;
         let totweight = endian.u32(scalar::<4>(bytes, base + pointer)?) as i32;
         ensure!(totweight >= 0, "negative vertex weight count");
         let totweight = usize::try_from(totweight).context("vertex weight count")?;
         if totweight == 0 {
-            weights.push(Vec::new());
-            continue;
+            return Ok(());
         }
         ensure!(dw != 0, "missing vertex weights");
         let block = data.block(dw).context("missing vertex weights block")?;
         let payload = data.file().payload(block);
         let need = totweight.checked_mul(8).context("vertex weight size")?;
         ensure!(payload.len() >= need, "truncated vertex weights");
-        let mut entries = Vec::with_capacity(totweight);
         for index in 0..totweight {
             let at = index.checked_mul(8).context("vertex weight offset")?;
             let group = endian.u32(scalar::<4>(payload, at)?);
             let weight = endian.f32(scalar::<4>(payload, at + 4)?);
             entries.push((group, weight));
         }
-        weights.push(entries);
-    }
-    Ok(weights)
+        Ok(())
+    })
 }
 
 /// Resolve per-vertex group weights to the deforming bones of `pose`.
 fn bone_weights(
     pose: &PosePlan,
     groups: &[String],
-    source: &[Vec<(u32, f32)>],
+    source: &DeformWeights,
     count: usize,
-) -> Result<Vec<Vec<(u32, f32)>>> {
-    if source.is_empty() {
-        return Ok(vec![Vec::new(); count]);
+) -> Result<DeformWeights> {
+    if !source.has_entries() {
+        return Ok(DeformWeights::empty_rows(count));
     }
     let map: Vec<_> = groups
         .iter()
@@ -249,26 +244,15 @@ fn bone_weights(
                 .filter(|&i| pose.armature().bones[i].flag & (1 << 12) == 0)
         })
         .collect();
-    let remap = |vertex: &Vec<(u32, f32)>| {
-        let mut mapped = Vec::new();
-        for &(group, w) in vertex {
+    DeformWeights::try_from_rows(count, source.entry_count(), |vertex, out| {
+        for &(group, w) in source.get(vertex).unwrap_or_default() {
             ensure!(w.is_finite() && w >= 0.0, "invalid vertex weight");
             if let Some(i) = mapped_weight(&map, group) {
-                if mapped.is_empty() {
-                    mapped.reserve_exact(vertex.len());
-                }
-                mapped.push((i as u32, w));
+                out.push((i as u32, w));
             }
         }
-        Ok(mapped)
-    };
-    let mut weights = if source.len() >= 1 << 16 {
-        source.par_iter().map(remap).collect::<Result<Vec<_>>>()?
-    } else {
-        source.iter().map(remap).collect::<Result<Vec<_>>>()?
-    };
-    weights.resize_with(count, Vec::new);
-    Ok(weights)
+        Ok(())
+    })
 }
 
 /// Which `ArmatureModifierData.deformflag` weight sources a modifier reads.
@@ -296,10 +280,12 @@ fn finish_weights(
     to_armature: Mat4,
     positions: &[Vec3],
     envelope: bool,
-    weights: &mut [Vec<(u32, f32)>],
-) -> Result<()> {
+    weights: &DeformWeights,
+) -> Result<DeformWeights> {
     let fallback = OnceCell::new();
-    for (vertex, entries) in weights.iter_mut().enumerate() {
+    DeformWeights::try_from_rows(weights.len(), weights.entry_count(), |vertex, out| {
+        let entries = &weights[vertex];
+        let start = out.len();
         let position = positions.get(vertex);
         let mut sum = 0.;
         if entries.is_empty() {
@@ -318,7 +304,7 @@ fn finish_weights(
                     let weight = capsule.factor(co) * multiplier;
                     if weight != 0. {
                         sum += weight;
-                        entries.push((*bone, weight));
+                        out.push((*bone, weight));
                     }
                 }
             }
@@ -326,27 +312,24 @@ fn finish_weights(
             // An assigned group suppresses fallback even when its weight
             // is zero or its envelope multiplier makes the weight zero.
             let mut point_in_armature = None;
-            entries.retain_mut(|(bone, weight)| {
-                let bone = &armature.bones[*bone as usize];
+            for &(index, mut weight) in entries {
+                let bone = &armature.bones[index as usize];
                 if bone.flag & MULT_VG_ENV != 0 && let Some(&point) = position {
                     let co = *point_in_armature.get_or_insert_with(|| to_armature.transform_point3(point));
-                    *weight *= Envelope::from(bone).factor(co);
+                    weight *= Envelope::from(bone).factor(co);
                 }
-                if *weight == 0. {
-                    return false;
+                if weight != 0. {
+                    sum += weight;
+                    out.push((index, weight));
                 }
-                sum += *weight;
-                true
-            });
+            }
         }
         // BKE armature_deform skips negligible contributions rather than
         // amplifying a near-zero influence to full weight.
         ensure!(sum.is_finite(), "vertex weight sum overflow");
-        if sum <= 1e-4 {
-            entries.clear();
-        }
-    }
-    Ok(())
+        if sum <= 1e-4 { out.truncate(start); }
+        Ok(())
+    })
 }
 
 /// A bone's rest deform envelope in armature space.
@@ -475,9 +458,9 @@ impl Skin {
         )?;
         let groups = group_names(object, &mesh);
         let source = if !sources.groups || mesh.positions.is_empty() {
-            Cow::Borrowed(&[][..])
+            Cow::Owned(DeformWeights::default())
         } else if mesh.weights.len() == mesh.positions.len() && !mesh.weights.is_empty() {
-            Cow::Borrowed(&mesh.weights[..])
+            Cow::Borrowed(&mesh.weights)
         } else {
             Cow::Owned(legacy_weights(data, mesh.positions.len())?)
         };
@@ -1053,9 +1036,9 @@ impl Rig {
             if !skin.deltas.is_empty() && (skin.sources.envelope || multiplies) {
                 skin.unshaped = Some(skin.weights.clone());
             }
-            finish_weights(pose.armature(), skin.bind, &skin.basis, skin.sources.envelope, &mut skin.weights)?;
+            skin.weights = finish_weights(pose.armature(), skin.bind, &skin.basis, skin.sources.envelope, &skin.weights)?;
             if segments.enabled() {
-                segments.split(pose.armature(), skin.bind, &skin.basis, &mut skin.weights);
+                skin.weights = segments.split(pose.armature(), skin.bind, &skin.basis, &skin.weights);
             }
         }
         if let Some(old) = previous {
@@ -1130,9 +1113,9 @@ impl Rig {
         self.segments.matrices(self.pose.armature(), &frame.bones,
             (!self.rest_position).then_some(&frame.bone_values))
     }
-    pub fn split_armature_weights(&self, points: &[Vec3], weights: &mut [Vec<(u32, f32)>]) {
+    pub fn split_armature_weights(&self, points: &[Vec3], weights: &mut DeformWeights) {
         if self.segments.enabled() {
-            self.segments.split(self.pose.armature(), Mat4::IDENTITY, points, weights);
+            *weights = self.segments.split(self.pose.armature(), Mat4::IDENTITY, points, weights);
         }
     }
     pub fn skins(&self) -> &[Skin] {
@@ -1141,7 +1124,7 @@ impl Rig {
 
     /// Move the initial weights into a position-only deformation program.
     /// Pose sampling and shape-dependent weight updates do not read them.
-    pub fn take_position_skin_weights(&mut self, index: usize) -> Vec<Vec<(u32, f32)>> {
+    pub fn take_position_skin_weights(&mut self, index: usize) -> DeformWeights {
         std::mem::take(&mut self.skins[index].weights)
     }
 
@@ -1167,7 +1150,7 @@ impl Rig {
     /// The weights of skin `index` at the shape-key `coefficients` of a
     /// sample: envelopes apply to the points the shape keys produced. `None`
     /// when [`Skin::weights`] holds for every sample.
-    pub fn shaped_weights(&self, index: usize, coefficients: &[f32]) -> Result<Option<Vec<Vec<(u32, f32)>>>> {
+    pub fn shaped_weights(&self, index: usize, coefficients: &[f32]) -> Result<Option<DeformWeights>> {
         let skin = self.skins.get(index).context("missing skin")?;
         let Some(unshaped) = &skin.unshaped else { return Ok(None) };
         ensure!(coefficients.len() == skin.deltas.len(), "shape coefficient count");
@@ -1179,10 +1162,9 @@ impl Rig {
                 }
             }
         }
-        let mut weights = unshaped.clone();
-        finish_weights(self.pose.armature(), skin.bind, &positions, skin.sources.envelope, &mut weights)?;
+        let mut weights = finish_weights(self.pose.armature(), skin.bind, &positions, skin.sources.envelope, unshaped)?;
         if self.segments.enabled() {
-            self.segments.split(self.pose.armature(), skin.bind, &positions, &mut weights);
+            weights = self.segments.split(self.pose.armature(), skin.bind, &positions, &weights);
         }
         Ok(Some(weights))
     }
@@ -1193,10 +1175,10 @@ impl Rig {
         &self,
         index: usize,
         groups: &[String],
-        weights: &[Vec<(u32, f32)>],
+        weights: &DeformWeights,
         positions: &[Vec3],
         sources: WeightSources,
-    ) -> Result<Vec<Vec<(u32, f32)>>> {
+    ) -> Result<DeformWeights> {
         let skin = self.skins.get(index).context("missing skin")?;
         self.bind_deform_weights(skin.bind, groups, weights, positions, sources)
     }
@@ -1207,16 +1189,16 @@ impl Rig {
         &self,
         to_armature: Mat4,
         groups: &[String],
-        weights: &[Vec<(u32, f32)>],
+        weights: &DeformWeights,
         positions: &[Vec3],
         sources: WeightSources,
-    ) -> Result<Vec<Vec<(u32, f32)>>> {
+    ) -> Result<DeformWeights> {
         ensure!(weights.len() <= positions.len(), "vertex weight count");
-        let weights = if sources.groups { weights } else { &[] };
-        let mut out = bone_weights(&self.pose, groups, weights, positions.len())?;
-        finish_weights(self.pose.armature(), to_armature, positions, sources.envelope, &mut out)?;
+        let weights = if sources.groups { weights } else { &DeformWeights::default() };
+        let mapped = bone_weights(&self.pose, groups, weights, positions.len())?;
+        let mut out = finish_weights(self.pose.armature(), to_armature, positions, sources.envelope, &mapped)?;
         if self.segments.enabled() {
-            self.segments.split(self.pose.armature(), to_armature, positions, &mut out);
+            out = self.segments.split(self.pose.armature(), to_armature, positions, &out);
         }
         Ok(out)
     }
@@ -1226,19 +1208,17 @@ impl Rig {
         &self,
         to_armature: Mat4,
         groups: &[String],
-        weights: &[Vec<(u32, f32)>],
+        weights: &DeformWeights,
         positions: &[Vec3],
-    ) -> Result<Vec<Vec<(u32,f32)>>> {
+    ) -> Result<DeformWeights> {
         ensure!(weights.len() <= positions.len(), "vertex weight count");
-        let mut out = bone_weights(&self.pose, groups, weights, positions.len())?;
-        for entries in &mut out {
-            if entries.iter().map(|pair| pair.1).sum::<f32>() <= 1e-4 {
-                entries.clear();
-            }
-        }
-        if self.segments.enabled() {
-            self.segments.split(self.pose.armature(),to_armature,positions,&mut out);
-        }
+        let mapped = bone_weights(&self.pose, groups, weights, positions.len())?;
+        let out: DeformWeights = mapped.iter().map(|row| {
+            if row.iter().map(|pair| pair.1).sum::<f32>() <= 1e-4 { &[] } else { row }
+        }).collect();
+        let out = if self.segments.enabled() {
+            self.segments.split(self.pose.armature(), to_armature, positions, &out)
+        } else { out };
         Ok(out)
     }
     pub fn evaluate(&self, frame: f32) -> Result<Frame> {
@@ -1457,7 +1437,7 @@ mod tests {
             Vec3::new(0., 0.5, 0.),
             Vec3::new(0., 0.5, 0.),
         ].map(|point| point - Vec3::X);
-        let mut rows = [
+        let rows = vec![
             vec![],
             vec![],
             vec![(3, 0.25), (0, 0.5)],
@@ -1465,9 +1445,9 @@ mod tests {
             vec![],
             vec![(1, 0.)],
             vec![(1, 0.0001)],
-        ];
-        finish_weights(&armature, Mat4::from_translation(Vec3::X), &points, true, &mut rows).unwrap();
-        assert_eq!(rows, [
+        ].into();
+        let rows = finish_weights(&armature, Mat4::from_translation(Vec3::X), &points, true, &rows).unwrap();
+        assert_eq!(rows.to_rows(), [
             vec![(0, 1.), (3, 0.5)],
             vec![(0, 0.75), (3, 0.375)],
             vec![(3, 0.25), (0, 0.5)],

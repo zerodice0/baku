@@ -986,7 +986,7 @@ fn gpu_inputs(
             .iter()
             .map(|e| e.map(|v| v.max(0) as u32))
             .collect(),
-        positions: base.positions,
+        positions: base.positions.into_vec(),
     };
     Ok((mesh, stack, armatures))
 }

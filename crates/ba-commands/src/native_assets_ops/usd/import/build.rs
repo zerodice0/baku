@@ -335,9 +335,9 @@ impl Builder<'_> {
             engine.append_material(data, material)?;
         }
         let faces = mesh.face_count();
-        engine.mesh_replace_calc_edges(
+        engine.mesh_replace_owned(
             data,
-            &MeshGeometry {
+            MeshGeometry {
                 positions: std::mem::take(&mut mesh.positions),
                 edges: Vec::new(),
                 face_offsets: if faces == 0 { Vec::new() } else { std::mem::take(&mut mesh.face_offsets) },
@@ -347,10 +347,26 @@ impl Builder<'_> {
                 sharp_face: if mesh.sharp_faces { vec![true; faces] } else { Vec::new() },
                 sharp_edge: Vec::new(),
             },
+            true,
         )?;
-        for (name, domain, column) in &mesh.attributes {
-            let (ty, values) = flat(column);
-            if let Err(error) = engine.mesh_attribute_set(data, name, *domain, ty, values) {
+        for (name, domain, column) in std::mem::take(&mut mesh.attributes) {
+            use MeshAttributeType as T;
+            let (ty, values) = match column {
+                Column::Float(values) => (T::Float, values),
+                Column::Float2(values) => (T::Float2, bytemuck::allocation::cast_vec(values)),
+                Column::Float3(values) => (T::FloatVector, bytemuck::allocation::cast_vec(values)),
+                Column::Color(values) => (T::FloatColor, bytemuck::allocation::cast_vec(values)),
+                Column::Quat(values) => (T::Quaternion, bytemuck::allocation::cast_vec(values)),
+                Column::Matrix(values) => (T::Float4x4, bytemuck::allocation::cast_vec(values)),
+                column => {
+                    let (ty, values) = flat(&column);
+                    if let Err(error) = engine.mesh_attribute_set(data, &name, domain, ty, values) {
+                        self.warnings.push(format!("Attribute '{name}' was not imported: {error}"));
+                    }
+                    continue;
+                }
+            };
+            if let Err(error) = engine.mesh_attribute_set_owned_floats(data, &name, domain, ty, values) {
                 self.warnings.push(format!("Attribute '{name}' was not imported: {error}"));
             }
         }
@@ -373,34 +389,28 @@ impl Builder<'_> {
                 }
             }
             if let Some(creases) = &mesh.crease_edges {
-                let index: HashMap<[i32; 2], usize> = columns
-                    .edges
-                    .iter()
-                    .enumerate()
-                    .map(|(i, &[a, b])| ([a.min(b), a.max(b)], i))
+                let specified: rustc_hash::FxHashMap<[i32; 2], f32> = creases.iter()
+                    .map(|&([a, b], value)| ([a.min(b), a.max(b)], value))
                     .collect();
-                let mut values = vec![0.0f32; columns.edges.len()];
-                for &([a, b], value) in creases {
-                    if let Some(&i) = index.get(&[a.min(b), a.max(b)]) {
-                        values[i] = value;
-                    }
-                }
-                engine.mesh_attribute_set(
+                let values = columns.edges.iter()
+                    .map(|&[a, b]| specified.get(&[a.min(b), a.max(b)]).copied().unwrap_or(0.0))
+                    .collect();
+                engine.mesh_attribute_set_owned_floats(
                     data,
                     "crease_edge",
                     Domain::Edge,
                     MeshAttributeType::Float,
-                    MeshAttributeValues::Floats(&values),
+                    values,
                 )?;
             }
         }
-        if let Some(creases) = &mesh.crease_verts {
-            engine.mesh_attribute_set(
+        if let Some(creases) = mesh.crease_verts.take() {
+            engine.mesh_attribute_set_owned_floats(
                 data,
                 "crease_vert",
                 Domain::Point,
                 MeshAttributeType::Float,
-                MeshAttributeValues::Floats(creases),
+                creases,
             )?;
         }
         for (name, keys) in [

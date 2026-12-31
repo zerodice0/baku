@@ -639,6 +639,9 @@ pub(super) struct HostBindings {
     operator_loader: HostValue,
     known_js_operator: HostValue,
     aliases: HostValue,
+    describe: HostValue,
+    search: HostValue,
+    shape: [HostValue; 4],
 }
 
 impl HostBindings {
@@ -654,40 +657,47 @@ impl HostBindings {
         } else {
             super::shape::native_aliases(&commands)
         };
+        let (describe, search, shape) = if file_carried {
+            (HostValue::Undefined, HostValue::Undefined, std::array::from_fn(|_| HostValue::Undefined))
+        } else {
+            (
+                super::describe::describe(), super::describe::search(),
+                [super::shape::function(), super::shape::factory(), super::shape::compat(), super::shape::native_operator()],
+            )
+        };
         Self {
             ba, bulk, rna: super::rna::functions(), fs: fs_object(),
             operator_loader: super::modules::load_operators(),
             known_js_operator: super::modules::knows_js_operator(),
-            aliases,
+            aliases, describe, search, shape,
         }
     }
 }
 
-type CachedBindings = (Cow<'static, [String]>, ScriptOrigin, Arc<HostBindings>);
+type CachedBindings = (Cow<'static, [String]>, Arc<HostBindings>);
 
-thread_local! {
-    // Only Rust function descriptors are shared. Each run receives new JS objects,
-    // and each callback looks up its own Run instead of closing over session state.
-    static HOST_BINDINGS: std::cell::RefCell<Option<CachedBindings>> = const { std::cell::RefCell::new(None) };
-}
+// Rust descriptors carry no session state. Share one command inventory per
+// authority across threads; each VM still receives fresh JavaScript objects.
+static HOST_BINDINGS: [std::sync::Mutex<Option<CachedBindings>>; 2] =
+    [const { std::sync::Mutex::new(None) }; 2];
 
 fn host_bindings(commands: &Cow<'static, [String]>, origin: ScriptOrigin) -> Arc<HostBindings> {
-    HOST_BINDINGS.with_borrow_mut(|slot| {
-        if let Some((names, cached_origin, bindings)) = slot
-            && *cached_origin == origin
-            && (std::ptr::eq(names.as_ref(), commands.as_ref()) || names.as_ref() == commands.as_ref())
-        {
-            return Arc::clone(bindings);
-        }
-        // Omit commands that recurse, need a socket, or are not allowed for this origin.
-        let names = commands.iter().filter(|name| {
-            *name != "script.run" && *name != "program.run" && !name.starts_with("job.")
-                && origin.permits_command(name)
-        }).cloned().collect();
-        let bindings = Arc::new(HostBindings::new(names, origin.is_file_carried()));
-        *slot = Some((commands.clone(), origin, Arc::clone(&bindings)));
-        bindings
-    })
+    let file_carried = origin.is_file_carried();
+    let mut slot = HOST_BINDINGS[usize::from(file_carried)].lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some((names, bindings)) = slot.as_ref()
+        && (std::ptr::eq(names.as_ref(), commands.as_ref()) || names.as_ref() == commands.as_ref())
+    {
+        return Arc::clone(bindings);
+    }
+    // Omit commands that recurse, need a socket, or are not allowed for this origin.
+    let names = commands.iter().filter(|name| {
+        *name != "script.run" && *name != "program.run" && !name.starts_with("job.")
+            && origin.permits_command(name)
+    }).cloned().collect();
+    let bindings = Arc::new(HostBindings::new(names, file_carried));
+    *slot = Some((commands.clone(), Arc::clone(&bindings)));
+    bindings
 }
 
 /// A failed fs call as the Error the program catches.
@@ -919,7 +929,9 @@ pub(super) fn reclaim_idle_caches() {
         });
     }
     COMPILED_CACHE.with(|slot| drop(slot.take()));
-    HOST_BINDINGS.with(|slot| drop(slot.take()));
+    for slot in &HOST_BINDINGS {
+        drop(slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take());
+    }
 }
 
 impl WatchWorker {
@@ -1053,8 +1065,8 @@ pub(super) fn with_globals(
         let mut ba = bindings.ba.clone();
         if !file_carried && let HostValue::Object(entries) = &mut ba {
             entries.push(("ext".into(), super::extensions::native_ext_object(ext_project.clone())));
-            entries.push(("describe".into(), super::describe::describe()));
-            entries.push(("search".into(), super::describe::search()));
+            entries.push(("describe".into(), bindings.describe.clone()));
+            entries.push(("search".into(), bindings.search.clone()));
         }
         let mut globals = psychoscript::Extension::globals(&modules, run);
         globals.extend([
@@ -1066,11 +1078,11 @@ pub(super) fn with_globals(
             ("__ext", ext.clone()),
             ("__baku_load_operators", bindings.operator_loader.clone()),
             ("__baku_js_operator", bindings.known_js_operator.clone()),
-            ("__baku_shape_host", if file_carried { HostValue::Undefined } else { super::shape::function() }),
-            ("__baku_shape_factory", if file_carried { HostValue::Undefined } else { super::shape::factory() }),
-            ("__baku_native_compat", if file_carried { HostValue::Undefined } else { super::shape::compat() }),
+            ("__baku_shape_host", bindings.shape[0].clone()),
+            ("__baku_shape_factory", bindings.shape[1].clone()),
+            ("__baku_native_compat", bindings.shape[2].clone()),
             ("__baku_native_aliases", bindings.aliases.clone()),
-            ("__baku_native_operator", if file_carried { HostValue::Undefined } else { super::shape::native_operator() }),
+            ("__baku_native_operator", bindings.shape[3].clone()),
         ].map(|(name, value)| (name.to_owned(), value)));
         globals
     })

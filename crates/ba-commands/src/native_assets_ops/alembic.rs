@@ -333,12 +333,12 @@ fn mesh_data(
             face_offsets.push(end);
         }
         let data = engine.create(Kind::Mesh, name)?;
-        engine.mesh_replace(data, &MeshGeometry {
+        engine.mesh_replace_owned(data, MeshGeometry {
             positions: m.positions,
-            corner_verts: m.indices.into_iter().map(|i| i as i32).collect(),
+            corner_verts: bytemuck::allocation::cast_vec(m.indices),
             face_offsets,
             ..MeshGeometry::default()
-        })?;
+        }, false)?;
         return Ok(data);
     }
     let materials = m
@@ -380,11 +380,12 @@ fn mesh_data(
         // indices. Encode on that cage rather than reading it back from SDNA.
         let (packed, sharp) = mesh.encode_corner_normals(&values, from_vertices)
             .map_err(|error| ShimError::invalid(error.to_string()))?;
-        mesh.sharp_edge = sharp;
+        mesh.sharp_edge = sharp.into();
         mesh.custom_normals = Some(ba_blend::mesh::CustomNormals::Encoded(MeshDomain::Corner, packed));
     }
+    let (points, corners, faces, edges) = (mesh.positions.len(), mesh.corner_verts.len(), mesh.face_count(), mesh.edges.len());
     drop(columns);
-    let data = engine.mesh_from_polygon_result(name, &mesh, mesh.old, &materials)?;
+    let data = engine.mesh_from_polygon_result_owned(name, mesh, &materials)?;
     for layer in colors {
         // Blender's cache reader writes BYTE_COLOR on the corner domain. A
         // FLOAT_COLOR with the same name prevents it from acquiring the span.
@@ -418,34 +419,30 @@ fn mesh_data(
             continue;
         }
         let len = match a.domain {
-            MeshDomain::Point => mesh.positions.len(),
-            MeshDomain::Corner => mesh.corner_verts.len(),
-            MeshDomain::Face => mesh.face_count(),
-            MeshDomain::Edge => mesh.edges.len(),
+            MeshDomain::Point => points,
+            MeshDomain::Corner => corners,
+            MeshDomain::Face => faces,
+            MeshDomain::Edge => edges,
             _ => 0,
         };
         let key = &a.name;
-        fn expand_floats(values: &[f32], count: usize, single: bool) -> std::borrow::Cow<'_, [f32]> {
-            if single {
-                std::borrow::Cow::Owned(values.iter().copied().cycle().take(count).collect())
-            } else {
-                std::borrow::Cow::Borrowed(values)
-            }
-        }
+        let expand_floats = |values: Vec<f32>, count| {
+            if a.single { values.iter().copied().cycle().take(count).collect() } else { values }
+        };
         match a.values {
-            A::Float(v) => engine.mesh_attribute_set(
+            A::Float(v) => engine.mesh_attribute_set_owned_floats(
                 data,
                 key,
                 domain,
                 MeshAttributeType::Float,
-                MeshAttributeValues::Floats(&expand_floats(&v, len, a.single)),
+                expand_floats(v, len),
             )?,
-            A::Vector(v) => engine.mesh_attribute_set(
+            A::Vector(v) => engine.mesh_attribute_set_owned_floats(
                 data,
                 key,
                 domain,
                 MeshAttributeType::FloatVector,
-                MeshAttributeValues::Floats(&expand_floats(v.as_flattened(), 3 * len, a.single)),
+                expand_floats(bytemuck::allocation::cast_vec(v), 3 * len),
             )?,
             A::Int(v) => {
                 let out = if a.single { vec![v[0]; len] } else { v };

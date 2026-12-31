@@ -103,7 +103,7 @@ fn corner_normals(mesh: &Mesh) -> Result<Vec<[f32; 3]>, CommandError> {
         &copy.face_offsets,
         None,
     )
-    .map_err(|e| failed(format!("glTF normals: {e}")))?;
+    .map_err(|e| failed(format!("glTF normals: {e}")))?.into();
     Ok(ba_core::dom::api_mesh_normals(&copy, "CORNER")?)
 }
 
@@ -242,7 +242,7 @@ pub(super) fn gather_instance(
 ) -> Result<Option<Built>, CommandError> {
     let handle = x.tree.infos[object].handle;
     let mut out = Mesh::default();
-    out.positions = mesh.positions.to_vec();
+    out.positions = mesh.positions.to_vec().into();
     out.corner_verts = mesh
         .indices
         .iter()
@@ -271,7 +271,7 @@ pub(super) fn gather_instance(
             mesh.normals.to_vec(),
         ));
     } else if mesh.normals.len() == out.positions.len() {
-        out.normals = mesh.normals.to_vec();
+        out.normals = mesh.normals.to_vec().into();
     }
     let source = Source {
         mesh: Arc::new(out),
@@ -883,8 +883,8 @@ fn build(
         let raw = match (&keys, exported.is_empty()) {
             (Some(_), false) if morph_normals => {
                 let mut copy = mesh.clone();
-                copy.positions = basis.to_vec();
-                copy.normals = Vec::new();
+                copy.positions = basis.to_vec().into();
+                copy.normals = Default::default();
                 corner_normals(&copy)?
             }
             _ => corner_normals(mesh)?,
@@ -912,8 +912,8 @@ fn build(
                 .collect();
             let normals = if morph_normals {
                 let mut copy = mesh.clone();
-                copy.positions = block.positions.clone();
-                copy.normals = Vec::new();
+                copy.positions = block.positions.clone().into();
+                copy.normals = Default::default();
                 let raw = transform_normals(corner_normals(&copy)?);
                 Some(
                     raw.iter()

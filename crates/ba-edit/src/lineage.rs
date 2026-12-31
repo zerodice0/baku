@@ -610,46 +610,46 @@ impl Dependencies {
 fn project_root(root: &Path) -> Result<Option<(Project, PathBuf, Value)>> {
     let doc = if root.join("project.json").is_file() {
         "project.json"
-    } else {
+    } else if root.join("edit/project.json").is_file() {
         "edit/project.json"
+    } else {
+        return Ok(None);
     };
-    if root.join(doc).is_file() {
-        let project = Project::open(root)?;
-        checked(&project, doc)?;
-        let bytes = project.read_scoped(doc, LIMIT)?;
-        if let Ok(head) = serde_json::from_slice::<Value>(&bytes)
-            && (head["schema"] == PROJECT_SCHEMA || head["schema"] == SCHEMA)
-        {
-            return Ok(Some((project, root.into(), head)));
-        }
-        ensure!(
-            !project.state.join("lineage.json").try_exists()?,
-            "invalid tracked edit project"
-        );
+    let project = Project::open(root)?;
+    checked(&project, doc)?;
+    let bytes = project.read_scoped(doc, LIMIT)?;
+    if let Ok(head) = serde_json::from_slice::<Value>(&bytes)
+        && (head["schema"] == PROJECT_SCHEMA || head["schema"] == SCHEMA)
+    {
+        return Ok(Some((project, root.into(), head)));
     }
+    ensure!(
+        !project.state.join("lineage.json").try_exists()?,
+        "invalid tracked edit project"
+    );
     Ok(None)
 }
 
 fn project_at(path: &Path) -> Result<Option<(Project, PathBuf, Value)>> {
     // A project inside a shot (or reached through a linked shots/ directory)
     // cannot shadow the owning project's pins or bypass its scoped checks.
-    for dir in path.ancestors().skip(1) {
-        if dir
-            .file_name()
-            .is_some_and(|name| name.eq_ignore_ascii_case("shots"))
-            && let Some(root) = dir.parent()
+    let is_shots = |dir: &Path| dir.file_name().is_some_and(|name| name.eq_ignore_ascii_case("shots"));
+    for dir in path.ancestors().skip(1).filter(|dir| is_shots(dir)) {
+        if let Some(root) = dir.parent()
             && let Some(project) = project_root(root)?
         {
             return Ok(Some(project));
         }
     }
+    let mut checked_above_shots = false;
     for root in path.ancestors().skip(1) {
-        if let Some(project) = project_root(root)? {
+        if !checked_above_shots && let Some(project) = project_root(root)? {
             return Ok(Some(project));
         }
         if root.join(".git").exists() {
             break;
         }
+        checked_above_shots = is_shots(root);
     }
     Ok(None)
 }

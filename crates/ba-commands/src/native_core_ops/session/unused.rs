@@ -8,9 +8,10 @@
 //! another datablock, or of the file's globals, points at it. A pointer Blender does not count
 //! as a user generally keeps its target too. Weak override item references do not.
 
-use ba_blend::{Blend, Block, BlockDelta, Dna, Endian};
+use ba_blend::{Blend, Block, BlockDelta, Dna, Endian, codec::PayloadEdits, dna::Field};
 use rayon::prelude::*;
-use std::{collections::{HashMap, HashSet}, io::{self, Write}};
+use rustc_hash::{FxHashMap, FxHashSet};
+use std::{collections::BTreeSet, io::{self, Write}};
 
 const ID_FLAG_FAKEUSER: i64 = 1 << 9;
 
@@ -25,21 +26,53 @@ struct Pointer {
     array: bool,
 }
 
-/// The pointers of each SDNA struct used by the stream, nested structs included.
-fn layouts(dna: &Dna, blocks: &[Block]) -> Vec<Option<Vec<Pointer>>> {
-    let mut known: Vec<Option<Vec<Pointer>>> = (0..dna.structures().len()).map(|_| None).collect();
+struct Record {
+    size: usize,
+    pointers: Vec<Pointer>,
+    id: Option<IdLayout>,
+    shape: Option<Field>,
+}
+
+/// Refresh serialized ranges and resolve member offsets only for new SDNA types.
+fn index_stream(
+    dna: &Dna,
+    blocks: &[Block],
+    known: &mut [Option<Record>],
+    groups: &mut Vec<Group>,
+    weak: &mut Vec<usize>,
+) {
+    groups.clear();
+    weak.clear();
+    let weak_sdna = dna.find("IDOverrideLibraryPropertyOperation");
     let mut within = Vec::new();
-    for block in blocks.iter().filter(|block| block.sdna != 0) {
+    for (index, block) in blocks.iter().enumerate() {
+        match groups.last_mut() {
+            Some(group) if block.code == *b"DATA" => group.end = index + 1,
+            _ => groups.push(Group { head: index, end: index + 1 }),
+        }
+        if weak_sdna == Some(block.sdna) {
+            weak.push(index);
+        }
+        if block.sdna == 0 {
+            continue;
+        }
         let Some(slot) = known.get_mut(block.sdna) else { continue };
         slot.get_or_insert_with(|| {
+            let structure = &dna.structures()[block.sdna];
+            let size = structure.size;
+            let placeholder = structure.name == "ID";
             let mut pointers = Vec::new();
-            // A struct holds no more pointers than it has bytes, whatever its schema claims.
-            let limit = dna.structure(block.sdna).map_or(0, |structure| structure.size);
-            flatten(dna, block.sdna, 0, &mut within, limit, &mut pointers);
-            pointers
+            if !placeholder && size != 0 {
+                flatten(dna, block.sdna, 0, &mut within, size, &mut pointers);
+            }
+            Record {
+                size,
+                pointers,
+                id: IdLayout::new(dna, block.sdna, placeholder),
+                shape: dna.field(block.sdna, "from").copied().filter(|f| f.pointer),
+            }
         });
     }
-    known
 }
 
 fn flatten(
@@ -119,32 +152,19 @@ struct Group {
     end: usize,
 }
 
-fn groups(blocks: &[Block]) -> Vec<Group> {
-    let mut groups: Vec<Group> = Vec::new();
-    for (index, block) in blocks.iter().enumerate() {
-        match groups.last_mut() {
-            Some(group) if block.code == *b"DATA" => group.end = index + 1,
-            _ => groups.push(Group {
-                head: index,
-                end: index + 1,
-            }),
-        }
-    }
-    groups
-}
-
 fn is_id(block: &Block) -> bool {
     block.code[..2].iter().all(u8::is_ascii_uppercase) && block.code[2..] == [0, 0]
 }
 
-/// How often the blocks of `group` point at each other datablock.
+/// Append one dense target index per reference. Repeated references are distinct users.
 fn targets(
     file: &Blend<'_>,
     group: &Group,
-    ids: &HashMap<u64, usize>,
-    layouts: &[Option<Vec<Pointer>>],
-    arrays: &mut HashSet<u64>,
-) -> HashMap<u64, usize> {
+    ids: &FxHashMap<u64, usize>,
+    layouts: &[Option<Record>],
+    arrays: &mut FxHashSet<u64>,
+    found: &mut Vec<usize>,
+) {
     let header = file.header();
     let read = |bytes: &[u8]| -> u64 {
         match bytes.len() {
@@ -152,28 +172,16 @@ fn targets(
             _ => header.endian.u64(bytes.try_into().unwrap_or_default()),
         }
     };
-    let mut found: HashMap<u64, usize> = HashMap::new();
-    let Some(blocks) = file.blocks().get(group.head..group.end) else {
-        return found;
-    };
-    let Some(own) = blocks.first().map(|head| head.old) else {
-        return found;
-    };
+    let blocks = &file.blocks()[group.head..group.end];
+    let own = blocks[0].old;
     arrays.clear();
     for (index, block) in (group.head..).zip(blocks).filter(|(_, block)| block.sdna != 0) {
-        let Some(structure) = file.dna().structure(block.sdna) else {
-            continue;
-        };
-        if structure.size == 0 || structure.name == "ID" {
-            continue;
-        }
-        let Some(layout) = layouts.get(block.sdna).and_then(Option::as_deref).filter(|v| !v.is_empty()) else {
-            continue;
-        };
+        let Some(record) = layouts.get(block.sdna).and_then(Option::as_ref)
+            .filter(|record| !record.pointers.is_empty()) else { continue };
         for element in file.block_payload_at(index).unwrap_or_default()
-            .chunks_exact(structure.size).take(block.count)
+            .chunks_exact(record.size).take(block.count)
         {
-            for pointer in layout.iter() {
+            for pointer in &record.pointers {
                 let Some(bytes) = element.get(pointer.offset..pointer.offset + header.pointer_size)
                 else {
                     continue;
@@ -184,30 +192,151 @@ fn targets(
                 }
                 if pointer.array {
                     arrays.insert(address);
-                } else if address != own && ids.contains_key(&address) {
-                    *found.entry(address).or_default() += 1;
+                } else if address != own && let Some(&target) = ids.get(&address) {
+                    found.push(target);
                 }
             }
         }
     }
     // Material slots and the like: raw arrays of pointers, known as such by the field that
     // points at them.
-    for (index, _) in (group.head..).zip(blocks)
-        .filter(|(_, block)| block.sdna == 0 && arrays.contains(&block.old))
-    {
-        for address in file.block_payload_at(index).unwrap_or_default()
-            .chunks_exact(header.pointer_size)
-            .map(read)
-            .filter(|address| *address != own && ids.contains_key(address))
+    if !arrays.is_empty() {
+        for (index, _) in (group.head..).zip(blocks)
+            .filter(|(_, block)| block.sdna == 0 && arrays.contains(&block.old))
         {
-            *found.entry(address).or_default() += 1;
+            found.extend(file.block_payload_at(index).unwrap_or_default()
+                .chunks_exact(header.pointer_size)
+                .map(read)
+                .filter(|&address| address != own)
+                .filter_map(|address| ids.get(&address).copied()));
         }
     }
-    found
+}
+
+/// A compressed adjacency list. Each shard owns one edge buffer, not one allocation
+/// per datablock. Shards keep large pointer scans parallel without copying their results.
+struct TargetShard {
+    ends: Vec<usize>,
+    edges: Vec<usize>,
+}
+
+struct Targets {
+    shard_len: usize,
+    shards: Vec<TargetShard>,
+    edits: FxHashMap<usize, Vec<usize>>,
+}
+
+impl Targets {
+    fn new(file: &Blend<'_>, groups: &[Group], ids: &FxHashMap<u64, usize>, layouts: &[Option<Record>]) -> Self {
+        let scan = |groups: &[Group]| {
+            let mut ends = Vec::with_capacity(groups.len() + 1);
+            let mut edges = Vec::new();
+            let mut arrays = FxHashSet::default();
+            ends.push(0);
+            for group in groups {
+                targets(file, group, ids, layouts, &mut arrays, &mut edges);
+                ends.push(edges.len());
+            }
+            TargetShard { ends, edges }
+        };
+        const GROUPS_PER_TASK: usize = 8192;
+        if groups.len() >= 2 * GROUPS_PER_TASK {
+            Self {
+                shard_len: GROUPS_PER_TASK,
+                shards: groups.par_chunks(GROUPS_PER_TASK).map(scan).collect(),
+                edits: FxHashMap::default(),
+            }
+        } else {
+            Self { shard_len: groups.len().max(1), shards: vec![scan(groups)], edits: FxHashMap::default() }
+        }
+    }
+
+    fn from(&self, group: usize) -> &[usize] {
+        if let Some(edges) = self.edits.get(&group) {
+            return edges;
+        }
+        let shard = &self.shards[group / self.shard_len];
+        let local = group % self.shard_len;
+        &shard.edges[shard.ends[local]..shard.ends[local + 1]]
+    }
+}
+
+/// Resolved ID member ranges; Value's scalar access uses little-endian signedness
+/// independently of the file-endian pointer scan used for graph edges.
+struct Scalar {
+    field: Field,
+    unsigned: bool,
+}
+
+impl Scalar {
+    fn new(dna: &Dna, sdna: usize, name: &str) -> Option<Self> {
+        let field = *dna.field(sdna, name)?;
+        let ty = dna.type_name(field.ty);
+        Some(Self { field, unsigned: ty.starts_with('u') || matches!(ty, "bool" | "char") })
+    }
+
+    fn read(&self, bytes: &[u8]) -> Option<i64> {
+        let bytes = member(bytes, self.field)?;
+        if self.field.pointer || self.field.count == 0 {
+            return Some(0);
+        }
+        let width = bytes.len() / self.field.count;
+        let bytes = &bytes[..width];
+        Some(match width {
+            1 if self.unsigned => i64::from(bytes[0]),
+            1 => i64::from(bytes[0] as i8),
+            2 if self.unsigned => i64::from(u16::from_le_bytes(bytes.try_into().unwrap())),
+            2 => i64::from(i16::from_le_bytes(bytes.try_into().unwrap())),
+            4 if self.unsigned => i64::from(u32::from_le_bytes(bytes.try_into().unwrap())),
+            4 => i64::from(i32::from_le_bytes(bytes.try_into().unwrap())),
+            8 => i64::from_le_bytes(bytes.try_into().unwrap()),
+            _ => 0,
+        })
+    }
+}
+
+fn member(bytes: &[u8], field: Field) -> Option<&[u8]> {
+    bytes.get(field.offset..)?.get(..field.size)
+}
+
+fn pointer(bytes: &[u8], field: Option<Field>) -> u64 {
+    field.and_then(|field| member(bytes, field))
+        .and_then(|bytes| bytes.first_chunk())
+        .map_or(0, |&bytes| u64::from_le_bytes(bytes))
+}
+
+struct IdLayout {
+    prefix: Option<Field>,
+    flag: Option<Scalar>,
+    tag: Option<Scalar>,
+    lib: Option<Field>,
+    override_library: Option<Field>,
+    users: Option<Field>,
+}
+
+impl IdLayout {
+    fn new(dna: &Dna, sdna: usize, placeholder: bool) -> Option<Self> {
+        let prefix = if placeholder { None } else {
+            Some(*dna.field(sdna, "id").filter(|field| !field.pointer)?)
+        };
+        let id = match prefix {
+            Some(field) => dna.structure_index_for_type(field.ty)?,
+            None => sdna,
+        };
+        let ptr = |name| dna.field(id, name).copied().filter(|field| field.pointer);
+        Some(Self {
+            prefix,
+            flag: Scalar::new(dna, id, "flag"),
+            tag: Scalar::new(dna, id, "tag"),
+            lib: ptr("lib"),
+            override_library: ptr("override_library"),
+            users: dna.field(id, "us").copied(),
+        })
+    }
 }
 
 /// What a save needs to know of one datablock.
-#[derive(Default)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct Datablock {
     /// Linked from a library, as a whole record or as a placeholder.
     linked: bool,
@@ -219,183 +348,180 @@ struct Datablock {
     always_written: bool,
     /// For a shape key, the datablock it shapes: it is written with that one.
     shapes: u64,
-    /// Where the stream stores the user count of a library, a linked datablock or a library
-    /// override: the counts a reader asks what reopening would lose. A local datablock keeps
-    /// the count it has, which no reader trusts, so a scene without linked data is written
-    /// byte for byte.
+    /// Offset within the ID block of the user count of a library, a linked datablock
+    /// or a library override. Local datablocks keep the count they already have.
     users_at: Option<(usize, [u8; 4])>,
 }
 
-fn datablock(file: &Blend<'_>, head: &Block) -> Option<Datablock> {
-    let id = file.get(head.old)?;
-    // A placeholder is the header alone; any other datablock starts with it.
-    let placeholder = id.ty() == "ID";
-    let record = id;
-    let id = if placeholder { id } else { id.field("id")? };
-    let flag = id.field("flag")?.int("");
-    let code: &[u8] = &head.code[..2];
-    let library = id.ptr("lib");
-    let linked = library != 0 || placeholder;
-    let users_at = if linked || code == b"LI" || id.ptr("override_library") != 0 {
-        id.field("us").and_then(|users| {
-            Some((head.start.checked_add(users.offset())?, users.bytes().try_into().ok()?))
-        })
-    } else {
-        None
-    };
-    Some(Datablock {
-        linked,
-        library,
-        is_library: code == b"LI",
-        fake_user: flag & ID_FLAG_FAKEUSER != 0,
-        runtime: id.int("tag") & (1 << 2) != 0,
-        always_written: ALWAYS_WRITTEN.iter().any(|kept| kept.as_slice() == code),
-        shapes: if code == b"KE" { record.ptr("from") } else { 0 },
-        users_at,
-    })
+impl Record {
+    fn datablock(&self, head: &Block, bytes: &[u8]) -> (bool, Option<Datablock>) {
+        let Some((record, id)) = bytes.get(..self.size).zip(self.id.as_ref()) else {
+            return (false, None);
+        };
+        let placeholder = id.prefix.is_none();
+        let bytes = match id.prefix {
+            Some(field) => match member(record, field) {
+                Some(bytes) => bytes,
+                None => return (false, None),
+            },
+            None => record,
+        };
+        let library = pointer(bytes, id.lib);
+        let link_candidate = library != 0 && head.code != *b"DATA";
+        let Some(flag) = id.flag.as_ref().and_then(|flag| flag.read(bytes))
+            .filter(|_| head.old != 0 && is_id(head)) else { return (link_candidate, None); };
+        let code: &[u8] = &head.code[..2];
+        let linked = library != 0 || placeholder;
+        let users_at = if linked || code == b"LI" || pointer(bytes, id.override_library) != 0 {
+            id.users.and_then(|field| {
+                let at = id.prefix.map_or(0, |f| f.offset).checked_add(field.offset)?;
+                Some((at, member(bytes, field)?.try_into().ok()?))
+            })
+        } else {
+            None
+        };
+        (link_candidate, Some(Datablock {
+            linked,
+            library,
+            is_library: code == b"LI",
+            fake_user: flag & ID_FLAG_FAKEUSER != 0,
+            runtime: id.tag.as_ref().and_then(|tag| tag.read(bytes)).unwrap_or_default() & (1 << 2) != 0,
+            always_written: ALWAYS_WRITTEN.iter().any(|kept| kept.as_slice() == code),
+            shapes: if code == b"KE" { pointer(record, self.shape) } else { 0 },
+            users_at,
+        }))
+    }
+}
+
+/// Most groups need just one byte of state. Retain user patches and linked
+/// dependencies only for the groups that can need them.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Local {
+    Keep,
+    Drop,
+    KeepIfUsed,
+}
+
+impl Local {
+    fn from_id(id: Option<Datablock>) -> Self {
+        match id {
+            Some(id) if id.runtime => Self::Drop,
+            Some(id) if !id.linked && !id.is_library && !id.always_written
+                && !id.fake_user && id.shapes == 0 => Self::KeepIfUsed,
+            _ => Self::Keep,
+        }
+    }
+
+    fn unused(self, users: usize, session_users: impl FnOnce() -> usize) -> bool {
+        self == Self::Drop || self == Self::KeepIfUsed && users == 0 && session_users() == 0
+    }
+}
+
+impl Datablock {
+    fn follows_written(&self) -> bool {
+        self.linked || self.is_library || self.shapes != 0 || self.users_at.is_some()
+    }
 }
 
 /// Which datablocks a save leaves out, and how many users each written one has among the
 /// written ones.
 struct Written {
     left_out: Vec<bool>,
-    users: HashMap<u64, usize>,
-    /// Per library, the written datablocks linked from it.
-    linked_from: HashMap<u64, usize>,
+    users: Vec<usize>,
+    /// Per library, the written datablocks linked from it. Absent for scenes without links.
+    linked_from: Vec<usize>,
 }
 
 fn decide(
     blocks: &[Block],
     groups: &[Group],
-    ids: &HashMap<u64, usize>,
-    info: &HashMap<usize, Datablock>,
-    targets: &[HashMap<u64, usize>],
+    ids: &FxHashMap<u64, usize>,
+    local: &[Local],
+    special: &FxHashMap<usize, Datablock>,
+    targets: &Targets,
+    mut users: Vec<usize>,
     session_users: &impl Fn(u64) -> usize,
 ) -> Written {
-    let address = |group: usize| {
-        groups
-            .get(group)
-            .and_then(|group| blocks.get(group.head))
-            .map_or(0, |head| head.old)
-    };
-    let mut left_out = vec![false; groups.len()];
+    let address = |group: usize| blocks[groups[group].head].old;
+    // A local datablock is unused when nothing at all points at it: a user that
+    // is itself left out still counts, as it does in Blender's session.
+    let mut left_out: Vec<_> = local.iter().zip(&users).enumerate().map(|(group, (&kind, &users))| {
+        kind.unused(users, || session_users(address(group)))
+    }).collect();
+    let mut pending = Vec::new();
 
-    // A local datablock is unused when nothing at all points at it: what points at it from a
-    // datablock that is itself left out still counts, as it does in Blender's session.
-    let mut pointed_at: HashMap<u64, usize> = HashMap::new();
-    for found in targets {
-        for (target, count) in found {
-            *pointed_at.entry(*target).or_default() += count;
+    let mut linked_from = Vec::new();
+    // Shape keys form an adjacency list by target. Allocate only where such a
+    // relation exists; all pointer targets and user counters themselves are dense.
+    let mut shaped_by = FxHashMap::<usize, Vec<usize>>::default();
+    for (&group, datablock) in special {
+        if !left_out[group] && (datablock.linked || datablock.is_library || datablock.shapes != 0) {
+            pending.push(group);
         }
-    }
-    for (&group, datablock) in info {
-        if datablock.runtime
-            || !datablock.linked
-                && !datablock.is_library
-                && !datablock.always_written
-                && !datablock.fake_user
-                && datablock.shapes == 0
-                && !pointed_at.contains_key(&address(group))
-                && session_users(address(group)) == 0
+        if datablock.linked && !left_out[group]
+            && let Some(&library) = ids.get(&datablock.library)
         {
-            mark(&mut left_out, group);
-        }
-    }
-
-    let mut users: HashMap<u64, usize> = HashMap::new();
-    let mut linked_from: HashMap<u64, usize> = HashMap::new();
-    let mut shaped_by: HashMap<u64, Vec<usize>> = HashMap::new();
-    for (group, found) in targets.iter().enumerate() {
-        if !marked(&left_out, group) {
-            for (target, count) in found {
-                *users.entry(*target).or_default() += count;
+            if linked_from.is_empty() {
+                linked_from.resize(groups.len(), 0usize);
             }
+            linked_from[library] += 1;
+        }
+        if let Some(&shaped) = ids.get(&datablock.shapes) {
+            shaped_by.entry(shaped).or_default().push(group);
         }
     }
-    for (&group, datablock) in info {
-        if datablock.linked && !marked(&left_out, group) {
-            *linked_from.entry(datablock.library).or_default() += 1;
-        }
-        if datablock.shapes != 0 {
-            shaped_by.entry(datablock.shapes).or_default().push(group);
+    // Switch to the users of the written stream. Only debts of deleted groups
+    // need to be visited again, not every edge.
+    if !special.is_empty() {
+        for (group, &skip) in left_out.iter().enumerate() {
+            if skip {
+                for &target in targets.from(group) {
+                    users[target] -= 1;
+                }
+            }
         }
     }
 
     // Linked datablocks, libraries and shape keys follow what is written: each is looked at
-    // again when the last thing that kept it is left out, so the work is one pass over the
-    // pointers however long the chains are.
-    let mut pending: Vec<usize> = info
-        .iter()
-        .filter(|(_, datablock)| datablock.linked || datablock.is_library || datablock.shapes != 0)
-        .map(|(&group, _)| group)
-        .collect();
+    // again when the last thing that kept it is left out.
     while let Some(group) = pending.pop() {
-        if marked(&left_out, group) {
+        if left_out[group] {
             continue;
         }
-        // A block under a datablock code that the schema does not describe as one is never
-        // left out, whatever points at it or is linked from it.
-        let Some(datablock) = info.get(&group) else {
+        let Some(datablock) = special.get(&group) else {
             continue;
         };
-        let unused = users.get(&address(group)).is_none_or(|count| *count == 0);
+        let unused = users[group] == 0;
         let leave_out = if datablock.shapes != 0 {
-            unused
-                && ids
-                    .get(&datablock.shapes)
-                    .is_some_and(|shaped| marked(&left_out, *shaped))
+            unused && ids.get(&datablock.shapes).is_some_and(|&shaped| left_out[shaped])
         } else if datablock.is_library {
-            unused
-                && linked_from
-                    .get(&address(group))
-                    .is_none_or(|count| *count == 0)
+            unused && linked_from.get(group).is_none_or(|&count| count == 0)
         } else {
             datablock.linked && !datablock.fake_user && unused
         };
         if !leave_out {
             continue;
         }
-        mark(&mut left_out, group);
-        for (target, count) in targets.get(group).into_iter().flatten() {
-            let Some(left) = users.get_mut(target) else {
-                continue;
-            };
-            *left = left.saturating_sub(*count);
-            if *left == 0
-                && let Some(&user) = ids.get(target)
-            {
-                pending.push(user);
+        left_out[group] = true;
+        for &target in targets.from(group) {
+            users[target] -= 1;
+            if users[target] == 0 {
+                pending.push(target);
             }
         }
         if datablock.linked
-            && let Some(left) = linked_from.get_mut(&datablock.library)
+            && let Some(&library) = ids.get(&datablock.library)
         {
-            *left = left.saturating_sub(1);
-            if *left == 0
-                && let Some(&library) = ids.get(&datablock.library)
-            {
+            linked_from[library] -= 1;
+            if linked_from[library] == 0 {
                 pending.push(library);
             }
         }
-        if let Some(keys) = shaped_by.get(&address(group)) {
+        if let Some(keys) = shaped_by.get(&group) {
             pending.extend(keys);
         }
     }
-    Written {
-        left_out,
-        users,
-        linked_from,
-    }
-}
-
-fn marked(flags: &[bool], index: usize) -> bool {
-    flags.get(index).copied().unwrap_or(false)
-}
-
-fn mark(flags: &mut [bool], index: usize) {
-    if let Some(flag) = flags.get_mut(index) {
-        *flag = true;
-    }
+    Written { left_out, users, linked_from }
 }
 
 struct Splice {
@@ -500,64 +626,187 @@ impl<W: Write> Write for SpliceWriter<'_, W> {
     }
 }
 
-/// Plan only the bytes changed by saving: unused blocks, user counts and weak pointers.
-pub(super) fn write_plan(file: &Blend<'_>, session_users: impl Fn(u64) -> usize) -> WritePlan {
-    let blocks = file.blocks();
-    let groups = groups(blocks);
-    let ids: HashMap<u64, usize> = groups
-        .iter()
-        .enumerate()
-        .filter_map(|(index, group)| {
-            let head = blocks.get(group.head)?;
-            // The null address names nothing: no pointer finds a datablock there.
+/// Retain the exact save-specific edges and user counts, not scene payloads. The RNA
+/// reverse index intentionally has different rules for headers, arrays and weak links.
+pub(super) struct Graph {
+    groups: Vec<Group>,
+    ids: FxHashMap<u64, usize>,
+    layouts: Vec<Option<Record>>,
+    local: Vec<Local>,
+    special: FxHashMap<usize, Datablock>,
+    targets: Targets,
+    users: Vec<usize>,
+    weak: Vec<usize>,
+    linked_candidates: Vec<bool>,
+    candidate_count: usize,
+    local_omissions: Option<BTreeSet<usize>>,
+    #[cfg(test)]
+    pub(super) group_scans: usize,
+}
+
+fn inspect(file: &Blend<'_>, blocks: &[Block], head: usize, layouts: &[Option<Record>]) -> (bool, Option<Datablock>) {
+    let block = &blocks[head];
+    layouts.get(block.sdna).and_then(Option::as_ref)
+        .filter(|record| record.id.is_some())
+        .map_or((false, None), |record| record.datablock(block, file.block_payload_at(head).unwrap_or_default()))
+}
+
+impl Graph {
+    pub(super) fn new(file: &Blend<'_>) -> Self {
+        let blocks = file.blocks();
+        let mut groups = Vec::new();
+        let mut weak = Vec::new();
+        let mut layouts: Vec<_> = (0..file.dna().structures().len()).map(|_| None).collect();
+        index_stream(file.dna(), blocks, &mut layouts, &mut groups, &mut weak);
+        let ids = groups.iter().enumerate().filter_map(|(index, group)| {
+            let head = &blocks[group.head];
             (head.old != 0 && is_id(head)).then_some((head.old, index))
-        })
-        .collect();
-    let info: HashMap<usize, Datablock> = ids
-        .values()
-        .filter_map(|&group| {
-            let head = blocks.get(groups.get(group)?.head)?;
-            Some((group, datablock(file, head)?))
-        })
-        .collect();
-    let layouts = layouts(file.dna(), blocks);
-    // Do not wake the worker pool for a scan that fits in one task.
-    const GROUPS_PER_TASK: usize = 8192;
-    let targets: Vec<_> = if groups.len() >= 2 * GROUPS_PER_TASK {
-        groups.par_iter().with_min_len(GROUPS_PER_TASK)
-            .map_init(HashSet::new, |arrays, group| targets(file, group, &ids, &layouts, arrays))
-            .collect()
-    } else {
-        let mut arrays = HashSet::new();
-        groups.iter()
-            .map(|group| targets(file, group, &ids, &layouts, &mut arrays))
-            .collect()
-    };
-    let written = decide(blocks, &groups, &ids, &info, &targets, &session_users);
+        }).collect();
+        let targets = Targets::new(file, &groups, &ids, &layouts);
+        let mut users = vec![0; groups.len()];
+        for target in targets.shards.iter().flat_map(|shard| shard.edges.iter().copied()) {
+            users[target] += 1;
+        }
+        let mut local = Vec::with_capacity(groups.len());
+        let mut linked_candidates = Vec::with_capacity(groups.len());
+        let mut special = FxHashMap::default();
+        let mut candidate_count = 0;
+        for (group, range) in groups.iter().enumerate() {
+            let (candidate, data) = inspect(file, blocks, range.head, &layouts);
+            linked_candidates.push(candidate);
+            candidate_count += usize::from(candidate);
+            local.push(Local::from_id(data));
+            if let Some(data) = data.filter(Datablock::follows_written) {
+                special.insert(group, data);
+            }
+        }
+        Self {
+            #[cfg(test)]
+            group_scans: groups.len(),
+            groups, ids, layouts, local, special, targets, users, weak, linked_candidates,
+            candidate_count, local_omissions: None,
+        }
+    }
+
+    pub(super) fn linked(&self, file: &Blend<'_>) -> bool {
+        // Keep the writer's exact validation of library and placeholder records. Avoid
+        // constructing a Value per block when the raw records have no library pointer.
+        file.ids("LI").next().is_some() || (self.candidate_count != 0 && file.linked_ids().next().is_some())
+    }
+
+    /// Re-read only owners named by the payload journal. Return whether the
+    /// previous plan must be replaced, or `None` when a global might have changed.
+    pub(super) fn refresh(&mut self, file: &Blend<'_>, edits: PayloadEdits) -> Option<bool> {
+        if edits.owners.is_empty() && !edits.offsets_changed {
+            return Some(false);
+        }
+        if edits.owners.iter().any(|owner| !self.ids.contains_key(owner)) {
+            return None;
+        }
+        let blocks = file.blocks();
+        if edits.offsets_changed {
+            // DATA edits move serialized positions but preserve all owner indices.
+            // Rebuild only the block ranges, not the untouched groups' edges or counts.
+            let old_len = self.groups.len();
+            index_stream(file.dna(), blocks, &mut self.layouts, &mut self.groups, &mut self.weak);
+            if self.groups.len() != old_len {
+                return None;
+            }
+        }
+        let mut changed = edits.offsets_changed;
+        let mut arrays = FxHashSet::default();
+        let mut edges = Vec::new();
+        let mut dirty = FxHashSet::default();
+        for owner in edits.owners {
+            let group = self.ids[&owner];
+            #[cfg(test)]
+            { self.group_scans += 1; }
+            let range = &self.groups[group];
+            let (candidate, data) = inspect(file, blocks, range.head, &self.layouts);
+            // A linked candidate may have edited the ID.name used by linked_ids.
+            changed |= candidate || self.linked_candidates[group]
+                || self.weak.get(self.weak.partition_point(|&i| i < range.head)).is_some_and(|&i| i < range.end);
+            self.candidate_count -= usize::from(std::mem::replace(&mut self.linked_candidates[group], candidate));
+            self.candidate_count += usize::from(candidate);
+            let local = Local::from_id(data);
+            changed |= std::mem::replace(&mut self.local[group], local) != local;
+            let special = data.filter(Datablock::follows_written);
+            if self.special.get(&group) != special.as_ref() {
+                changed = true;
+                if let Some(data) = special {
+                    self.special.insert(group, data);
+                } else {
+                    self.special.remove(&group);
+                }
+            }
+            dirty.insert(group);
+
+            edges.clear();
+            targets(file, &self.groups[group], &self.ids, &self.layouts, &mut arrays, &mut edges);
+            let old = self.targets.from(group);
+            if old == edges {
+                continue;
+            }
+            changed = true;
+            for &target in old {
+                self.users[target] -= 1;
+                dirty.insert(target);
+            }
+            for &target in &edges {
+                self.users[target] += 1;
+                dirty.insert(target);
+            }
+            edges = self.targets.edits.insert(group, edges).unwrap_or_default();
+        }
+        if !self.special.is_empty() || !self.weak.is_empty() {
+            self.local_omissions = None;
+        } else if let Some(omissions) = &mut self.local_omissions {
+            for group in dirty {
+                if self.local[group].unused(self.users[group], || 0) {
+                    omissions.insert(group);
+                } else {
+                    omissions.remove(&group);
+                }
+            }
+        }
+        Some(changed)
+    }
+
+    pub(super) fn plan(&mut self, file: &Blend<'_>) -> WritePlan {
+        if self.special.is_empty() && self.weak.is_empty() {
+            let omissions = self.local_omissions.get_or_insert_with(|| {
+                self.local.iter().zip(&self.users).enumerate().filter_map(|(group, (&kind, &users))| {
+                    kind.unused(users, || 0).then_some(group)
+                }).collect()
+            });
+            return WritePlan(omissions.iter().map(|&group| omit(file, &self.groups[group])).collect());
+        }
+        plan_with_users(self, file, |_| 0)
+    }
+}
+
+pub(super) fn plan_with_users(graph: &Graph, file: &Blend<'_>, session_users: impl Fn(u64) -> usize) -> WritePlan {
+    let blocks = file.blocks();
+    let Graph { groups, ids, local, special, targets, users, weak, .. } = graph;
+    let written = decide(blocks, groups, ids, local, special, targets, users.clone(), &session_users);
 
     let endian = file.header().endian;
     let mut changes = Vec::new();
     // Linked data stores the users the stream shows for it, so whoever reads the file next
     // finds counts that are true of it.
-    for (&group, datablock) in &info {
-        if marked(&written.left_out, group) {
+    for (&group, datablock) in special {
+        if written.left_out[group] {
             continue;
         }
-        let Some((at, previous)) = datablock.users_at else {
+        let Some((offset, previous)) = datablock.users_at else {
             continue;
         };
-        let Some(old) = groups
-            .get(group)
-            .and_then(|group| blocks.get(group.head))
-            .map(|head| head.old)
-        else {
-            continue;
-        };
-        let mut users =
-            written.users.get(&old).copied().unwrap_or(0) + usize::from(datablock.fake_user)
-                + session_users(old);
+        let head = &blocks[groups[group].head];
+        let Some(at) = head.start.checked_add(offset) else { continue };
+        let old = head.old;
+        let mut users = written.users[group] + usize::from(datablock.fake_user) + session_users(old);
         if datablock.is_library {
-            users += written.linked_from.get(&old).copied().unwrap_or(0);
+            users += written.linked_from.get(group).copied().unwrap_or(0);
         }
         if datablock.always_written {
             users = users.max(1);
@@ -583,7 +832,7 @@ pub(super) fn write_plan(file: &Blend<'_>, session_users: impl Fn(u64) -> usize)
         if stride >= width {
             for field in ["subitem_reference_id", "subitem_local_id"] {
                 let Some(field) = file.dna().field(sdna, field) else { continue };
-                for block in blocks.iter().filter(|b| b.sdna == sdna) {
+                for block in weak.iter().map(|&i| &blocks[i]) {
                     for (i, element) in file.payload(block).chunks_exact(stride).take(block.count).enumerate() {
                         let Some(slot) = element.get(field.offset..field.offset + width) else { continue };
                         let address = match slot.try_into() {
@@ -593,7 +842,7 @@ pub(super) fn write_plan(file: &Blend<'_>, session_users: impl Fn(u64) -> usize)
                                 Err(_) => continue,
                             },
                         };
-                        if ids.get(&address).is_some_and(|&group| marked(&written.left_out, group)) {
+                        if ids.get(&address).is_some_and(|&group| written.left_out[group]) {
                             let at = block.start + i * stride + field.offset;
                             changes.push(Splice { start: at, end: at + width, replacement: [0; 8], len: width });
                         }
@@ -603,18 +852,9 @@ pub(super) fn write_plan(file: &Blend<'_>, session_users: impl Fn(u64) -> usize)
         }
     }
 
-    let block_size = file.header().block_size();
-    for (index, group) in groups.iter().enumerate() {
-        if marked(&written.left_out, index) {
-            let last = &blocks[group.end - 1];
-            changes.push(Splice {
-                start: blocks[group.head].start - block_size,
-                end: last.start + last.len,
-                replacement: [0; 8],
-                len: 0,
-            });
-        }
-    }
+    changes.extend(groups.iter().enumerate().filter_map(|(i, group)| {
+        written.left_out[i].then(|| omit(file, group))
+    }));
     // A deleted group can cover a weak pointer patch. Keep only the deletion.
     changes.sort_unstable_by_key(|s| (s.start, std::cmp::Reverse(s.end)));
     let mut end = 0;
@@ -627,6 +867,24 @@ pub(super) fn write_plan(file: &Blend<'_>, session_users: impl Fn(u64) -> usize)
     });
     WritePlan(changes)
 }
+
+fn omit(file: &Blend<'_>, group: &Group) -> Splice {
+    let blocks = file.blocks();
+    let last = &blocks[group.end - 1];
+    Splice {
+        start: blocks[group.head].start - file.header().block_size(),
+        end: last.start + last.len,
+        replacement: [0; 8],
+        len: 0,
+    }
+}
+
+#[cfg(test)]
+/// Plan only the bytes changed by saving: unused blocks, user counts and weak pointers.
+pub(super) fn write_plan(file: &Blend<'_>, session_users: impl Fn(u64) -> usize) -> WritePlan {
+    plan_with_users(&Graph::new(file), file, session_users)
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::super::testkit::Harness;

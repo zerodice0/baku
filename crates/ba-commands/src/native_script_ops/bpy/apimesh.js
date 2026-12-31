@@ -26,7 +26,8 @@ function __apiMatrixRows(m) {
   }
   return m;
 }
-const __apiTangents = new Map();
+const __apiTangents = new Map(), __apiSnapshotTangents = new WeakMap();
+function __apiTangentCache(h) { return typeof h === "function" ? __apiSnapshotTangents : __apiTangents; }
 const __apiMeshColumns = new Map();
 function __apiMeshColumn(h,column) {
   const epoch=__apiMeshCall(h,"epoch");
@@ -45,17 +46,20 @@ function __apiMeshMembers(p, type) {
   else if (type === "Object") __apiObjectMembers(p);
   else if (type === "Armature" || type === "Bone" || type === "PoseBone") __apiRigMembers(p, type);
 }
+function __apiLoopTriangle([loops, vertices, polygon_index, normal, split_normals, area, material_index, use_smooth, center], index) {
+  return __typedValue({
+    loops: __custom_vec(3, undefined, () => loops),
+    vertices: __custom_vec(3, undefined, () => vertices),
+    edge_keys: __apiFaceEdgeKeys(vertices), polygon_index, normal: __apiVector(normal),
+    split_normals: split_normals.map(__apiVector), center: __apiVector(center),
+    area, material_index, use_smooth, index,
+  }, "MeshLoopTriangle");
+}
 function __apiAuthoredMeshMembers(p) {
   __method(p,"validate_material_indices",function () {return __host.apimeshCurve(this.__h,"validate_material_indices");});
   __method(p, "calc_loop_triangles", function () { __apiMeshCall(this.__h, "triangulate"); });
   __member(p, "loop_triangles", function () {
-    return __apiArray(() => __apiMeshCall(this.__h, "triangles"), ([loops, vertices, polygon_index, normal, split_normals, area, material_index, use_smooth, center], index) => __typedValue({
-      loops: __custom_vec(3, undefined, () => loops),
-      vertices: __custom_vec(3, undefined, () => vertices),
-      edge_keys: __apiFaceEdgeKeys(vertices), polygon_index, normal: __apiVector(normal),
-      split_normals: split_normals.map(__apiVector), center: __apiVector(center),
-      area, material_index, use_smooth, index,
-    }, "MeshLoopTriangle"));
+    return __apiArray(() => __apiMeshCall(this.__h, "triangles"), __apiLoopTriangle);
   });
   __member(p, "loop_triangle_polygons", function () { return __apiArray(() => __apiMeshCall(this.__h, "triangle_polygons"), value => __typedValue({value}, "ReadOnlyInteger")); });
   for (const [name, domain] of [["vertex_normals", "POINT"], ["polygon_normals", "FACE"], ["corner_normals", "CORNER"]]) {
@@ -66,10 +70,11 @@ function __apiAuthoredMeshMembers(p) {
   }
   for (const name of ["normals_domain", "has_custom_normals"]) __member(p, name, function () { return __apiMeshCall(this.__h, name); });
   __method(p, "calc_tangents", function (uvmap) {
-    __apiTangents.delete(this.__h);
-    __apiTangents.set(this.__h, __apiMeshCall(this.__h, "tangents", uvmap?.uvmap ?? uvmap ?? ""));
+    const h = this.__h, cache = __apiTangentCache(h);
+    cache.delete(h);
+    cache.set(h, __apiMeshCall(h, "tangents", uvmap?.uvmap ?? uvmap ?? ""));
   });
-  __method(p, "free_tangents", function () { __apiTangents.delete(this.__h); });
+  __method(p, "free_tangents", function () { __apiTangentCache(this.__h).delete(this.__h); });
   for (const [name, fromVertices] of [["normals_split_custom_set", false], ["normals_split_custom_set_from_vertices", true]]) {
     __method(p, name, function (normals) {
       const sequence = normals?.normals ?? normals;
@@ -81,7 +86,7 @@ function __apiAuthoredMeshMembers(p) {
   }
   __method(p, "set_sharp_from_angle", function (angle) { __apiMeshCall(this.__h, "sharp_from_angle", angle?.angle ?? angle ?? Math.PI); });
   for (const [name, op] of [["split_faces", "split"], ["flip_normals", "flip"], ["clear_geometry", "clear"]]) {
-    __method(p, name, function () { __apiMeshCall(this.__h, op); __apiTangents.delete(this.__h); });
+    __method(p, name, function () { __apiMeshCall(this.__h, op); __apiTangentCache(this.__h).delete(this.__h); });
   }
   __method(p, "transform", function (matrix, shapeKeys = false) {
     if (matrix?.matrix !== undefined) { shapeKeys = matrix.shape_keys; matrix = matrix.matrix; }
@@ -172,10 +177,10 @@ function __apiMeshElement(e, type, temporary, index) {
     __member(e, "edge_keys", function () { return __apiFaceEdgeKeys((bound ? e : this).vertices); });
     __member(e, "flip", function () {
       const row = ref(this);
-      return row.flip ??= () => { __apiMeshCall(row.h, "flip", row.i); __apiTangents.delete(row.h); };
+      return row.flip ??= () => { __apiMeshCall(row.h, "flip", row.i); __apiTangentCache(row.h).delete(row.h); };
     });
   } else if (type === "loops") {
-    const tangent = row => { const {h,i} = ref(row); return __apiTangents.get(h)?.[i]; };
+    const tangent = row => { const {h,i} = ref(row); return __apiTangentCache(h).get(h)?.[i]; };
     __member(e, "normal", function () { const {h,i} = ref(this); return __apiVector(__apiMeshColumn(h,"CORNER")[i]); });
     __member(e, "tangent", function () { return __apiVector(tangent(this)?.slice(0,3) ?? [0,0,0]); });
     __member(e, "bitangent_sign", function () { return tangent(this)?.[3] ?? 0; });

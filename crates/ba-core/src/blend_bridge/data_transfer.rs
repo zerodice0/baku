@@ -1096,7 +1096,7 @@ fn compute_vertex_normals(mesh: &Mesh, face_normals: &[[f32; 3]]) -> Vec<[f32; 3
             corners = Some(std::borrow::Cow::Borrowed(values.as_slice())),
         Some(CustomNormals::Encoded(MeshDomain::Corner, pairs)) if pairs.len() == mesh.corner_verts.len() =>
             corners = fan_normals_ensured(mesh, face_normals, Some(pairs)).map(std::borrow::Cow::Owned),
-        _ if mesh.normals.len() == mesh.positions.len() => return mesh.normals.clone(),
+        _ if mesh.normals.len() == mesh.positions.len() => return mesh.normals.to_vec(),
         _ => {}
     }
     let mut sums = vec![Vec3::ZERO; mesh.positions.len()];
@@ -2201,9 +2201,7 @@ fn transfer_vgroups(
         _ => return,
     };
 
-    if out.weights.len() != out.positions.len() {
-        out.weights.resize(out.positions.len(), Vec::new());
-    }
+    out.weights.resize_empty(out.positions.len());
     if selected_src.is_empty() {
         return;
     }
@@ -2304,13 +2302,12 @@ fn transfer_vgroups(
         layer_pairs.retain(|&(_, dest)| (dest as usize) < original_groups);
     }
 
-    // Transfer weights per mapped layer pair (`vgroups_datatransfer_interp`).
-    for (idx_src, idx_dst) in layer_pairs {
-        for (v_dst, entry) in vmap.iter().enumerate() {
-            let (indices, weights) = entry.as_slices();
-            if indices.is_empty() {
-                continue;
-            }
+    // Each destination row is independent. Keep layer order inside the row.
+    out.weights = out.weights.edited_rows(out.weights.len(), |v_dst, dst_list| {
+        let Some(entry) = vmap.get(v_dst) else { return };
+        let (indices, weights) = entry.as_slices();
+        if indices.is_empty() { return; }
+        for &(idx_src, idx_dst) in &layer_pairs {
             let factor = settings.mix_factor * vert_mask.map_or(1.0, |m| m[v_dst]);
             let mut weight_src = 0.0f32;
             let mut has_dw_sources = false;
@@ -2323,7 +2320,6 @@ fn transfer_vgroups(
                 }
             }
 
-            let dst_list = &mut out.weights[v_dst];
             let dst_pos = dst_list.iter().position(|&(g, _)| g == idx_dst);
             let weight_dst = if let Some(pos) = dst_pos {
                 dst_list[pos].1
@@ -2345,7 +2341,7 @@ fn transfer_vgroups(
                 dst_list.push((idx_dst, mixed));
             }
         }
-    }
+    });
 }
 
 struct UvLayer {
@@ -2834,7 +2830,7 @@ pub(super) fn apply(
                 "sharp_edge", MeshDomain::Edge, &sharp,
             ));
             out.custom_normals = Some(CustomNormals::Encoded(MeshDomain::Corner, encoded));
-            out.sharp_edge = sharp;
+            out.sharp_edge = sharp.into();
         } else {
             out.custom_normals.clone_from(&mesh.custom_normals);
         }
@@ -3570,7 +3566,7 @@ impl crate::dom::NativeEngine {
                 "sharp_edge" if src.sharp_edge.len() == src.edges.len() && !src.sharp_edge.is_empty() =>
                     Some(Column::Ints(src.sharp_edge.iter().copied().map(i32::from).collect())),
                 "crease_edge" if src.crease_edges.len() == src.edges.len() && !src.crease_edges.is_empty() =>
-                    Some(Column::Floats(src.crease_edges.clone())),
+                    Some(Column::Floats(src.crease_edges.to_vec())),
                 _ => Self::mesh_attribute_column(src_data, name)?,
             }) else { return Ok(()); };
             let n = count(src);
@@ -3733,7 +3729,7 @@ impl crate::dom::NativeEngine {
         match data_types {
             DT_TYPE_MDEFORMVERT => {
                 for name in &out.vertex_groups[mesh.vertex_groups.len()..] { self.vertex_group_new(dest, name)?; }
-                self.replace_object_weights(dest, &out.weights)?;
+                self.replace_object_weights(dest, &out.weights.to_rows())?;
             }
             DT_TYPE_UV => {
                 for layer in &out.uv_maps {

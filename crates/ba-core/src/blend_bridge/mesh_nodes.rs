@@ -767,20 +767,20 @@ impl Geo {
         );
         let custom_normals = mesh.custom_normals.is_some();
         let mut geo = Geo {
-            positions: mesh.positions.clone(),
-            edges: mesh.edges.clone().into(),
-            corner_verts: mesh.corner_verts.clone().into(),
-            corner_edges: mesh.corner_edges.clone().into(),
+            positions: mesh.positions.to_vec(),
+            edges: mesh.edges.shared_vec().map(Into::into).unwrap_or_default(),
+            corner_verts: mesh.corner_verts.shared_vec().map(Into::into).unwrap_or_default(),
+            corner_edges: mesh.corner_edges.shared_vec().map(Into::into).unwrap_or_default(),
             face_offsets: if mesh.corner_verts.is_empty() {
                 MeshArray::default()
             } else {
-                mesh.face_offsets.clone().into()
+                mesh.face_offsets.shared_vec().map(Into::into).unwrap_or_default()
             },
             groups: mesh.vertex_groups.clone(),
-            weights: if mesh.weights.iter().all(Vec::is_empty) {
-                Vec::new()
+            weights: if mesh.weights.has_entries() {
+                mesh.weights.iter().map(<[_]>::to_vec).collect()
             } else {
-                mesh.weights.clone()
+                Vec::new()
             },
             materials: materials.to_vec(),
             complete: false,
@@ -888,7 +888,7 @@ impl Geo {
             geo.attrs.push(Attr {
                 name: "material_index".into(),
                 domain: Domain::Face,
-                data: Data::Int(mesh.material_indices.clone()),
+                data: Data::Int(mesh.material_indices.to_vec()),
                 storage: Storage::Unsure,
             });
         }
@@ -897,7 +897,7 @@ impl Geo {
             geo.attrs.push(Attr {
                 name: "sharp_face".into(),
                 domain: Domain::Face,
-                data: Data::Bool(mesh.sharp_face.clone()),
+                data: Data::Bool(mesh.sharp_face.to_vec()),
                 storage: Storage::Unsure,
             });
         }
@@ -906,7 +906,7 @@ impl Geo {
             geo.attrs.push(Attr {
                 name: "sharp_edge".into(),
                 domain: Domain::Edge,
-                data: Data::Bool(mesh.sharp_edge.clone()),
+                data: Data::Bool(mesh.sharp_edge.to_vec()),
                 storage: Storage::Unsure,
             });
         }
@@ -1324,20 +1324,20 @@ impl Geo {
     /// every material used by a face must be bound to one.
     pub(super) fn to_mesh(&self, materials: &[u64], slots: &[u64]) -> Result<BlendMesh> {
         let mut mesh = self.mesh_shell(materials, slots, true)?;
-        mesh.weights.resize(self.positions.len(), Vec::new());
+        mesh.weights.resize_empty(self.positions.len());
         let faces = self.face_count();
-        mesh.positions.clone_from(&self.positions);
-        mesh.edges = self.edges.to_vec();
-        mesh.corner_verts = self.corner_verts.to_vec();
-        mesh.corner_edges = self.corner_edges.to_vec();
-        mesh.face_offsets = if faces == 0 { vec![0] } else { self.face_offsets.to_vec() };
+        mesh.positions = self.positions.clone().into();
+        mesh.edges = self.edges.to_vec().into();
+        mesh.corner_verts = self.corner_verts.to_vec().into();
+        mesh.corner_edges = self.corner_edges.to_vec().into();
+        mesh.face_offsets = if faces == 0 { vec![0].into() } else { self.face_offsets.to_vec().into() };
         Ok(mesh)
     }
 
     fn mesh_shell(&self, materials: &[u64], slots: &[u64], copy_weights: bool) -> Result<BlendMesh> {
         let mut mesh = self.mesh_payload_impl(copy_weights)?;
         let faces = self.face_count();
-        mesh.material_indices = self.mesh_material_indices(materials, slots, faces)?;
+        mesh.material_indices = self.mesh_material_indices(materials, slots, faces)?.into();
         mesh.sharp_face.resize(faces, false);
         mesh.sharp_edge.resize(self.edges.len(), false);
         Ok(mesh)
@@ -1346,13 +1346,13 @@ impl Geo {
     pub(super) fn take_mesh(&mut self) -> Result<BlendMesh> {
         let mut mesh = self.mesh_shell(&self.materials, &self.materials, false)?;
         let has_faces = self.face_count() != 0;
-        mesh.weights = std::mem::take(&mut self.weights);
-        if !mesh.vertex_groups.is_empty() { mesh.weights.resize(self.positions.len(), Vec::new()); }
-        mesh.positions = std::mem::take(&mut self.positions);
-        mesh.edges = std::mem::take(&mut self.edges).into_vec();
-        mesh.corner_verts = std::mem::take(&mut self.corner_verts).into_vec();
-        mesh.corner_edges = std::mem::take(&mut self.corner_edges).into_vec();
-        mesh.face_offsets = if has_faces { std::mem::take(&mut self.face_offsets).into_vec() } else { vec![0] };
+        mesh.weights = std::mem::take(&mut self.weights).into();
+        if !mesh.vertex_groups.is_empty() { mesh.weights.resize_empty(self.positions.len()); }
+        mesh.positions = std::mem::take(&mut self.positions).into();
+        mesh.edges = std::mem::take(&mut self.edges).into_vec().into();
+        mesh.corner_verts = std::mem::take(&mut self.corner_verts).into_vec().into();
+        mesh.corner_edges = std::mem::take(&mut self.corner_edges).into_vec().into();
+        mesh.face_offsets = if has_faces { std::mem::take(&mut self.face_offsets).into_vec().into() } else { vec![0].into() };
         Ok(mesh)
     }
 
@@ -1580,10 +1580,10 @@ impl Geo {
             }
         }).collect();
         Ok(BlendMesh {
-            sharp_face: flags("sharp_face", Domain::Face)?,
-            sharp_edge: flags("sharp_edge", Domain::Edge)?,
+            sharp_face: flags("sharp_face", Domain::Face)?.into(),
+            sharp_edge: flags("sharp_edge", Domain::Edge)?.into(),
             vertex_groups: self.groups.clone(),
-            weights: if copy_weights { self.weights.clone() } else { Vec::new() },
+            weights: (if copy_weights { self.weights.clone() } else { Vec::new() }).into(),
             uvs,
             uv_maps,
             float2_attributes,

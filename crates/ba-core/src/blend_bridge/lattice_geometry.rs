@@ -490,7 +490,7 @@ pub(super) fn apply_in_stack(
         )?
     };
     let mut out = mesh.clone();
-    out.positions = positions;
+    out.positions = positions.into();
     out.custom_normals = None;
     out.normals.clear();
     Some(out)
@@ -528,7 +528,7 @@ pub(super) fn apply(file: &Blend<'_>, owner: &Object, old: u64, mesh: &Mesh) -> 
         None,
     )?;
     let mut out = mesh.clone();
-    out.positions = positions;
+    out.positions = positions.into();
     out.custom_normals = None;
     out.normals.clear();
     Some(out)
@@ -596,7 +596,7 @@ pub(crate) fn grease_pencil_lattice(
         return None;
     }
     let hooks=Hooks {resolve,world:cage_world};
-    let mesh = Mesh { positions: points, ..Mesh::default() };
+    let mesh = Mesh { positions: points.into(), ..Mesh::default() };
     deform_with_owner_world(modifier.file(),modifier,cage,&mesh,&mesh.positions,target_world,cage_world,Some(&hooks))
 }
 
@@ -693,7 +693,7 @@ fn deform_with_owner_world(
         let prepared = shape::prepare(
             &keys,
             &Mesh {
-                positions: control,
+                positions: control.into(),
                 ..Mesh::default()
             },
         )

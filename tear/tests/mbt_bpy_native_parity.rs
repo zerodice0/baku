@@ -326,7 +326,7 @@ mod native {
                 for mesh in file.meshes() {
                     let mesh = mesh?;
                     if let Some(o) = file.objects().find(|o| o.data == mesh.old) {
-                        result.insert(o.name, mesh.positions);
+                        result.insert(o.name, mesh.positions.into_vec());
                     }
                 }
                 Ok(result)

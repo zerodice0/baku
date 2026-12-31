@@ -59,7 +59,7 @@ pub(super) fn stage_cage(
     let space = u8::from(modifier.int("adaptive_space") == 1);
     let size = if space == 0 { modifier.float("adaptive_pixel_size") } else { modifier.float("adaptive_object_edge_length") };
     let normal_storage;
-    let normals = if cage.normals.len() == vertices {
+    let normals: &[[f32; 3]] = if cage.normals.len() == vertices {
         &cage.normals
     } else {
         normal_storage = mesh::vertex_normals(&cage.positions, &cage.corner_verts, &cage.face_offsets, cage.custom_normals.as_ref())?;

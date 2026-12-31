@@ -295,7 +295,7 @@ impl NativeEngine {
             && let Some(block)=data.list("block").nth(raw.int("shapenr").max(1) as usize-1)
         {
             let shape=self.key_block_points(self.handle(Key::data(data.old(),block.old()))?)?;
-            if shape.len()==mesh.positions.len() {mesh.positions=shape;}
+            if shape.len()==mesh.positions.len() {mesh.positions=shape.into();}
         }
         Ok(mesh)
     }
@@ -319,7 +319,7 @@ impl NativeEngine {
             if edit_cage_aligned(&mesh,&evaluated) {
                 mesh.positions=evaluated.positions;
             }else{
-                if let Some(points)=mapped_edit_cage_positions(&mesh,&evaluated) {mesh.positions=points;}
+                if let Some(points)=mapped_edit_cage_positions(&mesh,&evaluated) {mesh.positions=points.into();}
                 surface=Some(evaluated);
             }
         }

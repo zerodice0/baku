@@ -170,7 +170,8 @@ fn invalid(reason: impl Into<String>) -> CommandError {
 // Script writes are scoped to the synchronous host call, not a document checkpoint.
 // Opening or rolling back a document must not lose the enclosing script's write history.
 thread_local! {
-    static SCRIPT_WRITES: RefCell<Option<BTreeSet<PathBuf>>> = const { RefCell::new(None) };
+    // The boolean records whether this exact path was absent before the first write.
+    static SCRIPT_WRITES: RefCell<Option<BTreeMap<PathBuf, bool>>> = const { RefCell::new(None) };
 }
 
 pub(crate) struct ScriptWrites(bool);
@@ -181,7 +182,7 @@ impl ScriptWrites {
             if writes.is_some() {
                 false
             } else {
-                *writes = Some(BTreeSet::new());
+                *writes = Some(BTreeMap::new());
                 true
             }
         }))
@@ -192,7 +193,11 @@ impl ScriptWrites {
             if let Some(writes) = writes
                 && let Ok(path) = file_rollback::file_key(path)
             {
-                writes.insert(path);
+                writes.entry(path).or_insert_with_key(|path| {
+                    std::fs::symlink_metadata(path).is_err_and(|error| {
+                        error.kind() == std::io::ErrorKind::NotFound
+                    })
+                });
             }
         });
     }
@@ -207,11 +212,18 @@ impl Drop for ScriptWrites {
 }
 
 fn script_wrote(path: &Path) -> bool {
+    script_write_affects(path, false)
+}
+
+fn script_write_affects(path: &Path, allow_created: bool) -> bool {
     SCRIPT_WRITES.with_borrow(|writes| {
         writes.as_ref().is_some_and(|writes| {
             !writes.is_empty()
                 && file_rollback::file_key(path).is_ok_and(|key| {
-                    writes.iter().any(|written| written.starts_with(&key) || key.starts_with(written))
+                    writes.iter().any(|(written, created)| {
+                        (written.starts_with(&key) || key.starts_with(written))
+                            && !(allow_created && *created && key == *written)
+                    })
                 })
         })
     })
@@ -274,8 +286,7 @@ impl Inputs {
             .as_deref()
             .or(self.live_cache.as_deref())
     }
-    /// A journal restore put the known bytes of a tracked input back, possibly
-    /// with a new inode. Re-stamp only that file, not newly discovered siblings.
+    /// Stamp the exact input just loaded, not newly discovered siblings.
     pub fn loaded(&mut self, path: &Path) {
         let path = self.resolve_loaded(path);
         let mut member = false;
@@ -289,6 +300,22 @@ impl Inputs {
         }
         if !member || self.files.contains_key(&path) {
             self.files.insert(path.clone(), load(&path));
+        }
+    }
+
+    /// A journal restore can change the inode or timestamp, but does not authorize
+    /// bytes the session never observed at a load boundary.
+    pub(crate) fn restamp_restored(&mut self, path: &Path) {
+        let path = self.resolve_loaded(path);
+        let Some(now) = Frame::read(&path) else { return };
+        let same = |before: &Frame| before.stamp.same(&now.stamp);
+        for sequence in self.sequences.values_mut() {
+            if sequence.frames.get(&path).and_then(Option::as_ref).is_some_and(same) {
+                std::sync::Arc::make_mut(&mut sequence.frames).insert(path.clone(), Some(now.clone()));
+            }
+        }
+        if let Some(State::Loaded(before)) = self.files.get_mut(&path) && same(before) {
+            *before = now;
         }
     }
 

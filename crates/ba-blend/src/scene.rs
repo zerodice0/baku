@@ -3,7 +3,7 @@
 //! All records are snapshots copied from the file; edits go through the
 //! fixed-size transform setters on [`Blend`].
 
-use crate::{Blend, Error, Result, Value};
+use crate::{Blend, Error, Result, Value, dna::Field};
 use std::collections::HashSet;
 use std::fmt;
 
@@ -171,14 +171,6 @@ fn axis_angle_matrix(axis: [f32; 3], angle: f32) -> Mat3 {
     quat_matrix([half.cos(), axis[0] * s, axis[1] * s, axis[2] * s])
 }
 
-fn floats_or<const N: usize>(v: Value<'_>, name: &str, default: [f32; N]) -> [f32; N] {
-    v.field(name).map_or(default, |field| field.floats::<N>(""))
-}
-
-fn float_or(v: Value<'_>, name: &str, default: f32) -> f32 {
-    floats_or::<1>(v, name, [default])[0]
-}
-
 fn f32_any(v: Value<'_>, names: &[&str], default: f32) -> f32 {
     for name in names {
         if let Some(f) = v.field(name) {
@@ -188,58 +180,121 @@ fn f32_any(v: Value<'_>, names: &[&str], default: f32) -> f32 {
     default
 }
 
-fn int_any(v: Value<'_>, names: &[&str], default: i64) -> i64 {
-    for name in names {
-        if let Some(f) = v.field(name) {
-            return f.int("");
-        }
-    }
-    default
+#[derive(Debug, Clone, Copy)]
+struct RotationFields {
+    euler: Option<Field>,
+    quat: Option<Field>,
+    axis: Option<Field>,
+    angle: Option<Field>,
 }
 
-fn read_rotation(v: Value<'_>, mode: i32, delta: bool) -> Mat3 {
-    if mode == 0 {
-        let q = if delta {
-            floats_or::<4>(v, "dquat", [1.0, 0.0, 0.0, 0.0])
+impl RotationFields {
+    fn read(self, v: Value<'_>, mode: i32) -> Mat3 {
+        if mode == 0 {
+            quat_matrix(v.member_floats(self.quat, [1., 0., 0., 0.]))
+        } else if mode < 0 {
+            axis_angle_matrix(v.member_floats(self.axis, [0., 1., 0.]), v.member_floats(self.angle, [0.])[0])
         } else {
-            floats_or::<4>(v, "quat", [1.0, 0.0, 0.0, 0.0])
-        };
-        quat_matrix(q)
-    } else if mode < 0 {
-        let axis = if delta {
-            floats_or::<3>(v, "drotAxis", [0.0, 1.0, 0.0])
+            euler_matrix(v.member_floats(self.euler, [0.; 3]), mode)
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ObjectFields {
+    ty: Option<Field>,
+    parent: Option<Field>,
+    parentinv: Option<Field>,
+    loc: Option<Field>,
+    scale: [Option<Field>; 2],
+    mode: Option<Field>,
+    rotation: RotationFields,
+    delta_rotation: RotationFields,
+    dloc: Option<Field>,
+    dscale: Option<Field>,
+    data: Option<Field>,
+    transflag: Option<Field>,
+    dupe: Option<Field>,
+    collections: [Option<Field>; 3],
+    instance: Option<Field>,
+    visibility: [Option<Field>; 2],
+    modifiers: Option<Field>,
+    first_modifier: Option<Field>,
+    totcol: Option<Field>,
+    mat: Option<Field>,
+    matbits: Option<Field>,
+}
+
+impl ObjectFields {
+    fn new(v: Value<'_>) -> Self {
+        let field = |name| v.member_layout(name);
+        let modifiers = field("modifiers");
+        let dna = v.file().dna();
+        let first_modifier = modifiers.filter(|f| !f.pointer).and_then(|f| {
+            let sdna = dna.structure_index_for_type(f.ty).or_else(|| dna.find(dna.type_name(f.ty)))?;
+            dna.field(sdna, "first").copied()
+        });
+        Self {
+            ty: field("type"),
+            parent: field("parent"),
+            parentinv: field("parentinv"),
+            loc: field("loc"),
+            scale: ["scale", "size"].map(field),
+            mode: field("rotmode"),
+            rotation: RotationFields { euler: field("rot"), quat: field("quat"),
+                axis: field("rotAxis"), angle: field("rotAngle") },
+            delta_rotation: RotationFields { euler: field("drot"), quat: field("dquat"),
+                axis: field("drotAxis"), angle: field("drotAngle") },
+            dloc: field("dloc"),
+            dscale: field("dscale"),
+            data: field("data"),
+            transflag: field("transflag"),
+            dupe: field("duplicator_visibility_flag"),
+            collections: ["instance_collection", "dup_group", "dupli_group"].map(field),
+            instance: field("instance_type"),
+            visibility: ["visibility_flag", "restrictflag"].map(field),
+            modifiers,
+            first_modifier,
+            totcol: field("totcol"),
+            mat: field("mat"),
+            matbits: field("matbits"),
+        }
+    }
+
+    fn with<T>(v: Value<'_>, read: impl FnOnce(&Self) -> T) -> T {
+        if !v.is_pointer() && let Some(cache) = v.file().dna().object.get(usize::from(v.sdna())) {
+            read(cache.get_or_init(|| Box::new(Self::new(v))))
         } else {
-            floats_or::<3>(v, "rotAxis", [0.0, 1.0, 0.0])
-        };
-        let angle = if delta {
-            float_or(v, "drotAngle", 0.0)
-        } else {
-            float_or(v, "rotAngle", 0.0)
-        };
-        axis_angle_matrix(axis, angle)
-    } else {
-        let e = if delta {
-            floats_or::<3>(v, "drot", [0.0; 3])
-        } else {
-            floats_or::<3>(v, "rot", [0.0; 3])
-        };
-        euler_matrix(e, mode)
+            read(&Self::new(v))
+        }
+    }
+
+    fn field_or(v: Value<'_>, [a, b]: [Option<Field>; 2]) -> Option<Value<'_>> {
+        a.and_then(|f| v.member(f)).or_else(|| b.and_then(|f| v.member(f)))
+    }
+
+    fn scale(&self, v: Value<'_>) -> [f32; 3] {
+        Self::field_or(v, self.scale).map_or([1.; 3], |f| f.floats(""))
+    }
+
+    fn restrict(&self, v: Value<'_>) -> i64 {
+        Self::field_or(v, self.visibility).map_or(0, |f| f.int(""))
     }
 }
 
 /// Location, rotation and scale of an object with their deltas, before parenting.
 pub fn local_matrix(v: Value<'_>) -> Mat4 {
-    let mode = int_any(v, &["rotmode"], 1) as i32;
-    local_with_deltas(
-        v, floats_or::<3>(v, "loc", [0.0; 3]), object_scale(v),
-        read_rotation(v, mode, false), mode,
-    )
+    ObjectFields::with(v, |fields| {
+        let mode = v.member_int_or(fields.mode, 1) as i32;
+        local_with_deltas(v, fields, v.member_floats(fields.loc, [0.; 3]), fields.scale(v),
+            fields.rotation.read(v, mode), mode)
+    })
 }
 
-fn local_with_deltas(v: Value<'_>, loc: [f32; 3], scale: [f32; 3], rotation: Mat3, mode: i32) -> Mat4 {
-    let dloc = floats_or::<3>(v, "dloc", [0.0; 3]);
-    let dscale = floats_or::<3>(v, "dscale", [1.0; 3]);
-    let rot = mat3_mul(&rotation, &read_rotation(v, mode, true));
+fn local_with_deltas(v: Value<'_>, fields: &ObjectFields, loc: [f32; 3], scale: [f32; 3], rotation: Mat3, mode: i32) -> Mat4 {
+    let dloc = v.member_floats(fields.dloc, [0.; 3]);
+    let dscale = v.member_floats(fields.dscale, [1.; 3]);
+    let rot = mat3_mul(&rotation, &fields.delta_rotation.read(v, mode));
     let mut loc = [loc[0] + dloc[0], loc[1] + dloc[1], loc[2] + dloc[2]];
     if !loc.iter().all(|x| x.is_finite()) {
         loc = [0.0; 3];
@@ -254,10 +309,7 @@ fn local_with_deltas(v: Value<'_>, loc: [f32; 3], scale: [f32; 3], rotation: Mat
 
 /// `Object.parentinv`, or identity where the file leaves it empty.
 pub fn read_parent_inverse(v: Value<'_>) -> Mat4 {
-    let Some(f) = v.field("parentinv") else {
-        return mat4_identity();
-    };
-    let values = f.floats::<16>("");
+    let values = ObjectFields::with(v, |fields| v.member_floats::<16>(fields.parentinv, [0.; 16]));
     if values.iter().all(|x| *x == 0.0) {
         return mat4_identity();
     }
@@ -291,7 +343,7 @@ fn world_matrix(blend: &Blend<'_>, v: Value<'_>, mut parent: u64, mut local: Mat
         chain.push((local, read_parent_inverse(current)));
         current = parent_value;
         local = local_matrix(current);
-        parent = current.ptr("parent");
+        parent = ObjectFields::with(current, |fields| current.member_ptr(fields.parent));
     }
     let mut world = local;
     for (local, parent_inverse) in chain.into_iter().rev() {
@@ -426,11 +478,7 @@ impl fmt::Display for ObjectType {
 
 /// `Object.visibility_flag`, which files store under its former name `restrictflag`.
 pub fn object_restrict_bits(object: crate::Value<'_>) -> i64 {
-    if object.field("visibility_flag").is_some() {
-        object.int("visibility_flag")
-    } else {
-        object.int("restrictflag")
-    }
+    ObjectFields::with(object, |fields| fields.restrict(object))
 }
 
 /// Object display/render visibility flags from `Object.visibility_flag`
@@ -515,41 +563,51 @@ impl MaterialSlot {
     }
 }
 
-fn read_material_slots(blend: &Blend<'_>, v: Value<'_>) -> Vec<MaterialSlot> {
-    let data_value = v.follow("data");
-    let data_totcol = data_value.map_or(0, |d| {
-        if d.ty() == "GreasePencil" {
-            if d.field("material_array_num").is_some() {
-                d.int("material_array_num")
-            } else {
-                d.int("material_array_size")
-            }
+#[derive(Debug, Clone)]
+pub(crate) struct DataMaterialFields {
+    count: [Option<Field>; 2],
+    materials: Option<Field>,
+}
+
+impl DataMaterialFields {
+    fn new(v: Value<'_>) -> Self {
+        let field = |name| v.member_layout(name);
+        if v.ty() == "GreasePencil" {
+            Self { count: ["material_array_num", "material_array_size"].map(field), materials: field("material_array") }
         } else {
-            d.int("totcol")
+            Self { count: [field("totcol"), None], materials: field("mat") }
         }
+    }
+
+    fn with<T>(v: Value<'_>, read: impl FnOnce(&Self) -> T) -> T {
+        if !v.is_pointer() && let Some(cache) = v.file().dna().material_slots.get(usize::from(v.sdna())) {
+            read(cache.get_or_init(|| Box::new(Self::new(v))))
+        } else {
+            read(&Self::new(v))
+        }
+    }
+}
+
+fn read_material_slots(blend: &Blend<'_>, v: Value<'_>, fields: &ObjectFields) -> Vec<MaterialSlot> {
+    let data = fields.data.and_then(|f| v.member(f)).and_then(Value::follow_pointer);
+    let (data_totcol, data_materials) = data.map_or((0, 0), |d| {
+        DataMaterialFields::with(d, |f| {
+            (ObjectFields::field_or(d, f.count).map_or(0, |v| v.int("")), d.member_ptr(f.materials))
+        })
     });
-    let totcol = v.int("totcol").max(data_totcol);
+    let totcol = v.member_int(fields.totcol).max(data_totcol);
     if totcol <= 0 {
         return Vec::new();
     }
-    let obj_ptrs: Vec<u64> = v.pointers("mat").collect();
-    let matbits = v.data("matbits").unwrap_or_default();
-    let data_ptrs: Vec<u64> = data_value
-        .map(|d| {
-            let field = if d.ty() == "GreasePencil" {
-                "material_array"
-            } else {
-                "mat"
-            };
-            d.pointers(field).collect()
-        })
-        .unwrap_or_default();
+    let obj_ptrs = v.local_payload(v.member_ptr(fields.mat)).unwrap_or_default().as_chunks::<8>().0;
+    let matbits = v.local_payload(v.member_ptr(fields.matbits)).unwrap_or_default();
+    let data_ptrs = data.and_then(|d| d.local_payload(data_materials)).unwrap_or_default().as_chunks::<8>().0;
     let available = obj_ptrs.len().max(data_ptrs.len()).max(matbits.len());
     let count = usize::try_from(totcol).unwrap_or(available).min(available);
     let mut out = Vec::with_capacity(count);
     for index in 0..count {
-        let obj_mat = obj_ptrs.get(index).copied().unwrap_or(0);
-        let data_mat = data_ptrs.get(index).copied().unwrap_or(0);
+        let obj_mat = obj_ptrs.get(index).map_or(0, |word| u64::from_le_bytes(*word));
+        let data_mat = data_ptrs.get(index).map_or(0, |word| u64::from_le_bytes(*word));
         let linked = matbits.get(index).copied().unwrap_or(0) != 0;
         let material = if linked { obj_mat } else { data_mat };
         let name = if material == 0 {
@@ -624,7 +682,7 @@ pub fn object_modifier_kinds<'a>(object: Value<'a>) -> impl Iterator<Item = &'st
         .map(|v| modifier_kind(v.field("modifier").unwrap_or(v).int("type") as i32))
 }
 
-fn modifier_kind(id: i32) -> &'static str {
+pub fn modifier_kind(id: i32) -> &'static str {
     match id {
         1 => "SUBSURF",
         2 => "LATTICE",
@@ -834,8 +892,11 @@ fn modifier_summary(v: Value<'_>) -> ModifierSummary {
     }
 }
 
-fn read_modifiers(v: Value<'_>) -> Vec<ModifierSummary> {
-    v.list("modifiers").map(modifier_summary).collect()
+fn read_modifiers(v: Value<'_>, fields: &ObjectFields) -> Vec<ModifierSummary> {
+    let first = fields.modifiers.and_then(|f| v.member(f))
+        .and_then(|list| fields.first_modifier.and_then(|f| list.member(f)))
+        .and_then(Value::follow_pointer);
+    Value::linked_list(first).map(modifier_summary).collect()
 }
 
 /// Typed object record copied from an `OB` block.
@@ -887,40 +948,30 @@ pub struct Object {
 }
 
 pub(crate) fn object_scale(value: Value<'_>) -> [f32; 3] {
-    value.field("scale").or_else(|| value.field("size"))
-        .map_or([1.0; 3], |field| field.floats::<3>(""))
+    ObjectFields::with(value, |fields| fields.scale(value))
 }
 
 impl Object {
     fn from_value(blend: &Blend<'_>, v: Value<'_>) -> Self {
+        ObjectFields::with(v, |fields| Self::decode(blend, v, fields))
+    }
+
+    fn decode(blend: &Blend<'_>, v: Value<'_>, fields: &ObjectFields) -> Self {
         let old = v.old();
         let name = v.id_name().to_string();
-        let (raw_type, parent_ptr, loc, rot, quat, scale, rotmode, data, transflag,
-            duplicator_visibility_flag, instance_collection, instance_type) = v.with_members(
-            &blend.dna().object,
-            ["type", "parent", "loc", "rot", "quat", "scale", "size", "rotmode", "data",
-                "transflag", "duplicator_visibility_flag", "instance_collection", "dup_group",
-                "dupli_group", "instance_type"],
-            |&[ty, parent, loc, rot, quat, scale, size, mode, data, flags, dupe, collection, group, legacy_group, instance]| {
-                let member = |f: Option<crate::dna::Field>| f.and_then(|f| v.member(f));
-                let collection = [collection, group, legacy_group].into_iter()
-                    .map(|f| v.member_ptr(f)).find(|&ptr| ptr != 0).unwrap_or(0);
-                (
-                    v.member_int(ty) as i16,
-                    v.member_ptr(parent),
-                    member(loc).map_or([0.; 3], |f| f.floats("")),
-                    member(rot).map_or([0.; 3], |f| f.floats("")),
-                    member(quat).map_or([1., 0., 0., 0.], |f| f.floats("")),
-                    member(scale).or_else(|| member(size)).map_or([1.; 3], |f| f.floats("")),
-                    member(mode).map_or(1, |f| f.int("")) as i32,
-                    v.member_ptr(data),
-                    v.member_int(flags) as i16,
-                    member(dupe).map_or(3, |f| f.int("")) as u8,
-                    collection,
-                    member(instance).map_or(-1, |f| f.int("")) as i32,
-                )
-            },
-        );
+        let raw_type = v.member_int(fields.ty) as i16;
+        let parent_ptr = v.member_ptr(fields.parent);
+        let loc = v.member_floats(fields.loc, [0.; 3]);
+        let rot = v.member_floats(fields.rotation.euler, [0.; 3]);
+        let quat = v.member_floats(fields.rotation.quat, [1., 0., 0., 0.]);
+        let scale = fields.scale(v);
+        let rotmode = v.member_int_or(fields.mode, 1) as i32;
+        let data = v.member_ptr(fields.data);
+        let transflag = v.member_int(fields.transflag) as i16;
+        let duplicator_visibility_flag = v.member_int_or(fields.dupe, 3) as u8;
+        let instance_collection = fields.collections.into_iter().map(|f| v.member_ptr(f))
+            .find(|&ptr| ptr != 0).unwrap_or(0);
+        let instance_type = v.member_int_or(fields.instance, -1) as i32;
         let ty = ObjectType::from_raw(raw_type);
         let kind = ty.as_str().to_string();
         let parent = if parent_ptr == 0 {
@@ -928,7 +979,7 @@ impl Object {
         } else {
             Some(parent_ptr)
         };
-        let visibility = Visibility::from_object(v);
+        let visibility = Visibility::from_bits(fields.restrict(v));
         let visible = visibility.viewport() && visibility.render();
         let data_name = if data == 0 {
             None
@@ -938,8 +989,8 @@ impl Object {
                 .map(|d| d.id_name().to_string())
                 .filter(|n| !n.is_empty())
         };
-        let material_slots = read_material_slots(blend, v);
-        let modifiers = read_modifiers(v);
+        let material_slots = read_material_slots(blend, v, fields);
+        let modifiers = read_modifiers(v, fields);
         // Keep distinct collection prototypes distinct when a sidecar
         // groups geometry by data ID. These are never Mesh IDs: both
         // fixed-position writes and topology replacement must reject them.
@@ -953,10 +1004,10 @@ impl Object {
         };
         let rotation = match rotmode {
             0 => quat_matrix(quat),
-            mode if mode < 0 => read_rotation(v, mode, false),
+            mode if mode < 0 => fields.rotation.read(v, mode),
             mode => euler_matrix(rot, mode),
         };
-        let local = local_with_deltas(v, loc, scale, rotation, rotmode);
+        let local = local_with_deltas(v, fields, loc, scale, rotation, rotmode);
         let matrix_world = world_matrix(blend, v, parent_ptr, local);
         Self {
             old,
@@ -1489,7 +1540,7 @@ impl<'a> Blend<'a> {
 
     /// Read material assignments without decoding object transforms or modifiers.
     pub fn object_material_slots(&self, object: Value<'_>) -> Vec<MaterialSlot> {
-        read_material_slots(self, object)
+        ObjectFields::with(object, |fields| read_material_slots(self, object, fields))
     }
 
     /// Decode a single object by BHead address. Do not rescan and decode

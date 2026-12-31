@@ -1265,52 +1265,57 @@ pub(super) fn remap_faces<const N: usize>(
     Ok(out)
 }
 
-fn mix_weight_lists(lists: &[&[(u32, f32)]]) -> Vec<(u32, f32)> {
+fn mix_weight_lists(lists: &[&[(u32, f32)]], mixed: &mut Vec<(u32, f32)>) {
     let factor = 1.0 / lists.len() as f32;
-    let mut mixed: Vec<(u32, f32)> = Vec::new();
+    let start = mixed.len();
     for list in lists {
         for &(group, w) in *list {
             if w == 0.0 {
                 continue;
             }
-            if let Some(slot) = mixed.iter_mut().find(|(g, _)| *g == group) {
+            if let Some(slot) = mixed[start..].iter_mut().find(|(g, _)| *g == group) {
                 slot.1 += w * factor;
             } else {
                 mixed.push((group, w * factor));
             }
         }
     }
-    mixed.retain(|(_, w)| *w != 0.0);
-    mixed
+    let mut end = start;
+    for i in start..mixed.len() {
+        if mixed[i].1 != 0. {
+            mixed[end] = mixed[i];
+            end += 1;
+        }
+    }
+    mixed.truncate(end);
 }
 
 pub(super) fn remap_weights(
     op: &Modifier,
     before: &Mesh,
     after: &Mesh,
-    weights: &[Vec<(u32, f32)>],
-) -> Result<Vec<Vec<(u32, f32)>>> {
+    weights: &ba_blend::mesh::DeformWeights,
+) -> Result<ba_blend::mesh::DeformWeights> {
     ensure!(
         weights.len() == before.vertex_count(),
         "invalid weight domain"
     );
     let out = match op {
-        Modifier::Displace(_) => weights.to_vec(),
-        Modifier::Solidify(_) => [weights, weights].concat(),
+        Modifier::Displace(_) => weights.clone(),
+        Modifier::Solidify(_) => weights.iter().chain(weights.iter()).collect(),
         Modifier::Array(a) => {
             let copies = a.count as usize;
             ensure!(
                 before.vertex_count().checked_mul(copies) == Some(after.vertex_count()),
                 "welded array weight transfer"
             );
-            let mut v = Vec::with_capacity(after.vertex_count());
-            for _ in 0..copies {
-                v.extend_from_slice(weights);
-            }
-            v
+            ba_blend::mesh::DeformWeights::from_rows(
+                after.vertex_count(), weights.entry_count().saturating_mul(copies),
+                |i, out| out.extend_from_slice(&weights[i % weights.len()]),
+            )
         }
         Modifier::Subsurf(s) => {
-            let mut values = weights.to_vec();
+            let mut values = weights.clone();
             let mut cur_v = before.vertex_count();
             let mut cur_indices = before.topology.indices.clone();
             let mut cur_offsets = before.topology.face_offsets.clone();
@@ -1325,44 +1330,50 @@ pub(super) fn remap_weights(
             for level in 0..s.levels {
                 let (edges, next_indices, next_offsets, next_v) =
                     subsurf_step_topology(cur_v, &cur_indices, &cur_offsets);
-                let mut next = Vec::with_capacity(next_v);
-                next.extend_from_slice(&values);
-                for &(a, b) in &edges {
-                    next.push(mix_weight_lists(&[
-                        values[a as usize].as_slice(),
-                        values[b as usize].as_slice(),
-                    ]));
-                }
-                let mut scratch = Vec::new();
-                for pair in cur_offsets.windows(2) {
-                    let face = &cur_indices[pair[0] as usize..pair[1] as usize];
-                    scratch.clear();
-                    for &vi in face {
-                        scratch.push(values[vi as usize].as_slice());
-                    }
-                    next.push(mix_weight_lists(&scratch));
-                }
                 // Blender evaluates deform weights in the original ptex face.
                 // Its interpolator keeps groups even at zero coefficient. The
                 // first face visiting an edge supplies that edge's membership.
-                let mut visited = vec![false; next_v - cur_v];
+                let mut owner = vec![usize::MAX; next_v - cur_v];
                 let mut children = Vec::with_capacity(if level + 1 < s.levels { cur_indices.len() } else { 0 });
                 for (&face, range) in parent.iter().zip(cur_offsets.windows(2)) {
                     for i in range[0] as usize..range[1] as usize {
                         if level + 1 < s.levels { children.push(face); }
                         for &point in &next_indices[i * 4 + 1..i * 4 + 3] {
                             let point = point as usize;
-                            if std::mem::replace(&mut visited[point - cur_v], true) { continue; }
-                            let row = &mut next[point];
-                            for &group in &coarse_groups[face] {
-                                if !row.iter().any(|&(g, _)| g == group) {
-                                    row.push((group, 0.0));
-                                }
+                            if owner[point - cur_v] == usize::MAX {
+                                owner[point - cur_v] = face;
                             }
                         }
                     }
                 }
                 parent = children;
+                let mut scratch = Vec::new();
+                let next = ba_blend::mesh::DeformWeights::from_rows(next_v, values.entry_count(), |i, out| {
+                    let start = out.len();
+                    if i < cur_v {
+                        out.extend_from_slice(&values[i]);
+                        return;
+                    }
+                    let added = i - cur_v;
+                    if let Some(&(a, b)) = edges.get(added) {
+                        mix_weight_lists(&[&values[a as usize], &values[b as usize]], out);
+                    } else {
+                        let face = added - edges.len();
+                        scratch.clear();
+                        for &vi in &cur_indices[cur_offsets[face] as usize..cur_offsets[face + 1] as usize] {
+                            scratch.push(&values[vi as usize]);
+                        }
+                        mix_weight_lists(&scratch, out);
+                    }
+                    if let Some(groups) = coarse_groups.get(owner[added]) {
+                        for &group in groups {
+                            if !out[start..].iter().any(|&(g, _)| g == group) {
+                                out.push((group, 0.0));
+                            }
+                        }
+                    }
+                });
+                drop(scratch);
                 values = next;
                 cur_v = next_v;
                 cur_indices = next_indices;
@@ -1631,7 +1642,7 @@ mod tests {
 
         let arm = Modifier::Armature(Armature {
             bones: vec![],
-            weights: vec![],
+            weights: vec![].into(),
             dual_quaternion: false,
         });
         assert!(remap(&arm, &before, &before, &uv).is_err());

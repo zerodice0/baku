@@ -292,7 +292,7 @@ fn original_groups(
         ));
     }
     if mesh.vertex_groups == names && mesh.weights.len() == count {
-        return Ok((names, mesh.weights));
+        return Ok((names, mesh.weights.to_rows()));
     }
     let mut weights = vec![Vec::new(); count];
     for (group, name) in names.iter().enumerate() {

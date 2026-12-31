@@ -600,7 +600,11 @@ impl Inputs {
                 if script_wrote(&path) { State::Unverified } else { load(&path) }
             };
             if matches!(boundary, Boundary::Media(target) if Some(target) == id) {
-                files.insert(path.clone(), stamp());
+                // Loading a newly authored file is its first observation. An overwrite
+                // is not a second chance to approve an existing input in the same run.
+                let first_load = !files.contains_key(&path) && !self.files.contains_key(&path);
+                let state = if script_write_affects(&path, first_load) { State::Unverified } else { load(&path) };
+                files.insert(path.clone(), state);
             } else if !files.contains_key(&path) {
                 let state = self.files.remove(&path).unwrap_or_else(|| match boundary {
                     Boundary::Import => stamp(),

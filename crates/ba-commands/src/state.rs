@@ -118,6 +118,7 @@ pub struct SessionState {
     pub(crate) producer_generation: u64,
     /// Cached scene/producer/sequence digests for the current edit revision.
     pub(crate) digest_cache: DigestCache,
+    pub(crate) save_plan: crate::native_core_ops::session::SavePlanCache,
     /// Counts scripts that touched the live scene, including rolled-back
     /// writes. A read-only inspector can preserve the watch snapshot.
     pub script_touch_epoch: u64,
@@ -253,6 +254,7 @@ impl SessionState {
                 std::time::SystemTime::now(),
             ),
             digest_cache: DigestCache::default(),
+            save_plan: Default::default(),
             script_touch_epoch: 0,
             command_count: 0,
             inputs: Default::default(),

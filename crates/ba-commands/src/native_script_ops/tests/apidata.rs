@@ -261,6 +261,25 @@ return [size,value,after,ob.empty_display_size,ob['empty_display_size']];
 }
 
 #[test]
+fn object_iteration_preserves_identity_and_live_transform_access() {
+    let mut b = Bench::new();
+    assert_eq!(b.result(r#"
+const cube = D.objects.get("Cube");
+const vector = cube.location;
+const graph = C.evaluated_depsgraph_get();
+const evaluated = cube.evaluated_get(graph);
+cube["location"] = 9;
+for (const object of D.objects) {
+  if (object.name === "Cube") {
+    object.location.x = 4;
+    return [object === cube, vector.x, object["location"], object.evaluated_get(graph) === evaluated];
+  }
+}
+"#), json!([true, 4, 9, true]));
+    assert_eq!(b.result(r#"return D.objects.get("Cube").location.x;"#), json!(4));
+}
+
+#[test]
 fn evaluated_mesh_attributes_read_the_same_streams_as_mesh_elements() {
     let mut b = Bench::new();
     let result = b.result(r#"

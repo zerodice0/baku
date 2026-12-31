@@ -2606,7 +2606,7 @@ mod tests {
         assert_eq!(join_objects(&mut e, &targets)?, "FINISHED");
         let mesh = e.mesh_read(active)?;
         assert_eq!(mesh.vertex_groups, ["Shared", "Only Source"]);
-        assert_eq!(mesh.weights, [vec![], vec![(0, 0.25)], vec![], vec![(1, 0.5)], vec![], vec![(0, 0.75)]]);
+        assert_eq!(mesh.weights.to_rows(), [vec![], vec![(0, 0.25)], vec![], vec![(1, 0.5)], vec![], vec![(0, 0.75)]]);
         assert!(e.find(Kind::Object, "Source").is_err());
         Ok(())
     }

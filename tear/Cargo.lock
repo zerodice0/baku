@@ -265,6 +265,7 @@ name = "ba-blend"
 version = "0.7.5"
 dependencies = [
  "brotli-decompressor",
+ "bytemuck",
  "flate2",
  "glam 0.30.10",
  "im",

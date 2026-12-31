@@ -343,8 +343,16 @@ pub(super) fn posed_scene(
     let membership = super::source_scene(blend).and_then(super::members);
     let mut objects: Vec<_> = blend.objects().collect();
     let mut warnings = Vec::new();
-    let influences = sample_filtered(blend, &mut objects, frame, &mut warnings, held, None, None);
-    let rig = super::rigs::evaluate(blend, dir, &objects, frame);
+    let (influences, rig) = if held.is_some() {
+        // This override is consumed only by the RNA transform reader, not
+        // by the scene pose/skin fingerprint used by render evaluation.
+        let influences = sample_actions(blend, &mut objects, frame, &mut warnings, held, None);
+        let poses = super::rigs::transform_poses(blend, dir, &objects, frame);
+        (influences, super::rigs::Sample { poses, ..Default::default() })
+    } else {
+        let influences = sample_filtered(blend, &mut objects, frame, &mut warnings, None, None, None);
+        (influences, super::rigs::evaluate(blend, dir, &objects, frame))
+    };
     let mut scene = Scene::default();
     scene.frame = frame.floor() as i32;
     scene.subframe = frame - scene.frame as f32;

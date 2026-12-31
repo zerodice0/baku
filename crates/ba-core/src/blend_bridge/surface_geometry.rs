@@ -472,8 +472,8 @@ pub(super) fn evaluate(
         positions: mesh.positions.clone(),
         corner_verts: mesh.corner_verts.clone(),
         face_offsets: mesh.face_offsets.clone(),
-        material_indices: vec![base; mesh.face_count()],
-        sharp_face: vec![true; mesh.face_count()],
+        material_indices: vec![base; mesh.face_count()].into(),
+        sharp_face: vec![true; mesh.face_count()].into(),
         ..Mesh::default()
     };
     let mut normals = Vec::new();

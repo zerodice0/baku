@@ -2344,7 +2344,7 @@ pub enum Kind {
     /// `computed` is `false` for a static name (`ob.k`) and `true` for a bracket key (`ob['k']`, `ob[expr]`,
     /// `ob[0]`). Made only by [`HostCtx::host_items`](crate::HostCtx::host_items) and its sibling
     /// [`HostCtx::host_items_with_delete`](crate::HostCtx::host_items_with_delete).
-    HostItems(Box<[Value; 3]>),
+    HostItems(Arc<[Value; 3]>),
     /// Shared state of a promise's resolve/reject pair: the promise, and whether either already ran.
     Resolvers {
         promise: Id,

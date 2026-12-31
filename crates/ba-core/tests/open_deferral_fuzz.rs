@@ -280,11 +280,14 @@ enum Outcome {
 
 fn open(path: &Path, deferred: bool) -> Outcome {
     let run = || {
-        let mut engine = NativeEngine::new().unwrap();
-        let opened = if deferred {
-            engine.file_open_reclaiming_evaluation(path)
+        let (opened, mut engine) = if deferred {
+            let mut engine = NativeEngine::new().unwrap();
+            (engine.file_open_reclaiming_evaluation(path), engine)
         } else {
-            engine.file_open(path)
+            match NativeEngine::open(path) {
+                Ok(engine) => (Ok(engine.document().ids("OB").count() as i32), engine),
+                Err(error) => return Outcome::Refused(error.to_string()),
+            }
         };
         match opened {
             Err(error) => Outcome::Refused(error.to_string()),
@@ -336,10 +339,10 @@ fn damaged_layered_files_open_the_same_deferred_or_not() {
     for (index, (smooth, shape_keys)) in [(false, false), (true, false), (false, true)].into_iter().enumerate() {
         let fixture = Fixture::new(fixture(smooth, shape_keys));
         std::fs::write(&path, &fixture.bytes).unwrap();
-        // The undamaged file takes the deferred path unless it has shape keys.
+        // Shape keys also wait for the first geometry consumer.
         let mut engine = NativeEngine::new().unwrap();
         engine.file_open_reclaiming_evaluation(&path).unwrap();
-        assert_eq!(engine.has_deferred_eval(), !shape_keys);
+        assert!(engine.has_deferred_eval());
         drop(engine);
         std::panic::set_hook(Box::new(|_| {}));
         for case in 0..cases {
@@ -352,7 +355,11 @@ fn damaged_layered_files_open_the_same_deferred_or_not() {
             }
             let full = checked_open(&path, false, &what);
             let deferred = checked_open(&path, true, &what);
-            if full != deferred || matches!(full, Outcome::Panicked(_)) {
+            let equivalent = match (&full, &deferred) {
+                (Outcome::Refused(expected), Outcome::Opened { evaluation: Err(actual), .. }) => expected == actual,
+                _ => full == deferred,
+            };
+            if !equivalent || matches!(full, Outcome::Panicked(_)) {
                 differences.push(format!("{what}\n  full:     {full:?}\n  deferred: {deferred:?}"));
             }
         }

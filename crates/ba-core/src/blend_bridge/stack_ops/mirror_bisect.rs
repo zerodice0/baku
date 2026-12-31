@@ -45,7 +45,7 @@ pub(in crate::blend_bridge::eval) fn half(
         ..Default::default()
     };
     cage.attrs.vertex_group_names.clone_from(&mesh.vertex_groups);
-    cage.attrs.vertex_weights.clone_from(&mesh.weights);
+    cage.attrs.vertex_weights = mesh.weights.iter().map(<[_]>::to_vec).collect();
 
     let mut add = |domain, name: &str, default: AttrElem, len, at: &dyn Fn(usize) -> AttrElem| {
         match domain {
@@ -108,8 +108,8 @@ pub(in crate::blend_bridge::eval) fn half(
         positions: cage.positions.iter().map(|v| v.to_array()).collect(),
         edges: cage.edges.iter().map(|edge| edge.map(|v| v as i32)).collect(),
         vertex_groups: std::mem::take(&mut cage.attrs.vertex_group_names),
-        weights: std::mem::take(&mut cage.attrs.vertex_weights),
-        face_offsets: vec![0], ..Default::default()
+        weights: std::mem::take(&mut cage.attrs.vertex_weights).into(),
+        face_offsets: vec![0].into(), ..Default::default()
     };
     let edge_indices: rustc_hash::FxHashMap<_, _> = cage.edges.iter().enumerate()
         .map(|(i, &edge)| (edge_key(edge), i as i32)).collect();

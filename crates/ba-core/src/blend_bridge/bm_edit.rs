@@ -1591,7 +1591,7 @@ pub(crate) fn bm_edit(mesh: &crate::bmesh::Mesh, op: BmEditOp<'_>, active: Optio
     let mut poly = PolygonMesh {
         positions: mesh.positions.iter().map(|p| p.to_array()).collect(),
         edges: mesh.edges.iter().map(|edge| edge.map(|v| v as i32)).collect(),
-        face_offsets: vec![0],
+        face_offsets: vec![0].into(),
         ..Default::default()
     };
     let mut uvs = Vec::new();

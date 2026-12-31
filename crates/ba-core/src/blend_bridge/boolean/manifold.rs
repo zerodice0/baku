@@ -148,11 +148,11 @@ pub(super) fn apply(
     output_edges(&mut mesh);
     perf.phase("manifold mesh edges");
     let mut geo = Geo {
-        positions: mesh.positions,
-        edges: mesh.edges.into(),
-        corner_verts: mesh.corner_verts.into(),
-        corner_edges: mesh.corner_edges.into(),
-        face_offsets: mesh.face_offsets.into(),
+        positions: mesh.positions.into_vec(),
+        edges: mesh.edges.shared_vec().map(Into::into).unwrap_or_default(),
+        corner_verts: mesh.corner_verts.shared_vec().map(Into::into).unwrap_or_default(),
+        corner_edges: mesh.corner_edges.shared_vec().map(Into::into).unwrap_or_default(),
+        face_offsets: mesh.face_offsets.shared_vec().map(Into::into).unwrap_or_default(),
         ..Geo::default()
     };
     let owner = |f| face_ends.partition_point(|&end| end <= f);
@@ -264,7 +264,7 @@ fn output_edges(mesh: &mut Mesh) {
             prev = c;
         }
     }
-    let starts = edges.finish(&mut mesh.edges, |()| {});
+    let starts = edges.finish(mesh.edges.make_mut(), |()| {});
     for (edge,slot) in mesh.corner_edges.iter_mut().zip(slots) { *edge += starts[slot as usize]; }
 }
 
@@ -800,7 +800,7 @@ mod tests {
     #[test]
     fn polygon_output_keeps_edge_order_on_a_high_valence_fan() -> Result<()> {
         let mut mesh = Mesh {
-            positions: vec![[0.0;3];41],
+            positions: vec![[0.0;3];41].into(),
             ..Default::default()
         };
         mesh.face_offsets.push(0);
@@ -820,7 +820,7 @@ mod tests {
     fn paired_coplanar_init_keeps_the_first_equal_area_seed() {
         let mut mesh = Mesh {
             positions: vec![[0.,0.,0.],[1.,0.,0.],[1.,1.,0.],[0.,1.,0.],
-                            [0.,0.,1.],[1.,0.,1.],[1.,1.,1.],[0.,1.,1.]],
+                            [0.,0.,1.],[1.,0.,1.],[1.,1.,1.],[0.,1.,1.]].into(),
             face_offsets: (0..=12).map(|i| 3*i).collect(),
             ..Default::default()
         };
@@ -844,8 +844,8 @@ mod tests {
     fn paired_import_splits_two_closed_fans_at_one_vertex() {
         let mut mesh = Mesh {
             positions: vec![[0.,0.,0.],[1.,0.,0.],[0.,1.,0.],[0.,0.,1.],
-                            [-1.,0.,0.],[0.,-1.,0.],[0.,0.,-1.]],
-            corner_verts: vec![0,2,1,0,1,3,1,2,3,2,0,3, 0,4,5,0,6,4,4,6,5,5,6,0],
+                            [-1.,0.,0.],[0.,-1.,0.],[0.,0.,-1.]].into(),
+            corner_verts: vec![0,2,1,0,1,3,1,2,3,2,0,3, 0,4,5,0,6,4,4,6,5,5,6,0].into(),
             face_offsets: (0..=8).map(|i| 3*i).collect(),
             ..Default::default()
         };
@@ -863,18 +863,18 @@ mod tests {
     #[test]
     fn paired_import_preserves_manifold_geometry_and_face_ids() -> Result<()> {
         let mut mesh = Mesh {
-            positions: vec![[0.,0.,0.],[1.,0.,0.],[0.,2.,0.],[0.,0.,3.]],
-            corner_verts: vec![0,2,1, 0,1,3, 1,2,3, 2,0,3],
-            face_offsets: vec![0,3,6,9,12],
+            positions: vec![[0.,0.,0.],[1.,0.,0.],[0.,2.,0.],[0.,0.,3.]].into(),
+            corner_verts: vec![0,2,1, 0,1,3, 1,2,3, 2,0,3].into(),
+            face_offsets: vec![0,3,6,9,12].into(),
             ..Default::default()
         };
         stack_geometry::calc_edges(&mut mesh)?;
         let geo = Geo {
-            positions: mesh.positions,
-            edges: mesh.edges.into(),
-            corner_verts: mesh.corner_verts.into(),
-            corner_edges: mesh.corner_edges.into(),
-            face_offsets: mesh.face_offsets.into(),
+            positions: mesh.positions.into_vec(),
+            edges: mesh.edges.into_vec().into(),
+            corner_verts: mesh.corner_verts.into_vec().into(),
+            corner_edges: mesh.corner_edges.into_vec().into(),
+            face_offsets: mesh.face_offsets.into_vec().into(),
             ..Default::default()
         };
         let paired = paired_triangles(&TriangleColumns::from(&geo), 12, 1).expect("closed oriented tetrahedron");

@@ -531,7 +531,7 @@ mod native {
             let stack = [
                 Modifier::Armature(geo::Armature {
                     bones: vec![geo::Mat4::from_translation(geo::Vec3::Z)],
-                    weights: vec![vec![(0, 1.)]; 3],
+                    weights: vec![vec![(0, 1.)]; 3].into(),
                     dual_quaternion,
                 }),
                 Modifier::Array(geo::Array {

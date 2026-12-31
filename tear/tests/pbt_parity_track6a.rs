@@ -60,12 +60,12 @@ mod pc22 {
                 [2., 0., 1.],
                 [2., 1., 1.],
                 [1., 1., 1.],
-            ],
+            ].into(),
             corner_verts: vec![
                 0, 3, 2, 1, 4, 5, 6, 7, 0, 1, 5, 4, 1, 2, 6, 5, 2, 3, 7, 6, 3, 0, 4, 7,
-            ],
-            face_offsets: vec![0, 4, 8, 12, 16, 20, 24],
-            material_indices: vec![0; 6],
+            ].into(),
+            face_offsets: vec![0, 4, 8, 12, 16, 20, 24].into(),
+            material_indices: vec![0; 6].into(),
             ..Default::default()
         }
     }
@@ -92,10 +92,10 @@ mod pc22 {
     fn modifier_stack_bounds_manifold_winding() -> Result<()> {
         let mut rng = Rng(0x22_6d_0d_11);
         let sheet = Mesh {
-            positions: vec![[0., 0., 0.], [1., 0., 0.], [1., 1., 0.], [0., 1., 0.]],
-            corner_verts: vec![0, 1, 2, 3],
-            face_offsets: vec![0, 4],
-            material_indices: vec![0],
+            positions: vec![[0., 0., 0.], [1., 0., 0.], [1., 1., 0.], [0., 1., 0.]].into(),
+            corner_verts: vec![0, 1, 2, 3].into(),
+            face_offsets: vec![0, 4].into(),
+            material_indices: vec![0].into(),
             uvs: vec![[0., 0.], [1., 0.], [1., 1.], [0., 1.]].into(),
             ..Default::default()
         };
@@ -112,11 +112,11 @@ mod pc22 {
                     [0., 0., 0.],
                     [0., 1., 0.],
                     [-1., 1., 0.],
-                ],
-                edges: vec![[0, 5], [0, 1], [1, 2], [2, 3], [3, 4], [4, 5]],
+                ].into(),
+                edges: vec![[0, 5], [0, 1], [1, 2], [2, 3], [3, 4], [4, 5]].into(),
                 corner_verts: (0..6).collect(),
-                face_offsets: vec![0, 6],
-                sharp_face: vec![true],
+                face_offsets: vec![0, 6].into(),
+                sharp_face: vec![true].into(),
                 ..Default::default()
             };
             let scale = rng.range(0.5, 3.);

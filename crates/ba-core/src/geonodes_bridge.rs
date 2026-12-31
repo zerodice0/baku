@@ -913,7 +913,7 @@ fn remap_skin(op: &mut Modifier, source: &Source<'_>) {
         arm.weights = source
             .original_vertex
             .iter()
-            .map(|&i| arm.weights[i].clone())
+            .map(|&i| &arm.weights[i])
             .collect();
     }
 }
@@ -1194,7 +1194,7 @@ mod tests {
             assert_eq!(identity.root, before.root());
             let armature = Modifier::Armature(ba_geonodes_gpu::Armature {
                 bones: vec![Mat4::from_translation(Vec3::Z)],
-                weights: vec![vec![(0, 1.)]; 4],
+                weights: vec![vec![(0, 1.)]; 4].into(),
                 dual_quaternion: true,
             });
             evaluate_graph(&store, 1, entity, &engine, |mesh| NodeGraph {
@@ -1488,7 +1488,7 @@ mod extra_tests {
         let material = id(1);
         let stack = [Modifier::Armature(Armature {
             bones: vec![Mat4::from_translation(Vec3::new(2.0, 0.0, 0.0))],
-            weights: vec![vec![(0, 1.0)]; 4],
+            weights: vec![vec![(0, 1.0)]; 4].into(),
             dual_quaternion: false,
         })];
         let (cpu_store, entity, _) = store_with(square(material));

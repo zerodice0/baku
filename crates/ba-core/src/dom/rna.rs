@@ -30,8 +30,11 @@ impl RnaRef {
         }
     }
     fn id_rows(engine: &NativeEngine, kind: Kind) -> impl Iterator<Item = (Handle, ba_blend::Value<'_>)> {
+        let lifetimes = &engine.doc.lifetimes;
         engine.document().ids(kind.code()).filter_map(move |value| {
-            Some((engine.handle(super::Key::id(value.old())).ok()?, value))
+            let key = super::Key::id(value.old());
+            let generation = lifetimes.known_id(key.old)?;
+            Some((Handle { key, generation, row: None }, value))
         })
     }
 
@@ -40,8 +43,19 @@ impl RnaRef {
         engine: &NativeEngine, kind: Kind,
         mut map: impl FnMut(Handle, ba_blend::Value<'_>) -> T,
     ) -> Vec<T> {
-        let mut ids: Vec<_> = Self::id_rows(engine, kind).map(|(handle, value)| {
-            let local_name = (value.ptr("id.lib") == 0).then(|| {
+        let mut ids = Vec::with_capacity(engine.document().id_count(kind.code()));
+        let mut library_offset = None;
+        ids.extend(Self::id_rows(engine, kind).map(|(handle, value)| {
+            let sdna = value.sdna();
+            let offset = match library_offset {
+                Some((cached, offset)) if cached == sdna => offset,
+                _ => {
+                    let offset = value.path_offset("id.lib").filter(|&(_, pointer)| pointer).map(|(pos, _)| pos);
+                    library_offset = Some((sdna, offset));
+                    offset
+                }
+            };
+            let local_name = (offset.map_or_else(|| value.ptr("id.lib"), |pos| value.ptr_at(pos)) == 0).then(|| {
                 let name = value.id_name().as_bytes();
                 // Compare the usual short ID names without folding every
                 // byte again on every comparison of the stable sort.
@@ -52,16 +66,19 @@ impl RnaRef {
                 (u64::from_be_bytes(prefix), name.get(prefix.len()..).unwrap_or_default())
             });
             (local_name, map(handle, value))
-        }).collect();
+        }));
         // Linked IDs compare equal so the stable sort preserves file order.
-        ids.sort_by(|(a, _), (b, _)| match (a, b) {
+        let order = |(a, _): &(Option<(u64, &[u8])>, T), (b, _): &(Option<(u64, &[u8])>, T)| match (a, b) {
             (Some((a, rest_a)), Some((b, rest_b))) => a.cmp(b).then_with(|| {
                 rest_a.iter().map(u8::to_ascii_lowercase).cmp(rest_b.iter().map(u8::to_ascii_lowercase))
             }),
             (Some(_), None) => std::cmp::Ordering::Less,
             (None, Some(_)) => std::cmp::Ordering::Greater,
             (None, None) => std::cmp::Ordering::Equal,
-        });
+        };
+        if !ids.is_sorted_by(|a, b| order(a, b).is_le()) {
+            ids.sort_by(order);
+        }
         ids.into_iter().map(|(_, mapped)| mapped).collect()
     }
 

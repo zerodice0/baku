@@ -441,6 +441,8 @@ pub struct Vm {
     /// Bounded per-VM cache of compiled regular expressions (boxed at the tail so `Vm::stack`
     /// stays within `layout::stack_is_near`). Cleared on full GC / `trim_idle()`.
     pub(crate) regexp_cache: Option<Box<crate::builtins::regexp::RegExpCache>>,
+    /// Host-interned identities are never roots and never survive slot reuse.
+    pub(crate) host_objects: Option<Box<crate::collector::HostObjects>>,
     /// A synchronous `Returned::Block` host call waiting cooperatively on the driving thread (`host.rs`).
     pub(crate) pending_block: Option<Box<crate::host::PendingBlock>>,
     /// Whether a `Returned::Block` at `run_depth == 1` may unwind to `Program::poll_run` to wait cooperatively.
@@ -694,6 +696,7 @@ impl Vm {
             object_ids: std::cell::RefCell::new(None),
             resolved_globals: None,
             regexp_cache: None,
+            host_objects: None,
             pending_block: None,
             cooperative_block: false,
             log_bytes: 0,

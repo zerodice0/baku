@@ -35,7 +35,9 @@ pub struct PythonSession {
 #[derive(Default)]
 pub(super) struct Refs {
     list: Vec<RnaRef>,
-    records: HashMap<Handle, (u32, u8)>,
+    records: rustc_hash::FxHashMap<Handle, (u32, u8)>,
+    object_layout: Option<(Arc<ba_blend::dna::Dna>, u16, ObjectLayout)>,
+    pub(super) location_x_probe: Option<(f64, u64, usize, f32)>,
     ids: HashMap<Kind, u32>,
     children: HashMap<(Handle, String), u32>,
     pub(super) record_names: HashMap<Handle, Cow<'static, str>>,
@@ -43,7 +45,36 @@ pub(super) struct Refs {
     fixed: [Option<u32>; 3],
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct ObjectLayout {
+    pub(super) location: Option<usize>,
+    pub(super) animation: Option<usize>,
+    pub(super) object_type: Option<usize>,
+}
+
 impl Refs {
+    pub(super) fn object_layout(&mut self, value: ba_blend::Value<'_>) -> ObjectLayout {
+        let file = value.file();
+        let sdna = value.sdna();
+        if let Some((dna, cached_sdna, layout)) = &self.object_layout
+            && *cached_sdna == sdna && std::ptr::eq(dna.as_ref(), file.dna())
+        {
+            return *layout;
+        }
+        let offset = |key, expected_size, expected_pointer| {
+            value.path_layout(key).and_then(|(pos, size, pointer)| {
+                (size == expected_size && pointer == expected_pointer).then_some(pos)
+            })
+        };
+        let layout = ObjectLayout {
+            location: offset("loc", 12, false),
+            animation: offset("adt", 8, true),
+            object_type: offset("type", 2, false),
+        };
+        self.object_layout = Some((file.dna_arc(), sdna, layout));
+        layout
+    }
+
     pub(super) fn reserve_records(&mut self, count: usize) {
         // A collection often introduces most of these records at once; a
         // second walk over the same records reserves nothing.
@@ -230,6 +261,7 @@ impl Run<'_> {
     }
 
     pub(super) fn keyframe_value_is_held(&self, handle: Handle, path: &str, index: i32) -> bool {
+        if self.held.is_empty() { return false; }
         let key = path.to_owned();
         self.held.contains(&(handle, key.clone(), -1))
             || (index >= 0 && self.held.contains(&(handle, key, index)))

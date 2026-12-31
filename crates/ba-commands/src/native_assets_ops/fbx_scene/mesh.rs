@@ -85,7 +85,7 @@ fn geometry(import: &mut Import, data: Handle, source: &ufbx::Mesh) -> DomResult
     let mut corner_map: Option<Vec<usize>> = None;
     let mut face_offsets = Vec::with_capacity(source.num_faces + 1);
     let mut offset = 0;
-    let mut seen = HashSet::new();
+    let mut seen = rustc_hash::FxHashSet::default();
     face_offsets.push(0);
     for (index, face) in source.faces.iter().enumerate() {
         let range = face.index_begin as usize..(face.index_begin + face.num_indices) as usize;
@@ -125,7 +125,10 @@ fn geometry(import: &mut Import, data: Handle, source: &ufbx::Mesh) -> DomResult
     let corner_verts: Vec<i32> = corners().map(|c| vertices[c] as i32).collect();
 
     let mut edges = Vec::with_capacity(source.num_edges);
-    let mut kept_edges = Vec::with_capacity(source.num_edges);
+    let has_edge_smoothing = source.edge_smoothing.len() == source.num_edges && source.num_edges > 0;
+    let has_edge_crease = source.edge_crease.len() == source.num_edges && source.num_edges > 0;
+    let keep_edge_indices = has_edge_smoothing || has_edge_crease;
+    let mut kept_edges = Vec::with_capacity(if keep_edge_indices { source.num_edges } else { 0 });
     let mut unique = rustc_hash::FxHashSet::with_capacity_and_hasher(source.num_edges, Default::default());
     for (index, edge) in source.edges.iter().enumerate() {
         let (a, b) = (vertices[edge.a as usize] as i32, vertices[edge.b as usize] as i32);
@@ -133,8 +136,11 @@ fn geometry(import: &mut Import, data: Handle, source: &ufbx::Mesh) -> DomResult
             continue;
         }
         edges.push([a, b]);
-        kept_edges.push(index);
+        if keep_edge_indices {
+            kept_edges.push(index);
+        }
     }
+    drop(unique);
 
     let scaled_offset = import.options.decal_offset;
     let turn = import.bake_turn().unwrap_or(DMat4::IDENTITY);
@@ -176,13 +182,13 @@ fn geometry(import: &mut Import, data: Handle, source: &ufbx::Mesh) -> DomResult
     } else {
         vec![false; face_count]
     };
-    let sharp_edge = if source.edge_smoothing.len() == source.num_edges && source.num_edges > 0 {
+    let sharp_edge = if has_edge_smoothing {
         kept_edges.iter().map(|&e| !source.edge_smoothing[e]).collect()
     } else {
         Vec::new()
     };
     let edge_count = edges.len();
-    import.engine.mesh_replace(data, &MeshGeometry {
+    import.engine.mesh_replace_owned(data, MeshGeometry {
         positions,
         edges,
         face_offsets,
@@ -191,28 +197,26 @@ fn geometry(import: &mut Import, data: Handle, source: &ufbx::Mesh) -> DomResult
         material_indices,
         sharp_face,
         sharp_edge,
-    })?;
+    }, false)?;
 
     for (index, (set, name)) in source.uv_sets.iter().zip(&uv_names).enumerate() {
         if index == 0 && primary {
             continue;
         }
-        let values = uv(set);
-        import.engine.mesh_attribute_set(data, name, Domain::Corner, Type::Float2,
-            Values::Floats(values.as_flattened()))?;
+        import.engine.mesh_attribute_set_owned_floats(data, name, Domain::Corner, Type::Float2,
+            bytemuck::allocation::cast_vec(uv(set)))?;
     }
     if let Some(name) = uv_names.first() {
         import.engine.set_str(data, "active_uv_map_attribute", name)?;
         import.engine.set_str(data, "default_uv_map_attribute", name)?;
     }
-    if source.edge_crease.len() == source.num_edges && source.num_edges > 0 {
+    if has_edge_crease {
         // The Python importer squared the values it read.
         let mut creases: Vec<f32> =
             kept_edges.iter().map(|&e| (source.edge_crease[e] as f32).max(0.).sqrt()).collect();
         let total = import.engine.get_json(data, "edges_len").ok().and_then(|v| v.as_u64());
         creases.resize(total.map_or(edge_count, |t| t as usize), 0.);
-        import.engine.mesh_attribute_set(data, "crease_edge", Domain::Edge, Type::Float,
-            Values::Floats(&creases))?;
+        import.engine.mesh_attribute_set_owned_floats(data, "crease_edge", Domain::Edge, Type::Float, creases)?;
     }
 
     if import.options.colors != Colors::None {
@@ -235,7 +239,7 @@ fn geometry(import: &mut Import, data: Handle, source: &ufbx::Mesh) -> DomResult
                         [v.x as f32, v.y as f32, v.z as f32, v.w as f32]
                     })
                     .collect();
-                import.engine.mesh_attribute_set(data, name, Domain::Corner, Type::FloatColor, Values::Floats(&values))?;
+                import.engine.mesh_attribute_set_owned_floats(data, name, Domain::Corner, Type::FloatColor, values)?;
             }
         }
         if let Some(name) = names.first() {

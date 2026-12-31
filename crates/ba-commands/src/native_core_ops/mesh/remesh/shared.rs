@@ -409,7 +409,7 @@ pub(crate) fn read_operand(
         .foreach_get_ints(mesh, "polygons", "material_index", 1)
         .ok()
         .filter(|stored| stored.len() == face_count)
-        .unwrap_or_else(|| geometry.material_indices.clone());
+        .unwrap_or_else(|| geometry.material_indices.to_vec());
     let last_slot = slots.len().saturating_sub(1);
     let mut triangles = Vec::new();
     let mut materials = Vec::new();

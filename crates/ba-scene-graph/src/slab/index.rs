@@ -1,13 +1,13 @@
-use super::Slab;
+use super::SlabRef;
 use crate::H;
 use im::{OrdMap, Vector};
 use std::{iter::FusedIterator, sync::Arc};
 
-pub(super) type Item = (H, Arc<Slab>);
+pub(super) type Item = (H, SlabRef);
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Slabs {
-    small: OrdMap<H, Arc<Slab>>,
+    small: OrdMap<H, SlabRef>,
     buckets: Vector<Option<Bucket>>,
     len: usize,
 }
@@ -15,7 +15,7 @@ pub(crate) struct Slabs {
 #[derive(Clone, Debug)]
 enum Bucket {
     Sorted(Arc<Vec<Item>>),
-    Tree(OrdMap<H, Arc<Slab>>),
+    Tree(OrdMap<H, SlabRef>),
 }
 
 // Bucket by the first 12 digest bits. Unusually clustered digests still use
@@ -33,22 +33,19 @@ impl Slabs {
             return Self { small: items.into_iter().collect(), len, ..Self::default() };
         }
         items.par_sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
-        let mut items = items.into_iter().peekable();
+        let mut items = items.into_iter();
         let mut buckets = vec![None; 1 << 12];
-        while let Some(first) = items.next() {
+        while let Some(first) = items.as_slice().first() {
             let key = prefix(&first.0);
-            let mut bucket = vec![first];
-            while let Some(item) = items.next_if(|(hash, _)| prefix(hash) == key) {
-                bucket.push(item);
-            }
-            buckets[key] = Some(Bucket::new(bucket));
+            let len = items.as_slice().partition_point(|(hash, _)| prefix(hash) == key);
+            buckets[key] = Some(Bucket::new(items.by_ref().take(len).collect()));
         }
         Self { small: OrdMap::new(), buckets: buckets.into_iter().collect(), len }
     }
 
     pub(crate) fn len(&self) -> usize { self.len }
 
-    pub(crate) fn get(&self, hash: &H) -> Option<&Arc<Slab>> {
+    pub(crate) fn get(&self, hash: &H) -> Option<&SlabRef> {
         if self.buckets.is_empty() {
             return self.small.get(hash);
         }
@@ -60,7 +57,7 @@ impl Slabs {
 
     pub(super) fn contains_key(&self, hash: &H) -> bool { self.get(hash).is_some() }
 
-    pub(super) fn insert(&mut self, hash: H, slab: Arc<Slab>) {
+    pub(super) fn insert(&mut self, hash: H, slab: SlabRef) {
         if self.buckets.is_empty() {
             self.len += usize::from(self.small.insert(hash, slab).is_none());
             return;
@@ -83,7 +80,7 @@ impl Slabs {
         self.len += usize::from(added);
     }
 
-    pub(super) fn or_insert_with(&mut self, hash: H, make: impl FnOnce() -> Arc<Slab>) {
+    pub(super) fn or_insert_with(&mut self, hash: H, make: impl FnOnce() -> SlabRef) {
         if self.buckets.is_empty() {
             let before = self.small.len();
             self.small.entry(hash).or_insert_with(make);
@@ -93,7 +90,7 @@ impl Slabs {
         }
     }
 
-    pub(super) fn remove(&mut self, hash: &H) -> Option<Arc<Slab>> {
+    pub(super) fn remove(&mut self, hash: &H) -> Option<SlabRef> {
         let removed = if self.buckets.is_empty() {
             self.small.remove(hash)?
         } else {
@@ -114,7 +111,7 @@ impl Slabs {
         Some(removed)
     }
 
-    pub(crate) fn iter(&self) -> impl ExactSizeIterator<Item = (&H, &Arc<Slab>)> {
+    pub(crate) fn iter(&self) -> impl ExactSizeIterator<Item = (&H, &SlabRef)> {
         let buckets = self.buckets.iter().flatten().flat_map(|bucket| match bucket {
             Bucket::Sorted(items) => rayon::iter::Either::Left(items.iter().map(|(h, slab)| (h, slab))),
             Bucket::Tree(items) => rayon::iter::Either::Right(items.iter()),

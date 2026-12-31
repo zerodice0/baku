@@ -93,7 +93,7 @@ pub(super) fn apply(file: &Blend<'_>, old: u64, mesh: &Mesh) -> Option<Mesh> {
     }
     let mut out = mesh.clone();
     if out.weights.len() != verts_num {
-        out.weights.resize(verts_num, Vec::new());
+        out.weights.resize_empty(verts_num);
     }
 
     let find_w = |list: &[(u32, f32)], idx: u32| -> Option<f32> {
@@ -162,16 +162,18 @@ pub(super) fn apply(file: &Blend<'_>, old: u64, mesh: &Mesh) -> Option<Mesh> {
         (0.0, 1.0)
     };
 
-    for (&(vi, _, _), mut w) in selected.iter().zip(final_w) {
+    let mut updates = selected.iter().zip(final_w).peekable();
+    out.weights = out.weights.edited_rows(verts_num, |vi, row| {
+        let Some((_, mut w)) = updates.next_if(|&(entry, _)| entry.0 == vi) else { return };
         if do_norm {
             w = (w - min_w) * norm_fac;
         }
         w = w.clamp(0.0, 1.0);
-        if let Some(slot) = out.weights[vi].iter_mut().find(|(g, _)| *g == idx_a) {
+        if let Some(slot) = row.iter_mut().find(|(g, _)| *g == idx_a) {
             slot.1 = w;
         } else {
-            out.weights[vi].push((idx_a, w));
+            row.push((idx_a, w));
         }
-    }
+    });
     Some(out)
 }

@@ -53,7 +53,7 @@ impl NativeEngine {
             let weights=extracted_mesh(mesh)?.weights;
             for (i,(selected,hidden)) in state.flags[0].iter_mut().zip(&state.hidden[0]).enumerate(){
                 if *hidden==0 && (!extend || *selected==0) {
-                    *selected=i32::from(weights.get(i).is_none_or(Vec::is_empty));
+                    *selected=i32::from(weights.get(i).is_none_or(<[_]>::is_empty));
                 }
             }
         } else {

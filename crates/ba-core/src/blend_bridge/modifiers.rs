@@ -259,7 +259,7 @@ pub(super) fn decode_checked(
 }
 
 pub(super) fn has_deform_weights(file: &Blend<'_>, mesh: &ba_blend::mesh::Mesh) -> ba_blend::Result<bool> {
-    if mesh.weights.iter().any(|row| !row.is_empty()) {
+    if mesh.weights.has_entries() {
         return Ok(true);
     }
     file.get(mesh.old).filter(|raw| raw.ty() == "Mesh")

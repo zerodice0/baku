@@ -1182,9 +1182,13 @@ fn mesh_new_from_object(args: Vec<HostValue>) -> Host {
 }
 
 pub(super) fn mesh_warnings(run: &mut Run<'_>, warnings: Vec<String>) {
+    append_mesh_warnings(&mut run.warnings, warnings);
+}
+
+fn append_mesh_warnings(target: &mut Vec<String>, warnings: Vec<String>) {
     for warning in warnings {
-        if run.warnings.len() < 20 && !run.warnings.contains(&warning) {
-            run.warnings.push(warning);
+        if target.len() < 20 && !target.contains(&warning) {
+            target.push(warning);
         }
     }
 }
@@ -1451,30 +1455,57 @@ impl MeshSnapshotBacking {
 }
 
 
+pub(super) fn object_mesh_counts<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'a>> {
+    step_vm(cx, |cx, run| {
+        let object = run.refs.record(vm_number(&args, 0)?)?;
+        let Some(counts) = run.engine.object_polygon_count_columns(object)? else {
+            return Ok(Val::undefined());
+        };
+        let [vertices, edges, offsets, corners] = counts.columns;
+        let Some(reader) = run.apidata_graphs.polygon_reader_id(run.engine) else {
+            return Ok(Val::undefined());
+        };
+        Ok(cx.array(&[Val::num(vertices as f64), Val::num(edges as f64), Val::num(offsets as f64),
+            Val::num(corners as f64), Val::num(reader as f64),
+            counts.triangles.map_or(Val::undefined(), |n| Val::num(n as f64))]))
+    })
+}
+
 fn object_mesh_snapshot(args: Vec<HostValue>) -> Host {
     step("Object.to_mesh", |run| {
         let object = run.refs.record(number(&args, 0)?)?;
         let evaluated = matches!(args.get(1), Some(HostValue::Bool(true)));
-        let value = run.engine.value(object)?;
+        let frozen = match args.get(2) { Some(HostValue::Number(n)) => Some(*n as usize), _ => None };
+        let (reader, batch) = run.apidata_graphs.polygon_reader(frozen);
+        let engine = match (frozen, reader) {
+            (_, Some(reader)) => reader,
+            (None, None) => run.engine,
+            (Some(_), None) => return Err(ShimError::removed("the evaluated mesh has no live dependency graph")),
+        };
+        let value = engine.value(object)?;
         let rest = evaluated && value.int("modifier_flag") & 1 != 0 && value.int("type") == 1;
-        let skin = evaluated.then(|| run.engine.object_skin_snapshot(object)).transpose()?.flatten();
+        let skin = evaluated.then(|| engine.object_skin_snapshot(object)).transpose()?.flatten();
         let (backing, source_old, authored, original_rest, rest_position, name, lengths, slots) =
-            if let Some((mesh, columns)) = run.engine.object_authored_mesh_columns(object, evaluated && skin.is_none())? {
+            if let Some((mesh, columns)) = engine.object_authored_mesh_columns(object, evaluated && skin.is_none())? {
                 let name = if mesh.id_name().is_empty() { value.id_name() } else { mesh.id_name() };
                 let lengths = columns.lengths();
                 (MeshSnapshotBacking::Authored(columns, Default::default(), skin),
                     mesh.old(), true, None, rest, HostValue::from(name), lengths,
-                    run.engine.object_conversion_materials(object)?)
+                    engine.object_conversion_materials(object)?)
             } else {
                 let mut warnings = Vec::new();
                 let mut slots = Vec::new();
-                let read = run.engine.object_polygon_columns(object, evaluated, &mut warnings, Some(&mut slots))?;
+                let read = if let Some((layer, batch)) = batch.filter(|_| evaluated) {
+                    engine.object_polygon_columns_batched(object, &mut warnings, &mut slots, layer, batch)?
+                } else {
+                    engine.object_polygon_columns(object, evaluated, &mut warnings, Some(&mut slots))?
+                };
                 let Some(read) = read else {
-                    mesh_warnings(run, warnings);
+                    append_mesh_warnings(&mut run.warnings, warnings);
                     return Ok(HostValue::Null);
                 };
                 let mesh = &*read.mesh;
-                let original_rest = (rest && !read.authored).then(|| run.engine.mesh_read(object)).transpose()?;
+                let original_rest = (rest && !read.authored).then(|| engine.mesh_read(object)).transpose()?;
                 let rest_position = rest && (read.authored || original_rest.as_ref().is_some_and(|original| {
                     original.corner_verts == mesh.corner_verts
                         && original.face_offsets == mesh.face_offsets
@@ -1489,7 +1520,7 @@ fn object_mesh_snapshot(args: Vec<HostValue>) -> Host {
                 let name = if read.name().is_empty() { value.id_name() } else { read.name() };
                 let name = HostValue::from(name);
                 let lengths = [mesh.positions.len(), mesh.edges.len(), mesh.face_offsets.len(), mesh.corner_verts.len()];
-                mesh_warnings(run, warnings);
+                append_mesh_warnings(&mut run.warnings, warnings);
                 (MeshSnapshotBacking::Cage(read.mesh, Default::default()), read.source_old, read.authored,
                     original_rest, rest_position, name, lengths, slots)
             };
@@ -1502,14 +1533,14 @@ fn object_mesh_snapshot(args: Vec<HostValue>) -> Host {
         }));
         // Capture the authored stream as well as the evaluated cage, so a
         // later column read never uses bytes from a subsequent document edit.
-        let document = run.engine.document_arc();
+        let document = engine.document_arc();
         let object_old = object.old();
         let captured = std::sync::Mutex::new(Some((backing, document, original_rest)));
         let matches_authored = std::sync::OnceLock::new();
         let column = host::sync(move |args, _| -> Host {
             let mut captured = captured.lock().unwrap();
-            // The VM retains registered host functions until the run ends.
-            // A no-argument call releases the buffers without keeping a second callback.
+            // Explicit invalidation frees the backing even when script code
+            // still holds the expired mesh wrapper.
             if args.is_empty() {
                 drop(captured.take());
                 return Ok(HostValue::Undefined);
@@ -1644,7 +1675,7 @@ fn object_mesh_snapshot(args: Vec<HostValue>) -> Host {
             ("name", name),
             ("materials", materials),
             ("lengths", lengths),
-            ("column", HostValue::Function(column)),
+            ("column", HostValue::Function(column.collect_when_unreachable())),
         ]))
     })
 }

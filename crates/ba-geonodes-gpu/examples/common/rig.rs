@@ -29,7 +29,7 @@ pub fn rig(e: &Engine, large: bool, dqs: bool) -> Result<(Mesh, Armature)> {
     let base = Mesh::new(e, &p, topology, &[])?;
     let armature = Armature {
         bones: vec![Mat4::from_rotation_y(-0.35), Mat4::from_rotation_y(0.35)],
-        weights,
+        weights: weights.into(),
         dual_quaternion: dqs,
     };
     Ok((base, armature))

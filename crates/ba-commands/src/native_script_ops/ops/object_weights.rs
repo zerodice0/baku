@@ -96,15 +96,16 @@ fn remove_from(e:&mut NativeEngine,a:&Map<String,Value>,t:&Targets)->Rna<&'stati
         if object_value.int("mode")==1 {let [points,..]=e.mesh_edit_selection(object)?.flags;Some(points)}
         else{Some(e.mesh_stored_point_selection(object)?)}
     }else{None};
-    let mut mesh=e.mesh_read(object)?;
+    let mesh=e.mesh_read(object)?;
+    let mut rows = mesh.weights.to_rows();
     let mut visited=false;
-    for (i,row) in mesh.weights.iter_mut().enumerate() {
+    for (i,row) in rows.iter_mut().enumerate() {
         if row.is_empty()||selection.as_ref().is_some_and(|s|s[i]==0){continue;}
         visited=true;
         if all{row.clear();}else{row.retain(|(g,_)|Some(*g as usize)!=active);}
     }
     if !visited{return Ok("CANCELLED");}
-    e.replace_object_weights(object,&mesh.weights)?;
+    e.replace_object_weights(object,&rows)?;
     Ok("FINISHED")
 }
 
@@ -142,8 +143,9 @@ fn edit_weights(e: &mut NativeEngine, a: &Map<String, Value>, t: &Targets, op: W
     let data = e.value(object)?.follow("data").ok_or_else(|| ShimError::missing("mesh data"))?;
     let mirror = data.int("symmetry") & 1 != 0 && !matches!(op, WeightEdit::Delete);
     let topology = data.int("editflag") & 16 != 0;
-    let mut mesh = e.mesh_read(object)?;
-    if mesh.weights.is_empty() {
+    let mesh = e.mesh_read(object)?;
+    let mut rows = mesh.weights.to_rows();
+    if rows.is_empty() {
         return Ok(if matches!(op, WeightEdit::Normalize) { "CANCELLED" } else { "FINISHED" });
     }
     let subset = if matches!(op, WeightEdit::Copy | WeightEdit::Normalize) {
@@ -178,9 +180,9 @@ fn edit_weights(e: &mut NativeEngine, a: &Map<String, Value>, t: &Targets, op: W
         }
     };
     if matches!(op, WeightEdit::Delete) {
-        if let Some(i) = mesh.weights[vertex].iter().position(|&(g, _)| g == index as u32) { mesh.weights[vertex].swap_remove(i); }
+        if let Some(i) = rows[vertex].iter().position(|&(g, _)| g == index as u32) { rows[vertex].swap_remove(i); }
     } else if matches!(op, WeightEdit::Normalize) {
-        let weights = &mut mesh.weights[vertex];
+        let weights = &mut rows[vertex];
         if let [(group, weight)] = weights.as_mut_slice() {
             if includes(*group) && !locked[*group as usize] { *weight = 1.0; }
         } else {
@@ -198,11 +200,11 @@ fn edit_weights(e: &mut NativeEngine, a: &Map<String, Value>, t: &Targets, op: W
                 }
             }
         }
-        mirror_row(&mut mesh.weights,vertex);
+        mirror_row(&mut rows,vertex);
     } else {
         let paste=matches!(op,WeightEdit::Paste);
         for id in select.domain_ids(0).filter(|&i| i != vertex) {
-            let (first,second)=mesh.weights.split_at_mut(id.max(vertex));
+            let (first,second)=rows.split_at_mut(id.max(vertex));
             let (src,out)=if vertex<id {(&first[vertex],&mut second[0])}
                 else{(&second[0],&mut first[id])};
             for group in 0..groups.len() as u32 {
@@ -211,11 +213,11 @@ fn edit_weights(e: &mut NativeEngine, a: &Map<String, Value>, t: &Targets, op: W
                 if let Some((_, w)) = out.iter_mut().find(|(g,_)| *g == group) { *w = weight.unwrap_or(0.0); }
                 else if let Some(w) = weight { out.push((group,w)); }
             }
-            mirror_row(&mut mesh.weights,id);
+            mirror_row(&mut rows,id);
         }
-        if paste {mirror_row(&mut mesh.weights,vertex);}
+        if paste {mirror_row(&mut rows,vertex);}
     }
-    e.replace_object_weights(object, &mesh.weights)?;
+    e.replace_object_weights(object, &rows)?;
     Ok("FINISHED")
 }
 
@@ -257,7 +259,7 @@ fn copy(e: &mut NativeEngine, t: &Targets) -> Rna<&'static str> {
     let name = format!("{}_copy", record.string("name"));
     let lock = record.int("flag") & 1 != 0;
     let index = e.collection_items(ob, "vertex_groups")?.len() as u32;
-    let mut weights = e.mesh_read(ob)?.weights;
+    let mut weights = e.mesh_read(ob)?.weights.to_rows();
     let copy = e.vertex_group_new(ob, &name)?;
     e.set_bool(copy, "lock_weight", lock)?;
     for entries in &mut weights {
@@ -290,7 +292,7 @@ fn copy_to_selected(e: &mut NativeEngine, t: &Targets) -> Rna<&'static str> {
             let group = e.vertex_group_new(ob, name)?;
             if *locked { e.set_bool(group, "lock_weight", true)?; }
         }
-        e.replace_object_weights(ob, &mesh.weights)?;
+        e.replace_object_weights(ob, &mesh.weights.to_rows())?;
         e.set_vertex_group_active_index(ob, active)?;
         copies += 1;
     }
@@ -382,7 +384,8 @@ fn smooth(e: &mut NativeEngine, a: &Map<String, Value>, t: &Targets) -> Rna<&'st
     let groups = e.collection_items(ob, "vertex_groups")?;
     if groups.is_empty() { return Ok("CANCELLED"); }
     let subset = group_subset(e, ob, mode)?;
-    let mut mesh = e.mesh_read(ob)?;
+    let mesh = e.mesh_read(ob)?;
+    let mut rows = mesh.weights.to_rows();
     let n = mesh.positions.len();
     let selection = domain(e, ob, false)?;
     let visible = |i| selection.as_ref().is_none_or(|s| s.hidden[0][i] == 0);
@@ -396,11 +399,11 @@ fn smooth(e: &mut NativeEngine, a: &Map<String, Value>, t: &Targets) -> Rna<&'st
     let work: Vec<_> = (0..n).filter(|&i| selected(i) && !neighbors[i].is_empty()).collect();
     let mut current = vec![0.; n];
     let mut next = vec![0.; n];
-    mesh.weights.resize_with(n, Vec::new);
+    rows.resize_with(n, Vec::new);
     for (group, &handle) in groups.iter().enumerate() {
         if !subset[group] || e.value(handle)?.int("flag") & 1 != 0 { continue }
         let group = group as u32;
-        for (row, weight) in mesh.weights.iter().zip(&mut current) {
+        for (row, weight) in rows.iter().zip(&mut current) {
             *weight = row.iter().find(|&&(g,_)| g == group).map_or(0., |&(_,w)| w);
         }
         next.copy_from_slice(&current);
@@ -420,13 +423,13 @@ fn smooth(e: &mut NativeEngine, a: &Map<String, Value>, t: &Targets) -> Rna<&'st
             }
             std::mem::swap(&mut current, &mut next);
         }
-        for (entries, weight) in mesh.weights.iter_mut().zip(current.iter().copied()) {
+        for (entries, weight) in rows.iter_mut().zip(current.iter().copied()) {
             if let Some(index) = entries.iter().position(|&(g,_)| g == group) {
                 if weight == 0. { entries.swap_remove(index); } else { entries[index].1 = weight; }
             } else if weight > 0. { entries.push((group, weight)); }
         }
     }
-    e.replace_object_weights(ob, &mesh.weights)?;
+    e.replace_object_weights(ob, &rows)?;
     Ok("FINISHED")
 }
 
@@ -445,7 +448,8 @@ fn filter_weights(e: &mut NativeEngine, a: &Map<String, Value>, t: &Targets, op:
     let steps = if op == "QUANTIZE" { count(a, "steps", 4, 1, 1000)? as f32 } else { 1.0 };
     let gain = if op == "LEVELS" { number(a, "gain", 1.0, 0.0, f32::MAX as f64)? } else { 1.0 };
     let offset = if op == "LEVELS" { number(a, "offset", 0.0, -1.0, 1.0)? } else { 0.0 };
-    let mut mesh = e.mesh_read(ob)?;
+    let mesh = e.mesh_read(ob)?;
+    let mut rows = mesh.weights.to_rows();
     let value=e.value(ob)?;
     let masked=value.int("mode")==1||value.follow("data").is_some_and(|m|m.int("editflag")&40!=0);
     let mut selection=if masked {
@@ -463,7 +467,7 @@ fn filter_weights(e: &mut NativeEngine, a: &Map<String, Value>, t: &Targets, op:
         }
     }
     let mut ranked = Vec::new();
-    for (i, entries) in mesh.weights.iter_mut().enumerate() {
+    for (i, entries) in rows.iter_mut().enumerate() {
         if selection.as_ref().is_some_and(|s|s[i]==0) { continue; }
         match op {
             "CLEAN" => {
@@ -489,23 +493,23 @@ fn filter_weights(e: &mut NativeEngine, a: &Map<String, Value>, t: &Targets, op:
         let mut updates=Vec::new();
         for (i,&other) in paired.iter().enumerate() {
             let Some(j)=other else{continue;};
-            if selection[i]==0||i>=mesh.weights.len()||j>=mesh.weights.len(){continue;}
+            if selection[i]==0||i>=rows.len()||j>=rows.len(){continue;}
             updates.clear();
             for (g,&included) in subset.iter().enumerate() {
                 let dst=flip[g];
                 if included&&(i!=j||dst!=g as u32) {
-                    let weight=mesh.weights[i].iter().find(|(index,_)|*index==g as u32).map(|&(_,w)|w);
+                    let weight=rows[i].iter().find(|(index,_)|*index==g as u32).map(|&(_,w)|w);
                     updates.push((dst,weight));
                 }
             }
             for &(g,w) in &updates {
-                if let Some((_,previous))=mesh.weights[j].iter_mut().find(|(index,_)|*index==g){*previous=w.unwrap_or(0.);}
-                else if let Some(w)=w {mesh.weights[j].push((g,w));}
+                if let Some((_,previous))=rows[j].iter_mut().find(|(index,_)|*index==g){*previous=w.unwrap_or(0.);}
+                else if let Some(w)=w {rows[j].push((g,w));}
             }
             selection[j]=1;
         }
     }
-    e.replace_object_weights(ob, &mesh.weights)?;
+    e.replace_object_weights(ob, &rows)?;
     Ok("FINISHED")
 }
 
@@ -562,8 +566,9 @@ fn transform(e: &mut NativeEngine, a: &Map<String, Value>, t: &Targets, op: &str
     let auto_assign = flag(a, "auto_assign", true)?;
     let auto_remove = flag(a, "auto_remove", true)?;
     let lock_active = flag(a, "lock_active", true)?;
-    let mut mesh = e.mesh_read(ob)?;
-    mesh.weights.resize_with(mesh.positions.len(), Vec::new);
+    let mesh = e.mesh_read(ob)?;
+    let mut rows = mesh.weights.to_rows();
+    rows.resize_with(mesh.positions.len(), Vec::new);
     let selection = domain(e, ob, false)?;
     let considered = |i: usize| selection.as_ref().is_none_or(|s| s.flags[0][i] != 0 && s.hidden[0][i] == 0);
     let active = active as u32;
@@ -572,10 +577,10 @@ fn transform(e: &mut NativeEngine, a: &Map<String, Value>, t: &Targets, op: &str
         return Err(ShimError::value("All groups are locked"));
     }
     let max = if op == "NORMALIZE" {
-        mesh.weights.iter().enumerate().filter(|(i, _)| considered(*i)).flat_map(|(_, w)| w.iter())
+        rows.iter().enumerate().filter(|(i, _)| considered(*i)).flat_map(|(_, w)| w.iter())
             .filter_map(|&(i, w)| (i == active).then_some(w)).fold(0.0f32, f32::max)
     } else { 0.0 };
-    for (i, entries) in mesh.weights.iter_mut().enumerate() {
+    for (i, entries) in rows.iter_mut().enumerate() {
         if !considered(i) { continue; }
         match op {
             "INVERT" => {
@@ -608,7 +613,7 @@ fn transform(e: &mut NativeEngine, a: &Map<String, Value>, t: &Targets, op: &str
             _ => {}
         }
     }
-    e.replace_object_weights(ob, &mesh.weights)?;
+    e.replace_object_weights(ob, &rows)?;
     Ok("FINISHED")
 }
 
@@ -696,8 +701,9 @@ fn mirror(e: &mut NativeEngine, a: &Map<String, Value>, t: &Targets) -> Rna<&'st
     if !copy && !flip { return Ok("FINISHED"); }
     let ob = require_active(e, t)?;
     let active = active_group(e, ob)?.0 as u32;
-    let mut mesh = e.mesh_read(ob)?;
-    if mesh.weights.is_empty(){return Ok("FINISHED");}
+    let mesh = e.mesh_read(ob)?;
+    let mut rows = mesh.weights.to_rows();
+    if rows.is_empty(){return Ok("FINISHED");}
     let value=e.value(ob)?;
     let selection=if value.int("mode")==1 {
         let [points,..]=e.mesh_edit_selection(ob)?.flags;
@@ -740,11 +746,11 @@ fn mirror(e: &mut NativeEngine, a: &Map<String, Value>, t: &Targets) -> Rna<&'st
         visited[j]=true;
         let (a,b)=match i.cmp(&j){
             std::cmp::Ordering::Less=>{
-                let (left,right)=mesh.weights.split_at_mut(j);
+                let (left,right)=rows.split_at_mut(j);
                 (&mut left[i],&mut right[0])
             }
             _=>{
-                let (left,right)=mesh.weights.split_at_mut(i);
+                let (left,right)=rows.split_at_mut(i);
                 (&mut right[0],&mut left[j])
             }
         };
@@ -783,6 +789,6 @@ fn mirror(e: &mut NativeEngine, a: &Map<String, Value>, t: &Targets) -> Rna<&'st
         }
         changed=true;
     }
-    if changed{e.replace_object_weights(ob,&mesh.weights)?;}
+    if changed{e.replace_object_weights(ob,&rows)?;}
     Ok("FINISHED")
 }

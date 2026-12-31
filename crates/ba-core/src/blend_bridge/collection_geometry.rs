@@ -171,7 +171,7 @@ pub(super) fn collect(file: &Blend<'_>, objects: &[Object], out: &mut BTreeMap<u
             .collect();
         let mut mesh = Mesh {
             old: key,
-            face_offsets: vec![0],
+            face_offsets: vec![0].into(),
             name: root.name.clone(),
             ..Default::default()
         };
@@ -353,7 +353,7 @@ fn prototype(
         if raw_mesh.ptr("key") != 0
             && let Ok(positions) = shapes::positions_for_object_in(doc, member.old, mesh_doc, &mesh, frame)
         {
-            mesh.positions = positions;
+            mesh.positions = positions.into();
             mesh.normals.clear();
             mesh.custom_normals = None;
         }

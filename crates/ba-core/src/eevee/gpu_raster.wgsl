@@ -9,7 +9,6 @@ struct RasterTriangle {
     depth: vec3f,
     interpolated: u32,
     normals: array<vec4f,3>,
-    fixed_edges: array<vec4i,3>,
 }
 struct RasterParams {
     extent: vec2u,
@@ -25,6 +24,7 @@ struct RasterParams {
 @group(0) @binding(1) var<storage,read> triangles: array<RasterTriangle>;
 @group(0) @binding(2) var<storage,read> bins: array<u32>;
 @group(0) @binding(3) var<uniform> info: RasterParams;
+@group(0) @binding(4) var<storage,read> fixed_edges: array<array<vec4i,3>>;
 
 fn on_inside(edge: vec4i, p: vec2u) -> bool {
     // Fitted coordinates guarantee that the final signed result is in range.
@@ -47,7 +47,10 @@ fn raster(@builtin(global_invocation_id) id: vec3u) {
         let snapped = t.dx.w != 0.0;
         let margin = select(vec3f(1e-6),(abs(t.dx.xyz)+abs(t.dy.xyz))/256.0,snapped);
         if any(w < -margin) { continue; }
-        if snapped && any(w<=margin) && !(on_inside(t.fixed_edges[0],p) && on_inside(t.fixed_edges[1],p) && on_inside(t.fixed_edges[2],p)) { continue; }
+        if snapped && any(w<=margin) {
+            let edges = fixed_edges[index];
+            if !(on_inside(edges[0],p) && on_inside(edges[1],p) && on_inside(edges[2],p)) { continue; }
+        }
         let depth = dot(w,t.depth);
         if depth<=current.depth { continue; }
         current.depth = depth;

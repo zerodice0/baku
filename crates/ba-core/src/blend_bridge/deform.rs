@@ -176,7 +176,7 @@ pub(super) fn apply_wave(
     {
         return None;
     }
-    out.normals = vertex_normals(&out.positions, &out.corner_verts, &out.face_offsets)?;
+    out.normals = vertex_normals(&out.positions, &out.corner_verts, &out.face_offsets)?.into();
     Some(out)
 }
 
@@ -707,14 +707,14 @@ pub(super) fn split_edges(settings: &EdgeSplit, mesh: &Mesh) -> Option<Mesh> {
         remap_float2_layers(&mesh.float2_attributes, old, &vertices_orig, &edge_source)?;
     let colors = remap_colors(&mesh.colors, old, &vertices_orig, &edge_source)?;
     let weights = if mesh.weights.is_empty() {
-        Vec::new()
+        ba_blend::mesh::DeformWeights::default()
     } else {
         if mesh.weights.len() != vertex_count {
             return None;
         }
         vertices_orig
             .iter()
-            .map(|&vertex| mesh.weights[vertex].clone())
+            .map(|&vertex| &mesh.weights[vertex])
             .collect()
     };
     let custom_normals = match &mesh.custom_normals {
@@ -734,10 +734,10 @@ pub(super) fn split_edges(settings: &EdgeSplit, mesh: &Mesh) -> Option<Mesh> {
     Some(Mesh {
         old: mesh.old,
         name: mesh.name.clone(),
-        positions,
-        edges: new_edges,
-        corner_verts: new_corner_verts,
-        corner_edges: new_corner_edges,
+        positions: positions.into(),
+        edges: new_edges.into(),
+        corner_verts: new_corner_verts.into(),
+        corner_edges: new_corner_edges.into(),
         face_offsets: mesh.face_offsets.clone(),
         uvs: mesh.uvs.clone(),
         uv_maps,
@@ -745,17 +745,17 @@ pub(super) fn split_edges(settings: &EdgeSplit, mesh: &Mesh) -> Option<Mesh> {
         material_indices: mesh.material_indices.clone(),
         evaluated_material_slots: mesh.evaluated_material_slots.clone(),
         sharp_face: mesh.sharp_face.clone(),
-        sharp_edge: new_sharp,
-        crease_edges: if mesh.crease_edges.is_empty() { Vec::new() } else {
+        sharp_edge: new_sharp.into(),
+        crease_edges: (if mesh.crease_edges.is_empty() { Vec::new() } else {
             remap_values(&mesh.crease_edges, MeshDomain::Edge, old, &vertices_orig, &edge_source)?
-        },
-        crease_vertices: if mesh.crease_vertices.is_empty() { Vec::new() } else {
+        }).into(),
+        crease_vertices: (if mesh.crease_vertices.is_empty() { Vec::new() } else {
             remap_values(&mesh.crease_vertices, MeshDomain::Point, old, &vertices_orig, &edge_source)?
-        },
+        }).into(),
         vertex_groups: mesh.vertex_groups.clone(),
-        weights,
+        weights: weights.into(),
         custom_normals,
-        normals,
+        normals: normals.into(),
         colors,
         layers: mesh.layers.iter().map(|layer| match layer.domain {
             MeshDomain::Point => layer.gather(&vertices_orig),
@@ -985,9 +985,9 @@ fn deform_with(
         positions.push(out);
     }
     let mut out = mesh.clone();
-    out.positions = positions;
+    out.positions = positions.into();
     out.custom_normals = None;
-    out.normals = vertex_normals(&out.positions, &out.corner_verts, &out.face_offsets)?;
+    out.normals = vertex_normals(&out.positions, &out.corner_verts, &out.face_offsets)?.into();
     Some(out)
 }
 
@@ -1246,17 +1246,17 @@ mod tests {
         ];
         let weights = vec![vec![(0, 1.)]; 6];
         Mesh {
-            positions,
-            edges,
-            corner_verts,
-            corner_edges,
-            face_offsets: vec![0, 4, 8],
+            positions: positions.into(),
+            edges: edges.into(),
+            corner_verts: corner_verts.into(),
+            corner_edges: corner_edges.into(),
+            face_offsets: vec![0, 4, 8].into(),
             uvs: uvs.into(),
-            material_indices: vec![0, 0],
-            sharp_face: vec![false, false],
-            sharp_edge: vec![false; 7],
-            weights,
-            normals: vec![[0., 0., 1.]; 6],
+            material_indices: vec![0, 0].into(),
+            sharp_face: vec![false, false].into(),
+            sharp_edge: vec![false; 7].into(),
+            weights: weights.into(),
+            normals: vec![[0., 0., 1.]; 6].into(),
             ..Mesh::default()
         }
     }
@@ -1285,7 +1285,7 @@ mod tests {
         assert_eq!(result.positions[6..], mesh.positions[1..3]);
         assert_eq!(result.uvs.as_ref(), mesh.uvs.as_ref());
         assert_eq!(result.weights.len(), 8);
-        assert_eq!(result.weights[6..], mesh.weights[1..3]);
+        assert!(result.weights.iter().skip(6).eq(mesh.weights.iter().skip(1).take(2)));
         assert!(result.sharp_edge.iter().all(|&sharp| !sharp));
         assert_eq!(result.normals.len(), 8);
     }
@@ -1296,12 +1296,12 @@ mod tests {
         // all loops return to the sharp edge. The walk is linear in them.
         let faces = 200_000;
         let mesh = Mesh {
-            positions: vec![[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]],
-            edges: vec![[0, 1], [1, 2], [2, 0]],
-            corner_verts: [0, 1, 2].repeat(faces),
-            corner_edges: [0, 1, 2].repeat(faces),
+            positions: vec![[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]].into(),
+            edges: vec![[0, 1], [1, 2], [2, 0]].into(),
+            corner_verts: [0, 1, 2].repeat(faces).into(),
+            corner_edges: [0, 1, 2].repeat(faces).into(),
             face_offsets: (0..=faces as i32).map(|face| 3 * face).collect(),
-            sharp_edge: vec![true, false, false],
+            sharp_edge: vec![true, false, false].into(),
             ..Mesh::default()
         };
         let result = split_edges(
@@ -1349,9 +1349,9 @@ mod tests {
     #[test]
     fn simple_deform_covers_all_modes_and_axes() {
         let mesh = Mesh {
-            positions: vec![[0., 0., 0.], [1., 1., 0.], [2., 3., 1.], [2., 3., 2.]],
-            corner_verts: vec![0, 1, 3, 0, 2, 3],
-            face_offsets: vec![0, 3, 6],
+            positions: vec![[0., 0., 0.], [1., 1., 0.], [2., 3., 1.], [2., 3., 2.]].into(),
+            corner_verts: vec![0, 1, 3, 0, 2, 3].into(),
+            face_offsets: vec![0, 3, 6].into(),
             ..Mesh::default()
         };
         let twist = deform(
@@ -1422,9 +1422,9 @@ mod tests {
     #[test]
     fn simple_deform_limits_and_lock_axis_are_guarded() {
         let mesh = Mesh {
-            positions: vec![[1., 2., 0.], [1., 2., 2.]],
-            corner_verts: vec![],
-            face_offsets: vec![],
+            positions: vec![[1., 2., 0.], [1., 2., 2.]].into(),
+            corner_verts: Default::default(),
+            face_offsets: Default::default(),
             ..Mesh::default()
         };
         let result = deform(

@@ -93,6 +93,24 @@ fn load_uri(uri: &str, load: &dyn Fn(&str) -> Result<Vec<u8>, String>) -> Result
     load(&percent_decode(uri))
 }
 
+/// Borrow a buffer view from source storage or the appended decoded buffer.
+fn get_view_slice<'a>(
+    json: &Value, buffers: &'a [Cow<'_, [u8]>], decoded: &'a [u8], index: usize,
+) -> Result<&'a [u8], String> {
+    let view = json["bufferViews"].get(index).ok_or_else(|| format!("missing bufferView {index}"))?;
+    let buffer = view["buffer"].as_u64().unwrap_or(0) as usize;
+    let offset = view["byteOffset"].as_u64().unwrap_or(0) as usize;
+    let len = view["byteLength"].as_u64().unwrap_or(0) as usize;
+    let bytes = if buffer == buffers.len() {
+        decoded
+    } else {
+        buffers.get(buffer).map(Cow::as_ref)
+            .ok_or_else(|| format!("bufferView {index} names missing buffer {buffer}"))?
+    };
+    let end = offset.checked_add(len).ok_or_else(|| format!("bufferView {index} offset overflow"))?;
+    bytes.get(offset..end).ok_or_else(|| format!("bufferView {index} lies outside its buffer"))
+}
+
 fn decode_meshopt_indices(
     out: &mut [u8],
     count: usize,
@@ -276,7 +294,11 @@ pub(super) fn expand<'a>(
             let size = count
                 .checked_mul(stride)
                 .ok_or_else(|| format!("bufferView {index} meshopt size overflow"))?;
-            let mut out = vec![0u8; size];
+            let offset = decoded_buf.len().next_multiple_of(4);
+            let end = offset.checked_add(size)
+                .ok_or_else(|| format!("bufferView {index} meshopt size overflow"))?;
+            decoded_buf.resize(end, 0);
+            let out = &mut decoded_buf[offset..end];
             match mode {
                 "ATTRIBUTES" => {
                     if !(4..=256).contains(&stride) || !stride.is_multiple_of(4) {
@@ -284,18 +306,18 @@ pub(super) fn expand<'a>(
                             "bufferView {index} has invalid meshopt attribute stride {stride}"
                         ));
                     }
-                    meshopt::decode_vertex_buffer(&mut out, count, stride, stream, stream.len())
+                    meshopt::decode_vertex_buffer(out, count, stride, stream, stream.len())
                         .map_err(|e| format!("bufferView {index} meshopt: {e}"))?;
                     let filter = ext["filter"].as_str().unwrap_or("NONE");
                     match filter {
                         "NONE" => {}
-                        "OCTAHEDRAL" => meshopt::decode_filter_oct(&mut out, count, stride)
+                        "OCTAHEDRAL" => meshopt::decode_filter_oct(out, count, stride)
                             .map_err(|e| format!("bufferView {index} meshopt filter: {e}"))?,
-                        "QUATERNION" => meshopt::decode_filter_quat(&mut out, count, stride)
+                        "QUATERNION" => meshopt::decode_filter_quat(out, count, stride)
                             .map_err(|e| format!("bufferView {index} meshopt filter: {e}"))?,
-                        "EXPONENTIAL" => meshopt::decode_filter_exp(&mut out, count, stride)
+                        "EXPONENTIAL" => meshopt::decode_filter_exp(out, count, stride)
                             .map_err(|e| format!("bufferView {index} meshopt filter: {e}"))?,
-                        "COLOR" => meshopt::decode_filter_color(&mut out, count, stride)
+                        "COLOR" => meshopt::decode_filter_color(out, count, stride)
                             .map_err(|e| format!("bufferView {index} meshopt filter: {e}"))?,
                         other => {
                             return Err(format!(
@@ -315,7 +337,7 @@ pub(super) fn expand<'a>(
                             "bufferView {index} has {count} triangle indices, not a multiple of 3"
                         ));
                     }
-                    decode_meshopt_indices(&mut out, count, stride, stream, mode == "TRIANGLES")?;
+                    decode_meshopt_indices(out, count, stride, stream, mode == "TRIANGLES")?;
                 }
                 other => {
                     return Err(format!(
@@ -323,11 +345,10 @@ pub(super) fn expand<'a>(
                     ));
                 }
             }
-            let offset = append_aligned(&mut decoded_buf, &out);
             used_decoded_buf = true;
             view["buffer"] = json!(decoded_buf_idx);
             view["byteOffset"] = json!(offset);
-            view["byteLength"] = json!(out.len());
+            view["byteLength"] = json!(size);
             if let Some(exts) = view.get_mut("extensions").and_then(Value::as_object_mut) {
                 exts.remove(EXT_MESHOPT);
                 exts.remove(KHR_MESHOPT);
@@ -339,34 +360,6 @@ pub(super) fn expand<'a>(
             }
         }
     }
-
-    // Helper to look up a bufferView slice across both original buffers and decoded_buf.
-    let get_view_slice = |json: &Value,
-                          buffers: &[Cow<'_, [u8]>],
-                          decoded_buf: &[u8],
-                          view_idx: usize|
-     -> Result<Vec<u8>, String> {
-        let view = json["bufferViews"]
-            .get(view_idx)
-            .ok_or_else(|| format!("missing bufferView {view_idx}"))?;
-        let b_idx = view["buffer"].as_u64().unwrap_or(0) as usize;
-        let offset = view["byteOffset"].as_u64().unwrap_or(0) as usize;
-        let len = view["byteLength"].as_u64().unwrap_or(0) as usize;
-        let buf = if b_idx == decoded_buf_idx {
-            decoded_buf
-        } else {
-            buffers
-                .get(b_idx)
-                .map(Cow::as_ref)
-                .ok_or_else(|| format!("bufferView {view_idx} names missing buffer {b_idx}"))?
-        };
-        let end = offset
-            .checked_add(len)
-            .ok_or_else(|| format!("bufferView {view_idx} offset overflow"))?;
-        buf.get(offset..end)
-            .map(<[u8]>::to_vec)
-            .ok_or_else(|| format!("bufferView {view_idx} lies outside its buffer"))
-    };
 
     // 3. Decode KHR_draco_mesh_compression primitives.
     let mesh_count = json["meshes"].as_array().map_or(0, Vec::len);
@@ -420,7 +413,7 @@ pub(super) fn expand<'a>(
                 contract = contract.with_indices(count);
             }
             let geometry = extension
-                .decode(&payload, &contract)
+                .decode(payload, &contract)
                 .map_err(|e| format!("mesh {m_idx} primitive {p_idx} Draco decode: {e}"))?;
 
             // Write decoded indices into decoded_buf and create a fresh bufferView + accessor.
@@ -699,6 +692,10 @@ pub(super) fn expand<'a>(
                     buffers[i].to_mut().resize(4, 0);
                     bdef["byteLength"] = json!(4);
                 }
+            } else if !referenced_bufs.contains(&i) && matches!(buffers[i], Cow::Owned(_)) {
+                // All compressed views have been expanded; no remaining accessor
+                // or image can address this external source buffer.
+                buffers[i] = Cow::Borrowed(&[]);
             }
         }
     }

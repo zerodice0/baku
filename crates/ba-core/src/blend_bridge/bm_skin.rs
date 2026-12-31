@@ -101,11 +101,11 @@ fn subdivide_base(src: &PolygonMesh, radius: &[[f32; 2]], root: Vec<bool>, loose
         *degree.get_mut(b as usize)? += 1;
     }
     let mut out = Base {
-        co: src.positions.clone(),
+        co: src.positions.to_vec(),
         edges: Vec::with_capacity(src.edges.len()),
         radius: radius.to_vec(),
         root,
-        weights: src.weights.clone(),
+        weights: src.weights.iter().map(<[_]>::to_vec).collect(),
     };
     let weighted = !src.weights.is_empty();
     for &[a, b] in &src.edges {
@@ -1364,7 +1364,7 @@ pub(crate) fn subdivide_wire(src: &PolygonMesh, levels: u32, simple: bool) -> Op
         }
         edges.push([from as i32, b as i32]);
     }
-    out.edges = edges;
+    out.edges = edges.into();
     out.sharp_edge.clear();
     out.crease_edges.clear();
     out.normals.clear();
@@ -1380,7 +1380,7 @@ pub(crate) fn subdivide_wire(src: &PolygonMesh, levels: u32, simple: bool) -> Op
                     None => groups.push((group, w * t)),
                 }
             }
-            out.weights.push(groups);
+            out.weights.push_row(groups);
         }
     }
     let count = out.positions.len();

@@ -417,6 +417,13 @@ fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 
+/// Whether Blender chooses diagonal 1-3 instead of 0-2.
+pub(super) fn quad_flips(point: impl Fn(usize) -> [f32; 3]) -> bool {
+    let [v1, v2, v3, v4] = [0, 1, 2, 3].map(point);
+    let d13 = sub(v3, v1);
+    dot(cross(sub(v2, v1), d13), cross(sub(v4, v1), d13)) > 0.
+}
+
 /// Fill `out` with the face's corner triangles as local corner indices.
 /// False, with `out` unspecified, for fewer than three corners or for
 /// more than `u32` ring links can address.
@@ -430,10 +437,7 @@ pub(crate) fn corner_tris(
         0..=2 => return false,
         3 => out.push([0, 1, 2]),
         4 => {
-            let [v1, v2, v3, v4] = [0, 1, 2, 3].map(&point);
-            let d13 = sub(v3, v1);
-            let flip = dot(cross(sub(v2, v1), d13), cross(sub(v4, v1), d13)) > 0.;
-            out.extend(if flip {
+            out.extend(if quad_flips(&point) {
                 [[0, 1, 3], [1, 2, 3]]
             } else {
                 [[0, 1, 2], [0, 2, 3]]

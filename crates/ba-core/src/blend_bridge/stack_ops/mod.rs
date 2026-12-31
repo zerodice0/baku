@@ -181,12 +181,14 @@ impl Remap {
         out.name.clone_from(&src.name);
         out.old = src.old;
         out.vertex_groups.clone_from(&src.vertex_groups);
-        out.weights = gather(&src.weights, &self.point);
-        out.material_indices = gather(&src.material_indices, &self.face);
-        out.sharp_edge = gather(&src.sharp_edge, &self.edge);
-        out.sharp_face = gather(&src.sharp_face, &self.face);
-        out.crease_vertices = gather(&src.crease_vertices, &self.point);
-        out.crease_edges = gather(&src.crease_edges, &self.edge);
+        out.weights = if src.weights.is_empty() { Default::default() } else {
+            self.point.iter().map(|&i| src.weights.get(i).unwrap_or_default()).collect()
+        };
+        out.material_indices = gather(&src.material_indices, &self.face).into();
+        out.sharp_edge = gather(&src.sharp_edge, &self.edge).into();
+        out.sharp_face = gather(&src.sharp_face, &self.face).into();
+        out.crease_vertices = gather(&src.crease_vertices, &self.point).into();
+        out.crease_edges = gather(&src.crease_edges, &self.edge).into();
         if !src.layers.is_empty() {
             // Tools that do not track edges keep those their end points name.
             let edge = if self.edge.len() == out.edges.len() {

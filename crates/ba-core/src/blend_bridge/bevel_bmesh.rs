@@ -437,7 +437,7 @@ impl BMesh {
             } else {
                 src.vertex_groups.clone()
             },
-            face_offsets: vec![0],
+            face_offsets: vec![0].into(),
             ..Mesh::default()
         };
         let mut vert_index = vec![NIL; self.verts.len()];
