@@ -473,21 +473,18 @@ fn verify_provenance(job: &Value, dir: &Path, prop: &str) {
 #[test]
 fn p_bb_26_01_three_worker_sequential_sigkill_storm() {
     let prop = "P-BB-26-01-A";
-    let Some(_) = require_cycles(prop) else {
+    let Some(real) = require_cycles(prop) else {
         return;
     };
     require_blood(prop);
-    let cluster = FarmCluster::with_config(
-        "t26-p01-storm",
-        3,
-        json!({"loopback": true, "device": "CPU"}),
-        None,
-    )
-    .expect("native farm cluster");
-    cluster
-        .pair_all("film", Duration::from_secs(90))
-        .expect("pair native workers");
-    install_scene(&cluster.home.sb, "film", prop, SCENE_SCRIPT);
+    let slow = SlowCyclesRuntime::new(&real, 0.0, "p01-storm").expect("slow Cycles runtime");
+    let cluster = build_cluster("t26-p01-storm", 3, &slow, prop);
+    // Give both victims a lease and a live Cycles process before faster
+    // lanes can drain the entire run on a lightly loaded machine.
+    set_node_cycles_delay(&cluster.home.sb, 1.0);
+    for worker in &cluster.workers {
+        set_node_cycles_delay(&worker.sb, 1.0);
+    }
     let home = &cluster.home;
     let w0 = &cluster.workers[0];
     let w1 = &cluster.workers[1];
@@ -542,6 +539,8 @@ fn p_bb_26_01_three_worker_sequential_sigkill_storm() {
     );
     kill_and_revoke_worker(home, w1, &wid1, prop);
     stopped.thaw_all();
+    set_node_cycles_delay(&home.sb, 0.0);
+    set_node_cycles_delay(&cluster.workers[2].sb, 0.0);
     let job = wait_job_complete(home, &job_id, 12, Duration::from_secs(90), prop);
     assert_job_succeeded(&home.sb, &job_id, 30_000, 12, prop);
     assert_eq!(job["total"].as_u64(), Some(12), "{prop}: {job}");

@@ -3,7 +3,7 @@
 //! native DOM and writes through ba_blend::linker::merge.
 
 use super::{Edit, Handle, Key, Kind, NativeEngine, Result, ShimError};
-use ba_blend::{Blend, Value as Record};
+use ba_blend::{Blend, Compression, Value as Record};
 use ba_blend::linker::{self, Mode};
 use serde_json::{Map, Value as Json, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -1447,6 +1447,23 @@ impl NativeEngine {
             }
             Ok(())
         })
+    }
+
+    /// Write a sealed linked scene without duplicating loaded library data.
+    /// Preserve unsaved override edits when the worker resolves the references.
+    pub fn write_linked_scene(&self, out: impl std::io::Write) -> Result<()> {
+        let file = self.document_for_save()?;
+        if LINKABLE.iter().any(|&(code, _)| {
+            file.ids(code).any(|id| id.ptr("id.override_library") != 0)
+        }) {
+            let mut staged = self.preview_candidate();
+            staged.record_override_operations(false)?;
+            let file = staged.document_for_save()?;
+            ba_blend::linked::write_library_references(file, out, Compression::Raw)?;
+        } else {
+            ba_blend::linked::write_library_references(file, out, Compression::Raw)?;
+        }
+        Ok(())
     }
 
     /// Synthesize `IDOverrideLibraryProperty` diff operations for local library overrides

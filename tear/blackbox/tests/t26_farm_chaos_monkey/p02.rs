@@ -1066,7 +1066,7 @@ fn p_bb_26_02_sigstop_render_child_only_thaw_completes() {
 
     let mut child_guard = StoppedGuard::new(true);
     child_guard
-        .stop(&cluster.workers[0].sb, child_pid)
+        .stop_broker_child(&cluster.workers[0], broker_pid, child_pid)
         .unwrap_or_else(|error| panic!("{P_CHILD}: freeze render child {child_pid}: {error:#}"));
     wait_pid_stopped(child_pid, Duration::from_secs(10), P_CHILD);
 

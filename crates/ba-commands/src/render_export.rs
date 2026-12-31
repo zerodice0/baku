@@ -1185,9 +1185,7 @@ fn exact(
             // entries below. Don't also serialize the loaded library cache.
             let file = std::fs::File::create(&path).map_err(|_| "export_open_failed")?;
             let mut out = BufWriter::new(file);
-            let doc = engine.document_for_save().map_err(|_| "exact_save_failed")?;
-            ba_blend::linked::write_library_references(doc, &mut out, ba_blend::Compression::Raw)
-                .map_err(|_| "exact_save_failed")?;
+            engine.write_linked_scene(&mut out).map_err(|_| "exact_save_failed")?;
             out.flush().map_err(|_| "exact_save_failed")?;
             out.get_ref().metadata().map_err(|_| "export_open_failed")?.len()
         } else {

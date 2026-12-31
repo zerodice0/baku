@@ -476,6 +476,14 @@ pub fn sched_renew_owner(mut s: SchedState, owner: Owner, now_ms: u64)
 }
 
 pub fn sched_release(mut s: SchedState, owner: Owner) -> () {
+    sched_release_owner(mut s, owner, false)
+}
+
+pub fn sched_yield(mut s: SchedState, owner: Owner) -> () {
+    sched_release_owner(mut s, owner, true)
+}
+
+priv fn sched_release_owner(mut s: SchedState, owner: Owner, cooperative: bool) -> () {
     let attempts = Vec.new<Id16>()
     let i: u64 = 0u64
     while i < s.live.len() {
@@ -493,7 +501,13 @@ pub fn sched_release(mut s: SchedState, owner: Owner) -> () {
                 let units = live.units
                 let u: u64 = 0u64
                 while u < units.len() {
-                    sched_requeue(mut s, units[u])
+                    let ord = units[u]
+                    let index = ord.to_u64()
+                    // A deliberate foreground yield is not a failed attempt.
+                    if cooperative && s.slots[index].state == sched_STATE_LEASED {
+                        s.slots[index].attempts = s.slots[index].attempts - 1u8
+                    }
+                    sched_requeue(mut s, ord)
                     u = u + 1u64
                 }
             }

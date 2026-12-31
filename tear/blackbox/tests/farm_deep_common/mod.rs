@@ -718,12 +718,9 @@ pub fn verified_broker_pids(node: &FarmNode, role_flag: &str) -> Vec<u32> {
         .collect()
 }
 
-/// Live `ba-daemon --render-child` PIDs strictly owning `node.sb.runtime_dir`.
+/// Render processes can be behind bwrap with the node environment cleared.
 pub fn render_child_pids(node: &FarmNode) -> Vec<u32> {
-    sandbox_pids(&node.sb)
-        .into_iter()
-        .filter(|&pid| pid_command(pid).contains("--render-child"))
-        .collect()
+    broker_children(&node.broker_pids(), "ba-daemon", Some("--render-child"))
 }
 
 /// Live `ba-cycles-worker` PIDs strictly owning `node.sb.runtime_dir`.
@@ -748,27 +745,39 @@ pub fn pid_ppid(pid: u32) -> Option<u32> {
 /// Find a running executable below a verified node broker even when its
 /// sandbox cleared the node's environment.
 pub fn broker_child(broker: u32, executable: &str) -> Option<u32> {
-    let out = Command::new("ps")
+    broker_children(&[broker], executable, None).into_iter().next()
+}
+
+fn broker_children(brokers: &[u32], executable: &str, arg: Option<&str>) -> Vec<u32> {
+    if brokers.is_empty() {
+        return Vec::new();
+    }
+    let Ok(out) = Command::new("ps")
         .args(["-ww", "-eo", "pid=,ppid=,args="])
         .output()
-        .ok()?;
+    else {
+        return Vec::new();
+    };
     let listing = String::from_utf8_lossy(&out.stdout);
-    let processes: BTreeMap<u32, (u32, &str)> = listing
+    let processes = listing
         .lines()
         .filter_map(|line| {
             let mut fields = line.split_whitespace();
             let pid = fields.next()?.parse().ok()?;
             let ppid = fields.next()?.parse().ok()?;
-            Some((pid, (ppid, fields.next()?)))
+            let prog = fields.next()?;
+            let matches = Path::new(prog).file_name().and_then(|name| name.to_str()) == Some(executable)
+                && arg.is_none_or(|arg| fields.any(|field| field == arg));
+            Some((pid, (ppid, matches)))
         })
-        .collect();
-    processes.iter().find_map(|(&pid, &(_, prog))| {
-        if Path::new(prog).file_name()?.to_str()? != executable {
+        .collect::<BTreeMap<u32, (u32, bool)>>();
+    processes.iter().filter_map(|(&pid, &(_, matches))| {
+        if !matches {
             return None;
         }
         let mut parent = pid;
         while let Some(&(ppid, _)) = processes.get(&parent) {
-            if ppid == broker {
+            if brokers.contains(&ppid) {
                 return Some(pid);
             }
             if ppid <= 1 || ppid == parent {
@@ -777,7 +786,7 @@ pub fn broker_child(broker: u32, executable: &str) -> Option<u32> {
             parent = ppid;
         }
         None
-    })
+    }).collect()
 }
 
 /// Watch the worker's renderer from outside the sandbox. The delayed native
@@ -1082,7 +1091,8 @@ pub fn spawn_ephemeral(sb: &Sandbox, token: &str, tag: &str) -> Result<ChildGuar
 
 /// Kill `node`'s broker with `SIGKILL` and wait for its lock files to release.
 pub fn kill_broker_hard(node: &FarmNode, prop: &str) -> Vec<u32> {
-    let locks = node.broker_lock_paths();
+    let mut locks = node.broker_lock_paths();
+    locks.push(node.sb.config_home.join("baku/lock"));
     let pids = node.kill_broker(libc::SIGKILL);
     assert!(
         !pids.is_empty(),
@@ -1103,7 +1113,12 @@ pub fn kill_broker_hard(node: &FarmNode, prop: &str) -> Vec<u32> {
 /// and wait for it to return `idle` on `cluster.home`.
 pub fn restart_worker(cluster: &FarmCluster, idx: usize, wipe_cache: bool, prop: &str) -> u32 {
     let worker = &cluster.workers[idx];
-    let _ = worker.kill_broker(libc::SIGKILL);
+    let wid = &cluster.worker_ids[idx];
+    kill_broker_hard(worker, prop);
+    // An idle row can still describe the previous connection until EOF is serviced.
+    wait_worker_state(&cluster.home, wid, BOOT_WAIT, "old worker connection offline", prop, |row| {
+        row.is_none_or(|row| row["state"] == "offline")
+    });
     if wipe_cache {
         let cache = worker.sb.state_dir.join("farm/cache");
         if cache.exists() {
@@ -1114,7 +1129,7 @@ pub fn restart_worker(cluster: &FarmCluster, idx: usize, wipe_cache: bool, prop:
     let pid = worker
         .resume_worker(&[])
         .unwrap_or_else(|e| panic!("{prop}: resume worker {idx}: {e:#}"));
-    wait_worker_idle(&cluster.home, &cluster.worker_ids[idx], BOOT_WAIT, prop);
+    wait_worker_idle(&cluster.home, wid, BOOT_WAIT, prop);
     pid
 }
 

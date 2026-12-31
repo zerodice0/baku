@@ -212,8 +212,15 @@ priv fn launch_diag_from_exit(code: i32, sig: i32, tail: str) -> str needs { Far
     if tail.len() > 0u64 {
         ipc_log("render child stderr: ${tail}")
     }
-    let head = if sig != 0i32 {
-        "render child killed by signal ${sig}"
+    // Bubblewrap reports a signal on its payload as 128 + signal in its
+    // own wait status. Preserve that signal for the broker's crash policy.
+    let signal = if sig == 0i32 && launch_os_is_linux() && code >= 129i32 && code <= 192i32 {
+        code - 128i32
+    } else {
+        sig
+    }
+    let head = if signal != 0i32 {
+        "render child killed by signal ${signal}"
     } else if code >= 0i32 {
         let label = if code <= 255i32 {
             match Reason.from_code(code.to_u8()) {

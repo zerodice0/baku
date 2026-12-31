@@ -2190,7 +2190,11 @@ priv fn home_release_offer(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
         let rj: u64 = 0u64
         while rj < st.runs.len() {
             if id16_eq(st.runs[rj].id, run_id) {
-                sched_release(mut st.runs[rj].scheduler, owner)
+                if reason == .LocalPriority {
+                    sched_yield(mut st.runs[rj].scheduler, owner)
+                } else {
+                    sched_release(mut st.runs[rj].scheduler, owner)
+                }
                 let sig9 = match diag.signal {
                     .Some(sig) => has_diag && sig == 9u8,
                     .None => false,
@@ -2248,7 +2252,11 @@ priv fn home_credit_ready(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, 
         }
         let ri: u64 = 0u64
         while ri < st.runs.len() {
-            sched_release(mut st.runs[ri].scheduler, owner)
+            if credit is .Some(false) {
+                sched_yield(mut st.runs[ri].scheduler, owner)
+            } else {
+                sched_release(mut st.runs[ri].scheduler, owner)
+            }
             ri = ri + 1u64
         }
         match credit {
@@ -3934,15 +3942,34 @@ priv fn home_conversation_run(h: view std.sync.Shared<std.sync.Mutex<BrokerState
                 broker_note_peer_epoch(mut st, peer, old_owner.epoch)
                 broker_note_peer_epoch(mut st, peer, owner.epoch)
                 let old_target = st.peers[pi2].target.clone()
-                let old_reconnecting = st.peers[pi2].state == .Reconnecting
+                let in_grace = st.peers[pi2].state == .Reconnecting
+                    && match st.peers[pi2].grace_until_ms {
+                        .Some(deadline) => now_reg < deadline,
+                        .None => false,
+                    }
                 let ri: u64 = 0u64
                 while ri < st.runs.len() {
-                    if old_reconnecting {
+                    if in_grace {
                         let rebound = sched_rebind_owner(mut st.runs[ri].scheduler, old_owner, owner, now_reg)
                         let _ = rebound
                     }
                     sched_release(mut st.runs[ri].scheduler, old_owner)
                     ri = ri + 1u64
+                }
+                if in_grace {
+                    // Move pinned runs with their leases. A viability poll
+                    // between registration and the first receipt must not
+                    // mistake the fenced old epoch for an offline worker.
+                    for ei in 0..st.run_extra.len() {
+                        if !st.run_extra[ei].terminal && !st.run_extra[ei].complete_sent {
+                            match st.run_extra[ei].direct {
+                                .Some(target) => if target == old_owner {
+                                    st.run_extra[ei].direct = .Some(owner)
+                                },
+                                .None => {},
+                            }
+                        }
+                    }
                 }
                 st.peers[pi2].owner = owner
                 st.peers[pi2].device = caps.device

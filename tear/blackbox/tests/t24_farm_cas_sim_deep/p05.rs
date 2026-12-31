@@ -1099,7 +1099,7 @@ fn author_linked_studio(sb: &Sandbox, prop: &str) -> Result<()> {
         master.summary()
     );
     let shot = sb
-        .run_blood("p05_shot_author", SHOT_STAGE_BLOOD, &["--no-qa"])?;
+        .run_blood("p05_shot_author", SHOT_STAGE_BLOOD, &["--reset", "--no-qa"])?;
     ensure!(
         shot.success(),
         "{prop}: shot.blend authoring failed:\n{}",
