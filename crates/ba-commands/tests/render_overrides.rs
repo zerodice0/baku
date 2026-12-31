@@ -171,15 +171,29 @@ fn render_overrides_leave_the_scene_unchanged() {
     for key in ["producer", "digest", "dirty"] {
         assert_eq!(before[key], after[key], "view sheet changed {key}");
     }
-    // Workbench is unavailable here: fail after the camera has been installed.
-    for (cmd, params) in [
+    // Workbench also supports CPU rendering. Reject an output write instead
+    // to exercise camera cleanup on a render error.
+    let failed_output = dir.join("blocked-output");
+    for name in ["frame_0001.png", "contact_sheet.png"] {
+        std::fs::create_dir_all(failed_output.join(name)).unwrap();
+    }
+    for (cmd, mut params) in [
         ("render.frame", json!({"preset":"workbench","view":pose})),
         (
             "render.contact_sheet",
             json!({"preset":"workbench","views":[pose]}),
         ),
     ] {
-        assert_eq!(call(cmd, params).unwrap_err().code, ErrorCode::InvalidState);
+        assert_eq!(ok!(cmd, params.clone())["engine"], "BLENDER_WORKBENCH");
+        params["path"] = json!(failed_output);
+        let error = call(cmd, params).unwrap_err();
+        let (code, message) = if cmd == "render.frame" {
+            (ErrorCode::InternalError, "Could not publish the rendered PNG")
+        } else {
+            (ErrorCode::BlenderError, "Could not compose contact sheet")
+        };
+        assert_eq!(error.code, code, "{error:?}");
+        assert!(error.message.contains(message), "{error:?}");
         assert_eq!(ok!("script.run", describe.clone())["result"], ids);
         let after = ok!("session.info", fingerprint.clone());
         for key in ["producer", "digest", "dirty"] {

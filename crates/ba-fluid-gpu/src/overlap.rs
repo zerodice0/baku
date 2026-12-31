@@ -263,7 +263,7 @@ pub(super) fn obstacle(
             mesh.sample_positions_into(f, &mut verts);
             return any_part(source, domain, |shape| {
                 let p = shape.support(V::X);
-                bvh.evaluate_sdf_at(p.as_vec3().to_array(), alpha).1 < -1e-6
+                (!bvh.is_open() && bvh.evaluate_sdf_at(p.as_vec3().to_array(), alpha).1 < -1e-6)
                     || mesh.triangles.iter().any(|t| {
                         shape.intersects(Convex::Triangle(
                             t.map(|i| vec(verts[i as usize])),

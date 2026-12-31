@@ -5176,7 +5176,13 @@ impl NativeEngine {
                 }
                 let st_old = self.value(h)?.ptr("storage");
                 let sk = Key::data(owner, st_old);
-                self.edit(move |e| e.int(sk, "interpolation_type", code))?;
+                self.edit(|e| {
+                    e.int(sk, "interpolation_type", code)?;
+                    super::shader_nodes::update_socket_availability(
+                        e, node_key, path, value, Some(("interpolation_type", code)),
+                    )?;
+                    Ok(())
+                })?;
                 Ok(true)
             }
             ("ShaderNodeMapRange", "data_type") => {
@@ -5202,7 +5208,13 @@ impl NativeEngine {
                 }
                 let st_old = self.value(h)?.ptr("storage");
                 let sk = Key::data(owner, st_old);
-                self.edit(move |e| e.int(sk, "data_type", code))?;
+                self.edit(|e| {
+                    e.int(sk, "data_type", code)?;
+                    super::shader_nodes::update_socket_availability(
+                        e, node_key, path, value, Some(("data_type", code)),
+                    )?;
+                    Ok(())
+                })?;
                 Ok(true)
             }
             ("ShaderNodeMath", "operation") => {
@@ -5217,7 +5229,11 @@ impl NativeEngine {
                         _ => None,
                     })
                     .ok_or_else(|| ShimError::value(path))?;
-                self.edit(move |e| e.int(node_key, "custom1", code))?;
+                self.edit(|e| {
+                    e.int(node_key, "custom1", code)?;
+                    super::shader_nodes::update_socket_availability(e, node_key, path, value, None)?;
+                    Ok(())
+                })?;
                 Ok(true)
             }
             ("ShaderNodeMath", "use_clamp") => {
@@ -5232,7 +5248,11 @@ impl NativeEngine {
                     .find(|&&(label, _)| label == s)
                     .map(|&(_, id)| id)
                     .ok_or_else(|| ShimError::value(path))?;
-                self.edit(move |e| e.int(node_key, "custom1", code))?;
+                self.edit(|e| {
+                    e.int(node_key, "custom1", code)?;
+                    super::shader_nodes::update_socket_availability(e, node_key, path, value, None)?;
+                    Ok(())
+                })?;
                 Ok(true)
             }
             ("ShaderNodeMixRGB", "blend_type") => {
@@ -5378,13 +5398,14 @@ impl NativeEngine {
                         i64::from(value.as_bool().ok_or_else(|| ShimError::value(path))?),
                     ),
                 };
-                self.transaction(|engine| {
-                    engine.edit(|e| e.int(sk, field, code))?;
-                    if matches!(path, "data_type" | "factor_mode") {
-                        engine.sync_shader_mix_sockets(h)?;
-                    }
-                    Ok(true)
-                })
+                self.edit(|e| {
+                    e.int(sk, field, code)?;
+                    super::shader_nodes::update_socket_availability(
+                        e, node_key, path, value, Some((field, code)),
+                    )?;
+                    Ok(())
+                })?;
+                Ok(true)
             }
             ("ShaderNodeNormalMap", "space" | "uv_map" | "convention" | "base") => {
                 if storage_old == 0 && self.document().dna().find("NodeShaderNormalMap").is_some() {
@@ -5614,7 +5635,13 @@ impl NativeEngine {
                     ),
                 };
                 let sk = Key::data(owner, st_old);
-                self.edit(move |e| e.int(sk, field, code))?;
+                self.edit(|e| {
+                    e.int(sk, field, code)?;
+                    super::shader_nodes::update_socket_availability(
+                        e, node_key, path, value, Some((field, code)),
+                    )?;
+                    Ok(())
+                })?;
                 Ok(true)
             }
             (
@@ -5834,7 +5861,13 @@ impl NativeEngine {
                     "4D" => 4,
                     _ => return Err(ShimError::value(path)),
                 };
-                self.edit(move |e| e.int(node_key, "custom1", code))?;
+                self.edit(|e| {
+                    e.int(node_key, "custom1", code)?;
+                    super::shader_nodes::update_socket_availability(
+                        e, node_key, path, value, Some(("custom1", code)),
+                    )?;
+                    Ok(())
+                })?;
                 Ok(true)
             }
             ("ShaderNodeTexGabor", "gabor_type") => {
@@ -5851,7 +5884,13 @@ impl NativeEngine {
                     _ => return Err(ShimError::value(path)),
                 };
                 let sk = Key::data(owner, st_old);
-                self.edit(move |e| e.int(sk, "type", code))?;
+                self.edit(|e| {
+                    e.int(sk, "type", code)?;
+                    super::shader_nodes::update_socket_availability(
+                        e, node_key, path, value, Some(("type", code)),
+                    )?;
+                    Ok(())
+                })?;
                 Ok(true)
             }
             ("ShaderNodeTexIES", "mode" | "filepath") => {

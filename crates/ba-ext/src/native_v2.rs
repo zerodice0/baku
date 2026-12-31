@@ -14,7 +14,8 @@ use serde::Deserialize;
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{CStr, CString, c_char, c_void};
-use std::fs;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::ptr;
@@ -224,27 +225,229 @@ pub struct BloodPackageSpec {
     pub package_dir: PathBuf,
 }
 
-/// Ensure `rel` is a clean relative path that does not escape `root`.
+/// Manifest paths are portable, even when an extension is inspected on a
+/// different host than the one that will load it.
 fn confine_relative(root: &Path, rel: &str) -> NativeExtResult<PathBuf> {
-    let rel_path = Path::new(rel);
-    if rel_path.is_absolute() {
+    let normalized;
+    let path = if rel.contains('\\') {
+        normalized = rel.replace('\\', "/");
+        Path::new(&normalized)
+    } else {
+        Path::new(rel)
+    };
+    if rel.contains(':')
+        || path.components().any(|comp| {
+            !matches!(comp, std::path::Component::Normal(_) | std::path::Component::CurDir)
+        })
+    {
         return Err(NativeExtError::PathConfinement(format!(
-            "manifest path '{rel}' must be relative"
+            "manifest path '{rel}' must stay relative to the extension root"
         )));
     }
-    for comp in rel_path.components() {
-        if matches!(
-            comp,
-            std::path::Component::ParentDir
-                | std::path::Component::RootDir
-                | std::path::Component::Prefix(_)
-        ) {
-            return Err(NativeExtError::PathConfinement(format!(
-                "manifest path '{rel}' escapes extension root"
-            )));
+    Ok(root.join(path))
+}
+
+fn confinement_error(path: &Path, kind: &str, detail: impl std::fmt::Display) -> NativeExtError {
+    NativeExtError::PathConfinement(format!("{kind} '{}': {detail}", path.display()))
+}
+
+fn check_confined(root: &Path, path: &Path, resolved: &Path, kind: &str) -> NativeExtResult<()> {
+    // Both paths use the filesystem's canonical spelling, including Windows
+    // verbatim prefixes. Do not case-fold: case-sensitive directories can
+    // coexist with case-insensitive ones on the same host.
+    if !resolved.starts_with(root) {
+        return Err(confinement_error(path, kind, "resolves outside extension root"));
+    }
+    Ok(())
+}
+
+fn canonical_path(path: &Path) -> io::Result<PathBuf> {
+    let path = fs::canonicalize(path)?;
+    #[cfg(target_os = "macos")]
+    let path = {
+        use std::os::unix::fs::OpenOptionsExt;
+        // Ask the kernel for the on-disk case on case-insensitive volumes.
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_EVTONLY | libc::O_NONBLOCK)
+            .open(&path)?;
+        opened_path(&file)?
+    };
+    Ok(path)
+}
+
+/// Missing files are allowed for unbuilt extensions, but a dangling symlink
+/// or an existing ancestor outside the root is not.
+fn confine_existing(root: &Path, path: &Path, kind: &str) -> NativeExtResult<Option<PathBuf>> {
+    for (depth, candidate) in path.ancestors().enumerate() {
+        match canonical_path(candidate) {
+            Ok(resolved) => {
+                check_confined(root, path, &resolved, kind)?;
+                return Ok((depth == 0).then_some(resolved));
+            }
+            Err(e) if matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory) => {
+                if fs::symlink_metadata(candidate).is_ok_and(|m| m.is_symlink()) {
+                    return Err(confinement_error(path, kind, "traverses a dangling symlink"));
+                }
+            }
+            Err(e) => return Err(confinement_error(path, kind, e)),
         }
     }
-    Ok(root.join(rel_path))
+    Ok(None)
+}
+
+fn open_path(path: &Path) -> io::Result<File> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    // Do not block on a FIFO swapped in after path resolution.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NONBLOCK);
+    }
+    opts.open(path)
+}
+
+#[cfg(target_os = "linux")]
+fn opened_path(file: &File) -> io::Result<PathBuf> {
+    use std::os::fd::AsRawFd;
+    fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))
+}
+
+#[cfg(target_os = "macos")]
+fn opened_path(file: &File) -> io::Result<PathBuf> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::ffi::OsStrExt;
+
+    let mut buf = [0u8; libc::PATH_MAX as usize];
+    // SAFETY: F_GETPATH writes at most PATH_MAX bytes into this buffer.
+    if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETPATH, buf.as_mut_ptr()) } == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    let path = CStr::from_bytes_until_nul(&buf).map_err(io::Error::other)?;
+    Ok(PathBuf::from(std::ffi::OsStr::from_bytes(path.to_bytes())))
+}
+
+#[cfg(windows)]
+fn opened_path(file: &File) -> io::Result<PathBuf> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    use std::os::windows::io::AsRawHandle;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetFinalPathNameByHandleW(
+            file: *mut c_void,
+            name: *mut u16,
+            len: u32,
+            flags: u32,
+        ) -> u32;
+    }
+
+    // Use FILE_NAME_NORMALIZED | VOLUME_NAME_DOS, as fs::canonicalize does.
+    let mut name = vec![0u16; 260];
+    loop {
+        // SAFETY: the handle is open and name is writable for its full length.
+        let len = unsafe {
+            GetFinalPathNameByHandleW(file.as_raw_handle(), name.as_mut_ptr(), name.len() as u32, 0)
+        } as usize;
+        if len == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if len < name.len() {
+            return Ok(PathBuf::from(OsString::from_wide(&name[..len])));
+        }
+        name.resize(len, 0);
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+fn opened_path(_: &File) -> io::Result<PathBuf> {
+    Err(io::Error::new(io::ErrorKind::Unsupported, "cannot verify an open file path"))
+}
+
+fn open_confined_file(
+    root: &Path,
+    path: &Path,
+    kind: &str,
+) -> NativeExtResult<(File, PathBuf)> {
+    let resolved = confine_existing(root, path, kind)?.ok_or_else(|| NativeExtError::Io {
+        path: path.to_owned(),
+        source: io::Error::from(io::ErrorKind::NotFound),
+    })?;
+    let file = open_path(&resolved).map_err(|source| NativeExtError::Io {
+        path: path.to_owned(),
+        source,
+    })?;
+    let actual = opened_path(&file).map_err(|e| confinement_error(path, kind, e))?;
+    check_confined(root, path, &actual, kind)?;
+    let metadata = file.metadata().map_err(|source| NativeExtError::Io {
+        path: path.to_owned(),
+        source,
+    })?;
+    if !metadata.is_file() {
+        return Err(confinement_error(path, kind, "is not a regular file"));
+    }
+    Ok((file, actual))
+}
+
+#[cfg(unix)]
+fn file_identity(file: &File) -> io::Result<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = file.metadata()?;
+    Ok((metadata.dev(), metadata.ino()))
+}
+
+#[cfg(windows)]
+fn file_identity(file: &File) -> io::Result<(u64, [u8; 16])> {
+    use std::os::windows::io::AsRawHandle;
+
+    #[repr(C)]
+    struct FileIdInfo {
+        volume_serial: u64,
+        id: [u8; 16],
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetFileInformationByHandleEx(
+            file: *mut c_void,
+            info_class: i32,
+            info: *mut c_void,
+            len: u32,
+        ) -> i32;
+    }
+
+    let mut info = FileIdInfo { volume_serial: 0, id: [0; 16] };
+    // SAFETY: FileIdInfo is information class 18 and the buffer has its size.
+    if unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            18,
+            (&mut info as *mut FileIdInfo).cast(),
+            std::mem::size_of::<FileIdInfo>() as u32,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((info.volume_serial, info.id))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn file_identity(_: &File) -> io::Result<()> {
+    Err(io::Error::new(io::ErrorKind::Unsupported, "cannot identify an open file"))
+}
+
+fn verify_library_path(root: &Path, path: &Path, expected: &File) -> NativeExtResult<()> {
+    let on_error = |e| confinement_error(path, "library", e);
+    let current = open_path(path).map_err(on_error)?;
+    let actual = opened_path(&current).map_err(on_error)?;
+    check_confined(root, path, &actual, "library")?;
+    if file_identity(expected).map_err(on_error)? != file_identity(&current).map_err(on_error)? {
+        return Err(confinement_error(path, "library", "file changed before loading"));
+    }
+    Ok(())
 }
 
 /// Canonical short target triple for this host, e.g. `linux-x86_64`,
@@ -302,20 +505,37 @@ pub fn resolve_library_path_for_target(
     target: &str,
     allow_generic: bool,
 ) -> NativeExtResult<Option<PathBuf>> {
+    let root = match canonical_path(root) {
+        Ok(root) => root,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(confinement_error(root, "extension root", e)),
+    };
+    resolve_library_under_root(&root, lib_name, target, allow_generic)
+}
+
+fn resolve_library_under_root(
+    root: &Path,
+    lib_name: &str,
+    target: &str,
+    allow_generic: bool,
+) -> NativeExtResult<Option<PathBuf>> {
     let Some((_, ext)) = target_dll_affixes(target) else {
         return Ok(None);
     };
+    // Validate even bare names, including drive-relative Windows paths.
+    confine_relative(Path::new(""), lib_name)?;
+    if target.contains(['/', '\\', ':']) {
+        return Err(confinement_error(Path::new(target), "library target", "must be a name"));
+    }
     let is_host = target == host_target_triple();
-    if lib_name.contains('/') || lib_name.contains('\\') {
-        let p = confine_relative(root, lib_name)?;
-        let matches_ext = p
+    if lib_name.contains(['/', '\\']) {
+        let path = confine_relative(root, lib_name)?;
+        let resolved = confine_existing(root, &path, "library")?;
+        let matches_ext = path
             .extension()
             .and_then(|e| e.to_str())
             .is_some_and(|e| e.eq_ignore_ascii_case(ext));
-        if p.is_file() && matches_ext && (is_host || allow_generic) {
-            return Ok(Some(p));
-        }
-        return Ok(None);
+        return Ok(resolved.filter(|p| p.is_file() && matches_ext && (is_host || allow_generic)));
     }
     let names = target_lib_filenames(lib_name, target);
     let mut subdirs = vec![
@@ -340,8 +560,10 @@ pub fn resolve_library_path_for_target(
             } else {
                 root.join(sub).join(fname)
             };
-            if cand.is_file() {
-                return Ok(Some(fs::canonicalize(&cand).unwrap_or(cand)));
+            if let Some(resolved) = confine_existing(root, &cand, "library")?
+                && resolved.is_file()
+            {
+                return Ok(Some(resolved));
             }
         }
     }
@@ -351,22 +573,24 @@ pub fn resolve_library_path_for_target(
 /// Locate a Blood source entry point inside an extension directory, if it can
 /// be compiled with `blood build --release --emit cdylib`.
 pub fn blood_entry_for_dir(root: &Path, manifest: &NativeExtManifest) -> Option<PathBuf> {
-    if let Some(entry) = manifest.entry.as_deref().map(str::trim).filter(|s| !s.is_empty())
-        && entry.ends_with(".blood")
-        && let Ok(p) = confine_relative(root, entry)
-        && p.is_file()
-    {
-        return Some(p);
+    let root = canonical_path(root).ok()?;
+    if let Some(entry) = manifest.entry.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let path = confine_relative(&root, entry).ok()?;
+        if let Some(resolved) = confine_existing(&root, &path, "Blood entry").ok()?
+            && entry.ends_with(".blood")
+            && resolved.is_file()
+        {
+            return Some(resolved);
+        }
     }
-    let candidates = [
-        root.join("package.blood"),
-        root.join("src").join("lib.blood"),
-        root.join("lib.blood"),
-        root.join("src").join("main.blood"),
-        root.join("main.blood"),
-        root.join("blood").join("package.blood"),
-    ];
-    candidates.into_iter().find(|p| p.is_file())
+    for rel in ["package.blood", "src/lib.blood", "lib.blood", "src/main.blood", "main.blood", "blood/package.blood"] {
+        if let Some(resolved) = confine_existing(&root, &root.join(rel), "Blood entry").ok()?
+            && resolved.is_file()
+        {
+            return Some(resolved);
+        }
+    }
+    None
 }
 
 /// Probe whether a shared library can be dynamically loaded on this host without
@@ -381,7 +605,10 @@ pub fn probe_library_loadable(lib_path: &Path) -> Result<(), String> {
     let canonical = fs::canonicalize(lib_path).unwrap_or_else(|_| lib_path.to_path_buf());
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
-        open_native_library(&canonical).map(drop)
+        open_native_library(&canonical, None).map(drop).map_err(|error| match error {
+            NativeExtError::LoadLibrary { message, .. } => message,
+            error => error.to_string(),
+        })
     }
     #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
     {
@@ -402,13 +629,23 @@ pub fn probe_library_loadable(lib_path: &Path) -> Result<(), String> {
     }
 }
 
-fn resolve_library_path(root: &Path, lib_name: &str) -> NativeExtResult<Option<PathBuf>> {
-    resolve_library_path_for_target(root, lib_name, &host_target_triple(), true)
-}
-
 pub fn parse_manifest_toml(manifest_path: &Path) -> NativeExtResult<NativeExtManifest> {
-    let text = fs::read_to_string(manifest_path).map_err(|source| NativeExtError::Io {
-        path: manifest_path.to_path_buf(),
+    let parent = manifest_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let root_dir = canonical_path(parent).map_err(|source| NativeExtError::Io {
+        path: manifest_path.to_owned(),
+        source,
+    })?;
+    let filename = manifest_path.file_name().ok_or_else(|| {
+        confinement_error(manifest_path, "manifest", "has no filename")
+    })?;
+    let installed_manifest = root_dir.join(filename);
+    let (mut file, _) = open_confined_file(&root_dir, &installed_manifest, "manifest")?;
+    let mut text = String::new();
+    file.read_to_string(&mut text).map_err(|source| NativeExtError::Io {
+        path: manifest_path.to_owned(),
         source,
     })?;
     let raw: RawExtensionToml =
@@ -454,25 +691,23 @@ pub fn parse_manifest_toml(manifest_path: &Path) -> NativeExtResult<NativeExtMan
         })?
         .to_owned();
 
-    let canonical_manifest = fs::canonicalize(manifest_path).unwrap_or_else(|_| manifest_path.to_path_buf());
-    let root_dir = canonical_manifest
-        .parent()
-        .unwrap_or_else(|| Path::new("."))
-        .to_path_buf();
-    let library_path = resolve_library_path(&root_dir, &lib_name)?;
+    let clean_opt = |v: Option<String>| v.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+    let entry = clean_opt(native_sec.entry.clone());
+    if let Some(entry) = &entry {
+        let path = confine_relative(&root_dir, entry)?;
+        confine_existing(&root_dir, &path, "Blood entry")?;
+    }
+    let library_path = resolve_library_under_root(&root_dir, &lib_name, &host_target_triple(), true)?;
 
-    let blood_package = if let Some(b) = &raw.blood {
-        if let Some(pkg) = b.package.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            let rel = b.path.as_deref().unwrap_or("blood");
-            let pkg_dir = confine_relative(&root_dir, rel)?;
-            if pkg_dir.join("package.blood").is_file() {
-                Some(BloodPackageSpec {
-                    package_name: pkg.to_owned(),
-                    package_dir: fs::canonicalize(&pkg_dir).unwrap_or(pkg_dir),
-                })
-            } else {
-                None
-            }
+    let blood_package = if let Some(blood) = &raw.blood {
+        let path = confine_relative(&root_dir, blood.path.as_deref().unwrap_or("blood"))?;
+        let package_dir = confine_existing(&root_dir, &path, "Blood package directory")?;
+        if let Some(package_dir) = package_dir.filter(|path| path.is_dir()) {
+            let package_file =
+                confine_existing(&root_dir, &package_dir.join("package.blood"), "Blood package manifest")?;
+            clean_opt(blood.package.clone())
+                .filter(|_| package_file.is_some_and(|path| path.is_file()))
+                .map(|package_name| BloodPackageSpec { package_name, package_dir })
         } else {
             None
         }
@@ -482,7 +717,6 @@ pub fn parse_manifest_toml(manifest_path: &Path) -> NativeExtResult<NativeExtMan
 
     let mut releases = raw.releases;
     releases.extend(raw.extension.releases);
-    let clean_opt = |v: Option<String>| v.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
 
     Ok(NativeExtManifest {
         id: raw.extension.id.clone(),
@@ -491,13 +725,13 @@ pub fn parse_manifest_toml(manifest_path: &Path) -> NativeExtResult<NativeExtMan
         summary: raw.extension.summary.unwrap_or_default(),
         abi_version,
         library_name: lib_name,
-        entry: clean_opt(native_sec.entry.clone()),
+        entry,
         repository: clean_opt(raw.extension.repository),
         homepage: clean_opt(raw.extension.homepage),
         source: clean_opt(raw.extension.source),
         commit: clean_opt(raw.extension.commit),
         releases,
-        manifest_path: canonical_manifest,
+        manifest_path: installed_manifest,
         root_dir,
         library_path,
         blood_package,
@@ -3198,40 +3432,67 @@ impl BloodHooks {
 
 type NativeLibrary = Arc<Library>;
 
+fn library_load_error(path: &Path, error: impl std::fmt::Display) -> NativeExtError {
+    NativeExtError::LoadLibrary {
+        path: path.to_owned(),
+        message: error.to_string(),
+    }
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn open_native_library(path: &Path) -> Result<NativeLibrary, String> {
-    use std::io::{self, Seek};
+fn open_native_library(
+    path: &Path,
+    verified: Option<(&Path, File)>,
+) -> NativeExtResult<NativeLibrary> {
+    use std::io::Seek;
     use std::sync::LazyLock;
 
-    type Versions = BTreeMap<[u8; 32], NativeLibrary>;
+    type Versions = BTreeMap<(bool, [u8; 32]), NativeLibrary>;
     static OPENED: LazyLock<Mutex<BTreeMap<PathBuf, Versions>>> = LazyLock::new(Mutex::default);
 
-    let mut source = fs::File::open(path).map_err(|err| err.to_string())?;
+    let into_load_error = |error| library_load_error(path, error);
+    let (root, mut source) = if let Some((root, source)) = verified {
+        (Some(root), source)
+    } else {
+        (None, File::open(path).map_err(into_load_error)?)
+    };
     let mut hash = blake3::Hasher::new();
-    hash.update_reader(&mut source).map_err(|err| err.to_string())?;
+    hash.update_reader(&mut source).map_err(into_load_error)?;
     let digest = *hash.finalize().as_bytes();
+    // An unconfined load does not establish the provenance of its mapping.
+    let key = (root.is_some(), digest);
     let mut opened = OPENED.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(library) = opened.get(path).and_then(|versions| versions.get(&digest)) {
+    if let Some(library) = opened.get(path).and_then(|versions| versions.get(&key)) {
+        if let Some(root) = root {
+            verify_library_path(root, path, &source)?;
+        }
         return Ok(library.clone());
     }
 
-    // A failed extension registration may be followed by an atomic replacement
-    // at the same path. dlopen would otherwise return the original pinned code.
-    // Give changed bytes a different pathname, keeping $ORIGIN and the reported
-    // library/asset paths based on the original location.
-    let staged = if opened.contains_key(path) {
-        let parent = path.parent().ok_or("library has no parent directory")?;
+    // Changed bytes at a path already loaded need a unique filename so dlopen
+    // cannot return the original pinned code. Keep this copy beside the library
+    // so $ORIGIN and @loader_path continue to resolve its dependencies.
+    let replacement = if opened.contains_key(path) {
+        let parent = path.parent().ok_or_else(|| library_load_error(path, "library has no parent directory"))?;
         let mut copy = tempfile::Builder::new()
             .prefix(&format!(".baku-native-{}-", blake3::Hash::from_bytes(digest)))
             .tempfile_in(parent)
-            .map_err(|err| err.to_string())?;
-        source.rewind().map_err(|err| err.to_string())?;
-        io::copy(&mut source, &mut copy).map_err(|err| err.to_string())?;
+            .map_err(into_load_error)?;
+        source.rewind().map_err(into_load_error)?;
+        io::copy(&mut source, &mut copy).map_err(into_load_error)?;
         Some(copy)
     } else {
         None
     };
-    let load_path = staged.as_ref().map_or(path, |file| file.path());
+    let load_path = replacement.as_ref().map_or(path, |file| file.path());
+    // dyld and dlopen reopen the pathname. Check the selected identity at
+    // this boundary while retaining the original dependency lookup directory.
+    if let Some(root) = root {
+        verify_library_path(root, path, &source)?;
+        if let Some(copy) = &replacement {
+            verify_library_path(root, load_path, copy.as_file())?;
+        }
+    }
     // Blood registers pthread TLS destructors that can run after extension
     // shutdown. Keep their code mapped even after the last registry drops.
     let library = unsafe {
@@ -3241,9 +3502,23 @@ fn open_native_library(path: &Path) -> Result<NativeLibrary, String> {
         )
     }
     .map(|library| Arc::new(Library::from(library)))
-    .map_err(|err| err.to_string())?;
-    opened.entry(path.to_owned()).or_default().insert(digest, library.clone());
+    .map_err(|error| library_load_error(path, error))?;
+    opened.entry(path.to_owned()).or_default().insert(key, library.clone());
     Ok(library)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn open_native_library(
+    path: &Path,
+    verified: Option<(&Path, File)>,
+) -> NativeExtResult<NativeLibrary> {
+    if let Some((root, file)) = &verified {
+        verify_library_path(root, path, file)?;
+    }
+    // SAFETY: the caller explicitly requested loading native code.
+    unsafe { Library::new(path) }
+        .map(Arc::new)
+        .map_err(|error| library_load_error(path, error))
 }
 
 pub struct LoadedNativeExt {
@@ -3266,11 +3541,15 @@ pub struct LoadedNativeExt {
     pub assets_dir: PathBuf,
 }
 
-fn resolve_assets_dir(package_root: Option<&Path>, canonical: &Path, root: &Path) -> PathBuf {
+fn resolve_assets_dir(
+    package_root: Option<&Path>,
+    canonical: &Path,
+    root: &Path,
+) -> NativeExtResult<PathBuf> {
     if let Some(r) = package_root {
-        let assets = r.join("assets");
-        let chosen = if assets.is_dir() { assets } else { r.to_path_buf() };
-        return fs::canonicalize(&chosen).unwrap_or(chosen);
+        return Ok(confine_existing(r, &r.join("assets"), "assets directory")?
+            .filter(|path| path.is_dir())
+            .unwrap_or_else(|| r.to_owned()));
     }
     let lib_root = canonical.parent().unwrap_or_else(|| Path::new("/"));
     for candidate in [
@@ -3279,10 +3558,10 @@ fn resolve_assets_dir(package_root: Option<&Path>, canonical: &Path, root: &Path
         lib_root.join("..").join("..").join("assets"),
     ] {
         if candidate.is_dir() {
-            return fs::canonicalize(&candidate).unwrap_or(candidate);
+            return Ok(fs::canonicalize(&candidate).unwrap_or(candidate));
         }
     }
-    root.to_path_buf()
+    Ok(root.to_path_buf())
 }
 
 // SAFETY: Extensions own an opaque `ext_ctx` and all descriptor pointers live for the
@@ -3327,44 +3606,36 @@ impl LoadedNativeExt {
         blood_package: Option<BloodPackageSpec>,
         package_root: Option<&Path>,
     ) -> NativeExtResult<Self> {
-        unsafe {
-            Self::load_with_lookup_manifest(
-                lib_path,
-                host_lookup,
-                blood_package,
-                package_root,
-                None,
-            )
-        }
+        let root = package_root
+            .map(|root| canonical_path(root).map_err(|e| confinement_error(root, "extension root", e)))
+            .transpose()?;
+        unsafe { Self::load_from_root(lib_path, host_lookup, blood_package, root.as_deref()) }
     }
 
-    unsafe fn load_with_lookup_manifest(
+    unsafe fn load_from_root(
         lib_path: &Path,
         host_lookup: Option<BaHostLookupFn>,
         blood_package: Option<BloodPackageSpec>,
         package_root: Option<&Path>,
-        _manifest: Option<&NativeExtManifest>,
     ) -> NativeExtResult<Self> {
-        let canonical = fs::canonicalize(lib_path).unwrap_or_else(|_| lib_path.to_path_buf());
+        let (verified, canonical) = if let Some(root) = package_root {
+            let (source, actual) = open_confined_file(root, lib_path, "library")?;
+            (Some((root, source)), actual)
+        } else {
+            (None, fs::canonicalize(lib_path).unwrap_or_else(|_| lib_path.to_path_buf()))
+        };
         let root = package_root
             .or_else(|| canonical.parent())
             .unwrap_or_else(|| Path::new("/"))
             .to_path_buf();
-        let assets_dir = resolve_assets_dir(package_root, &canonical, &root);
+        let assets_dir = resolve_assets_dir(package_root, &canonical, &root)?;
         if assets_dir.to_str().is_none() {
             return Err(NativeExtError::LoadLibrary {
                 path: canonical,
                 message: "the assets directory path is not valid UTF-8".to_owned(),
             });
         }
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        let opened = open_native_library(&canonical);
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-        let opened = unsafe { Library::new(&canonical) }.map(Arc::new).map_err(|e| e.to_string());
-        let lib = opened.map_err(|message| NativeExtError::LoadLibrary {
-            path: canonical.clone(),
-            message,
-        })?;
+        let lib = open_native_library(&canonical, verified)?;
 
         let hooks = BloodHooks {
             enter: unsafe { lib.get::<BloodThreadEnterFn>(b"blood_thread_enter\0").ok().map(|s| *s) },
@@ -3877,42 +4148,44 @@ impl NativeExtRegistry {
         path: &Path,
         host_lookup: Option<BaHostLookupFn>,
     ) -> NativeExtResult<NativeExtInfo> {
-        let (lib_path, blood_pkg, root, manifest) = if path.is_dir() {
-            let m = parse_manifest_toml(&path.join("extension.toml"))?;
-            let lib = m.library_path.clone().ok_or_else(|| NativeExtError::LoadLibrary {
-                path: path.to_path_buf(),
-                message: format!("compiled library '{}' not found under extension root", m.library_name),
-            })?;
-            let pkg = m.blood_package.clone();
-            let root = m.root_dir.clone();
-            (lib, pkg, Some(root), Some(m))
-        } else if path
-            .file_name()
-            .and_then(|n| n.to_str())
+        let entry = if path.is_dir() {
+            Some(path.join("extension.toml"))
+        } else if path.file_name().and_then(|n| n.to_str())
             .is_some_and(|n| n.eq_ignore_ascii_case("extension.toml"))
         {
-            let m = parse_manifest_toml(path)?;
-            let lib = m.library_path.clone().ok_or_else(|| NativeExtError::LoadLibrary {
-                path: path.to_path_buf(),
-                message: format!("compiled library '{}' not found under extension root", m.library_name),
-            })?;
-            let pkg = m.blood_package.clone();
-            let root = m.root_dir.clone();
-            (lib, pkg, Some(root), Some(m))
+            Some(path.to_owned())
         } else {
-            (path.to_path_buf(), None, None, None)
+            None
         };
+        if let Some(entry) = entry {
+            return unsafe { self.load_manifest(parse_manifest_toml(&entry)?, host_lookup) };
+        }
+        let loaded = unsafe { LoadedNativeExt::load_from_root(path, host_lookup, None, None) }?;
+        self.register(loaded)
+    }
 
+    unsafe fn load_manifest(
+        &self,
+        manifest: NativeExtManifest,
+        host_lookup: Option<BaHostLookupFn>,
+    ) -> NativeExtResult<NativeExtInfo> {
+        let lib_path = manifest.library_path.as_deref().ok_or_else(|| NativeExtError::LoadLibrary {
+            path: manifest.manifest_path.clone(),
+            message: format!("compiled library '{}' not found under extension root", manifest.library_name),
+        })?;
         let mut loaded = unsafe {
-            LoadedNativeExt::load_with_lookup_manifest(
-                &lib_path,
+            LoadedNativeExt::load_from_root(
+                lib_path,
                 host_lookup,
-                blood_pkg,
-                root.as_deref(),
-                manifest.as_ref(),
+                manifest.blood_package.clone(),
+                Some(&manifest.root_dir),
             )
         }?;
-        loaded.manifest = manifest;
+        loaded.manifest = Some(manifest);
+        self.register(loaded)
+    }
+
+    fn register(&self, loaded: LoadedNativeExt) -> NativeExtResult<NativeExtInfo> {
         let loaded = Arc::new(loaded);
         let info = loaded.info.clone();
         let ext_id = info.ext_id.clone();
@@ -4024,7 +4297,7 @@ impl NativeExtRegistry {
         let (manifests, mut errors) = discover_manifests(extra_dirs, project_dir);
         let mut loaded = Vec::new();
         for m in manifests {
-            match unsafe { self.load_path(&m.manifest_path) } {
+            match unsafe { self.load_manifest(m, self.stored_host_lookup()) } {
                 Ok(info) => loaded.push(info),
                 Err(e) => errors.push(e),
             }
@@ -4324,5 +4597,41 @@ impl NativeExtRegistry {
         let (ext_id, idx) = g.overlays.get(overlay_id)?;
         let s = &g.exts.get(ext_id)?.info.overlays[*idx].slot_id;
         (!s.is_empty()).then(|| s.clone())
+    }
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod confinement_tests {
+    use super::*;
+
+    #[test]
+    fn native_library_refuses_path_swapped_after_open() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("installed");
+        fs::create_dir(&root).unwrap();
+        let root = canonical_path(&root).unwrap();
+        let library = root.join("library");
+        let outside = temp.path().join("outside");
+        fs::write(&library, b"verified library").unwrap();
+        fs::write(&outside, b"replacement library").unwrap();
+        let (file, path) = open_confined_file(&root, &library, "library").unwrap();
+
+        fs::rename(&library, root.join("previous")).unwrap();
+        std::os::unix::fs::symlink(&outside, &library).unwrap();
+
+        let error = open_native_library(&path, Some((&root, file))).unwrap_err();
+        assert!(matches!(error, NativeExtError::PathConfinement(_)), "{error}");
+
+        // A different inode inside the root is also not the verified file.
+        std::fs::remove_file(&library).unwrap();
+        fs::write(&library, b"second library").unwrap();
+        let (file, path) = open_confined_file(&root, &library, "library").unwrap();
+        fs::rename(&library, root.join("second")).unwrap();
+        fs::rename(root.join("previous"), &library).unwrap();
+        let error = open_native_library(&path, Some((&root, file))).unwrap_err();
+        assert!(
+            matches!(&error, NativeExtError::PathConfinement(detail) if detail.contains("file changed")),
+            "{error}",
+        );
     }
 }

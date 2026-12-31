@@ -243,8 +243,45 @@ impl FileHost for DirectFiles {
     }
 
     fn publish(&mut self, outputs: Vec<Output>) -> Result<(), CommandError> {
+        self.publish_tracked(outputs, true, || {})
+    }
+}
+
+impl DirectFiles {
+    pub(crate) fn publish_tracked(
+        &mut self,
+        outputs: Vec<Output>,
+        write_through: bool,
+        in_place_attempted: impl FnOnce(),
+    ) -> Result<(), CommandError> {
+        // A single buffered output can write through an existing inode directly.
+        // Renaming would sever its aliases, and opening it does not require write
+        // permission on its parent (unlike staging a sibling).
+        #[cfg(unix)]
+        if write_through
+            && let [Output { path, data: Payload::Bytes(bytes) }] = outputs.as_slice()
+            && std::fs::symlink_metadata(path).is_ok_and(|m| {
+                use std::os::unix::fs::MetadataExt;
+                m.is_file() && m.nlink() > 1
+            })
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            let io = |e| failed(format!("Cannot write '{}': {e}", path.display()));
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(path)
+                .map_err(io)?;
+            let result = file.write_all(bytes).and_then(|()| file.set_len(bytes.len() as u64));
+            if result.is_err() {
+                in_place_attempted();
+            }
+            return result.map_err(io);
+        }
+        #[cfg(not(unix))]
+        let _ = in_place_attempted;
         let mut created = Vec::new();
-        let result = publish_all(outputs, &mut created);
+        let result = publish_all(outputs, &mut created, write_through);
         if result.is_err() {
             // Deepest first; a directory something else filled stays.
             for dir in created.iter().rev() {
@@ -310,7 +347,13 @@ fn keep_previous(path: &Path) -> std::io::Result<tempfile::TempPath> {
     Ok(aside)
 }
 
-fn publish_all(outputs: Vec<Output>, created: &mut Vec<PathBuf>) -> Result<(), CommandError> {
+fn publish_all(
+    outputs: Vec<Output>,
+    created: &mut Vec<PathBuf>,
+    write_through: bool,
+) -> Result<(), CommandError> {
+    #[cfg(not(unix))]
+    let _ = write_through;
     let io =
         |path: &Path, e: std::io::Error| failed(format!("Cannot write '{}': {e}", path.display()));
     let mut seen = std::collections::HashSet::new();
@@ -354,7 +397,7 @@ fn publish_all(outputs: Vec<Output>, created: &mut Vec<PathBuf>) -> Result<(), C
             #[cfg(unix)]
             let hard_linked = {
                 use std::os::unix::fs::MetadataExt;
-                std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file() && m.nlink() > 1)
+                write_through && std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file() && m.nlink() > 1)
             };
             #[cfg(not(unix))]
             let hard_linked = false;

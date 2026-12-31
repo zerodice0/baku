@@ -123,6 +123,9 @@ await bpy.ops.rigidbody.object_add({});
 return true;"#,
     );
 
+    // Blender-compatible disk point caches are stored beside the saved document.
+    h.call("session.save", json!({"path": dir.join("physics.blend")}));
+
     // kind selects one family: a RIGIDBODY bake must not bake the cloth.
     let rigid = h.checked(
         "bake.physics",
@@ -147,11 +150,23 @@ return true;"#,
     assert_eq!(cloth["baked"][0]["object"], "ClothA");
     assert_eq!(cloth["baked"][0]["kind"], "CLOTH");
     assert_eq!(cloth["baked"][0]["frame_count"], 3);
+    assert_eq!(cloth["cpu_cloth"]["playback"], "point_cache", "{cloth}");
     assert_eq!(
         (&cloth["frame_start"], &cloth["frame_end"]),
         (&json!(1), &json!(3))
     );
     assert_eq!(cloth["total_frames"], 3);
+
+    let kept_rigid = h.checked(
+        "bake.physics",
+        json!({"kind": "RIGIDBODY", "overwrite": false, "frame_start": 1, "frame_end": 3}),
+    );
+    assert_eq!(kept_rigid["count"], 0, "{kept_rigid}");
+    assert_eq!(kept_rigid["total_frames"], 0, "{kept_rigid}");
+    assert_eq!(
+        kept_rigid["skipped"],
+        json!([{"object":"RBCube","kind":"RIGIDBODY","reason":"already_baked"}]),
+    );
 
     // overwrite=false leaves an existing bake alone and says so.
     let kept = h.checked(
@@ -201,13 +216,14 @@ return true;"#,
 
     // ------------------------------------------- geometry-nodes bake range
     // The requested range is baked, not the scene's, and the scene range survives.
+    // No UV layer: this probes cache range and publication, not attribute serialization.
     let gn_dir = dir.join("gn-bake");
     let gn_dir_js = serde_json::to_string(gn_dir.to_str().unwrap()).unwrap();
     h.script(&format!(
         r#"const scene = C.scene;
 scene.frame_start = 1;
 scene.frame_end = 40;
-await bpy.ops.mesh.primitive_cube_add({{location: [0, -10, 0]}});
+await bpy.ops.mesh.primitive_cube_add({{location: [0, -10, 0], calc_uvs: false}});
 const ob = C.view_layer.objects.active;
 ob.name = "SimObj";
 const tree = D.node_groups.new("SimTree", "GeometryNodeTree");
@@ -239,6 +255,15 @@ return true;"#
     assert_eq!(gn["baked"][0]["frame_start"], 3, "{gn}");
     assert_eq!(gn["baked"][0]["frame_end"], 6, "{gn}");
     assert_eq!(gn["baked"][0]["frame_count"], 4, "{gn}");
+    let kept_gn = h.checked(
+        "bake.physics",
+        json!({"objects": ["SimObj"], "kind": "GEONODES", "frame_start": 3, "frame_end": 6, "overwrite": false}),
+    );
+    assert_eq!(kept_gn["count"], 0, "{kept_gn}");
+    assert_eq!(
+        kept_gn["skipped"],
+        json!([{"object":"SimObj","kind":"GEONODES","reason":"already_baked"}]),
+    );
     let range = h.script(
         r#"const s = C.scene;
 return [s.frame_start, s.frame_end];"#,
@@ -253,8 +278,8 @@ return [s.frame_start, s.frame_end];"#,
     }
     baked_frames.sort();
     assert_eq!(
-        baked_frames.len(),
-        4,
+        baked_frames,
+        ["00003_00000.json", "00004_00000.json", "00005_00000.json", "00006_00000.json"],
         "GEONODES bake of frames 3..6 wrote {baked_frames:?}"
     );
     h.checked(

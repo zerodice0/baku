@@ -359,6 +359,7 @@ impl SessionState {
         path: &Path,
         cap: u64,
     ) -> Result<Option<PathBuf>, ba_protocol::CommandError> {
+        crate::render_inputs::ScriptWrites::note(path);
         let Some(point) = self.latest_file_point() else {
             return Ok(None);
         };

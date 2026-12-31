@@ -570,7 +570,7 @@ pub(super) fn render(
                 layer.passes.push(pass);
             }
         }
-        if motion_blur {
+        if motion_blur && backend != "CYCLES" {
             if layer.passes.iter().any(|p| {
                 p.kind == "vector"
                     && (layer.export || requested.contains(&(layer.name.as_str(), p.name.as_str())))
@@ -624,6 +624,18 @@ pub(super) fn render(
             {
                 selected.push(depth);
             }
+            // Blender keeps the registered Vector plane in its result, but
+            // Cycles skips writing it on a layer that renders with blur.
+            // Do not request it from the worker: that disables beauty blur.
+            let blank_vector = if backend == "CYCLES"
+                && motion_blur
+                && engine.value(layer.handle).map_err(render_err)?.int("layflag") & (1 << 9) != 0
+            {
+                selected.iter().position(|pass| pass.kind == "vector")
+                    .map(|index| (index, selected.remove(index)))
+            } else {
+                None
+            };
             let mut planes = Vec::new();
             let mut image =
                 if let Some(config) = config.filter(|_| selected.len() > 1 || plan.is_some()) {
@@ -702,6 +714,13 @@ pub(super) fn render(
                     }
                     image
                 };
+            if let Some((index, pass)) = blank_vector {
+                if planes.is_empty() {
+                    planes.push(Vec::new());
+                }
+                selected.insert(index, pass);
+                planes.insert(index, vec![[0.; 4]; image.pixel_count()]);
+            }
             let derived = (layer.export.then_some(explicit).flatten().unwrap_or_default().iter())
                 .filter_map(|&spec| {
                     let transmittance = |a: f32| if a.is_finite() { (1.0 - a).clamp(0.0, 1.0) } else { 0.0 };
@@ -1245,6 +1264,30 @@ mod tests {
         assert_eq!(products.image.pixel_count(), 64);
         assert_eq!(engine.view_layer().unwrap(), original);
         assert_eq!(engine.exact_save(), saved.exact_save());
+    }
+
+    #[test]
+    fn cycles_motion_blur_preserves_zero_vector_plane() {
+        use ba_core::dom::Kind;
+        let mut engine = NativeEngine::new().unwrap();
+        let scene = engine.active_scene().unwrap();
+        let layer = engine.view_layer().unwrap();
+        let camera = engine.create(Kind::Camera, "Camera").unwrap();
+        let camera = engine.create_object("Camera", Some(camera)).unwrap();
+        engine.set_ptr(scene, "camera", Some(camera)).unwrap();
+        engine.set_vec(camera, "location", &[0., 0., 5.]).unwrap();
+        engine.set_bool(scene, "render.use_motion_blur", true).unwrap();
+        engine.set_bool(layer, "use_pass_vector", true).unwrap();
+        let products = render(
+            &mut engine, None, "CYCLES", [2, 2], Duration::from_secs(1), true, None, None,
+            |engine, passes| {
+                assert!(passes.iter().all(|(kind, _)| *kind != "vector"));
+                engine.render_workbench(2, 2).map(|image| (image, Vec::new())).map_err(render_err)
+            },
+        ).unwrap();
+        let vector = products.exr_passes.iter().find(|pass| pass.pass.name == "Vector").unwrap();
+        assert_eq!(vector.pass.channels, "XYZW");
+        assert_eq!(vector.pixel, [[0.; 4]; 4]);
     }
 
     #[test]

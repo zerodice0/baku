@@ -198,18 +198,20 @@ impl Clips {
             let target = from_object(engine.value(handle)?, node, after, data.get("matrix").is_some());
             with_owner(engine, &mut owners, &mut index, handle)?.targets.push(target);
         }
-        for (rig, &node) in deform.rigs.iter().zip(rig_nodes) {
+        for (rig_index, (rig, &node)) in deform.rigs.iter().zip(rig_nodes).enumerate() {
+            let loose = deform.is_loose(rig_index);
+            let after = if loose { axes.transpose() } else { DMat4::IDENTITY };
             let Some(handle) = objects.get(&rig.name) else { continue };
             let object = engine.value(handle)?;
             let owner = with_owner(engine, &mut owners, &mut index, handle)?;
             if let Some(data) = object.follow("data") {
                 if data.int("flag") & 1 != 0 { // ARM_RESTPOS
-                    owner.targets.push(from_object(object, node, DMat4::IDENTITY, false));
+                    owner.targets.push(from_object(object, node, after, false));
                     continue;
                 }
                 owner.aliases.push(data.id_name().to_owned());
             }
-            owner.targets.push(from_object(object, node, DMat4::IDENTITY, false));
+            owner.targets.push(from_object(object, node, after, false));
             let pose = ba_blend::pose::pose(object).map_err(export_error)?;
             owner.evaluated_nla |= pose.as_ref().is_some_and(|p| p.channels.iter().any(|c| !c.constraints.is_empty()));
             let channels = pose.as_ref().into_iter().flat_map(|pose| &pose.channels)
@@ -217,8 +219,10 @@ impl Clips {
             for (joint, bone) in rig.joints.iter().enumerate() {
                 let Some(channel) = channels.get(bone.name.as_str()) else { continue };
                 let parent = bone.parent.map_or(rig.world, |p| rig.joints[p].rest);
+                let before = parent.as_dmat4().inverse() * bone.rest.as_dmat4();
+                let before = if loose && bone.parent.is_none() { axes * before } else { before };
                 owner.targets.push(Target::Bone(bone.name.clone(), TransformTarget {
-                    node: node + 1 + joint, before: parent.as_dmat4().inverse() * bone.rest.as_dmat4(),
+                    node: node + 1 + joint, before,
                     after: DMat4::IDENTITY, matrix_node: false,
                     base: Transform::from_channel(channel), delta: None,
                 }));

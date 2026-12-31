@@ -1,8 +1,8 @@
 use ba_ext::native_v2::{
     BA_EXT_BLOOD_ABI_VERSION, NativeExtError, NativeExtRegistry, OverlayEventV1,
-    PanelControlPayloadV2, decode_eval_v2, decode_ext_list_v2, decode_overlay_v1, decode_panel_v2,
-    discover_manifests, encode_ext_list_v2, encode_overlay_event_v1, host_target_triple,
-    target_lib_filenames,
+    PanelControlPayloadV2, blood_entry_for_dir, decode_eval_v2, decode_ext_list_v2, decode_overlay_v1,
+    decode_panel_v2, discover_manifests, encode_ext_list_v2, encode_overlay_event_v1,
+    host_target_triple, parse_manifest_toml, resolve_library_path_for_target, target_lib_filenames,
 };
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -170,6 +170,15 @@ fn generic_native_v2_all_five_hooks_and_manifest_discovery() {
     let (loaded, load_errs) = unsafe { reg.discover_and_load(&[tmp.path().to_path_buf()], None) };
     assert!(load_errs.is_empty(), "load errors: {load_errs:?}");
     assert_eq!(loaded.len(), 1);
+    #[cfg(unix)]
+    {
+        let alias = tmp.path().join("symlinked_install");
+        std::os::unix::fs::symlink(&ext_dir, &alias).unwrap();
+        let alias_registry = NativeExtRegistry::new();
+        let via_alias = unsafe { alias_registry.load_path(&alias) }.unwrap();
+        assert_eq!(via_alias.ext_id, loaded[0].ext_id);
+        assert_eq!(via_alias.library_path, loaded[0].library_path);
+    }
 
     // Binary list roundtrip (BLV2)
     let list_bytes = encode_ext_list_v2(&reg.list());
@@ -232,6 +241,128 @@ fn generic_native_v2_all_five_hooks_and_manifest_discovery() {
         .unwrap();
     let next_w = f32::from_le_bytes(next_state[4..8].try_into().unwrap());
     assert!((next_w - 3.0).abs() < 1e-5);
+}
+
+fn write_path_manifest(path: &Path, native: &str, blood: &str) {
+    std::fs::write(
+        path,
+        format!(
+            "[extension]\nid = 'baku.paths'\nversion = '1.0.0'\n\
+             [native]\nabi_version = {BA_EXT_BLOOD_ABI_VERSION}\n{native}\n{blood}"
+        ),
+    )
+    .unwrap();
+}
+
+#[test]
+fn rejects_nonrelative_manifest_paths_on_any_host() {
+    let dir = tempfile::tempdir().unwrap();
+    let manifest = dir.path().join("extension.toml");
+    for path in [
+        "../escape",
+        r"..\escape",
+        "/outside",
+        r"C:outside",
+        r"C:\outside",
+        r"\\?\C:\outside",
+        r"\\server\share\outside",
+    ] {
+        for (native, blood) in [
+            (format!("library = '{path}'"), String::new()),
+            (format!("library = 'missing'\nentry = '{path}'"), String::new()),
+            ("library = 'missing'".to_owned(), format!("[blood]\npath = '{path}'")),
+        ] {
+            write_path_manifest(&manifest, &native, &blood);
+            let error = parse_manifest_toml(&manifest).unwrap_err();
+            assert!(matches!(error, NativeExtError::PathConfinement(_)), "{path}: {error}");
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinked_install_root_is_allowed_but_manifest_paths_cannot_escape() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("ext");
+    let alias = tmp.path().join("alias");
+    let outside = tmp.path().join("ext-sibling");
+    let target = host_target_triple();
+    let filename = target_lib_filenames("path_fixture", &target).remove(0);
+    let library = root.join(&filename);
+    let out_library = outside.join(&filename);
+    std::fs::create_dir_all(root.join("blood")).unwrap();
+    std::fs::create_dir_all(root.join("config")).unwrap();
+    std::fs::create_dir(&outside).unwrap();
+    std::fs::write(&library, b"not a shared library").unwrap();
+    std::fs::write(&out_library, b"not a shared library").unwrap();
+    std::fs::write(root.join("blood/package.blood"), b"package").unwrap();
+    std::fs::write(outside.join("package.blood"), b"package").unwrap();
+    symlink(&root, &alias).unwrap();
+    symlink("../blood/package.blood", root.join("config/entry.blood")).unwrap();
+
+    let toml = alias.join("extension.toml");
+    symlink("config/manifest.toml", &toml).unwrap();
+    let native = "library = 'path_fixture'\nentry = 'config/entry.blood'";
+    let blood = "[blood]\npackage = 'path_fixture'\npath = 'blood'";
+    write_path_manifest(&root.join("config/manifest.toml"), native, blood);
+
+    let manifest = parse_manifest_toml(&toml).unwrap();
+    assert_eq!(manifest.root_dir, root.canonicalize().unwrap());
+    assert_eq!(manifest.library_path.as_deref(), Some(library.canonicalize().unwrap().as_path()));
+    assert_eq!(
+        blood_entry_for_dir(&alias, &manifest).unwrap(),
+        root.join("blood/package.blood").canonicalize().unwrap(),
+    );
+    assert!(manifest.blood_package.is_some());
+    let registry = NativeExtRegistry::new();
+    let error = unsafe { registry.load_path(&alias) }.unwrap_err();
+    assert!(matches!(error, NativeExtError::LoadLibrary { .. }), "{error}");
+
+    // The suffix check must not hide an escape, nor may a missing leaf under
+    // a symlinked parent make an escaping output path look available to build.
+    symlink(&outside, root.join("external")).unwrap();
+    for path in [
+        format!("external/{filename}"),
+        format!("external/missing-{filename}"),
+    ] {
+        let error = resolve_library_path_for_target(&alias, &path, &target, true).unwrap_err();
+        assert!(matches!(error, NativeExtError::PathConfinement(_)), "{error}");
+    }
+    std::fs::remove_file(&library).unwrap();
+    symlink(&out_library, &library).unwrap();
+    let error = parse_manifest_toml(&toml).unwrap_err();
+    assert!(matches!(error, NativeExtError::PathConfinement(_)), "{error}");
+    std::fs::remove_file(&library).unwrap();
+    std::fs::write(&library, b"not a shared library").unwrap();
+
+    // An explicit entry cannot fall through to the valid package entry.
+    std::fs::remove_file(root.join("config/entry.blood")).unwrap();
+    symlink(outside.join("package.blood"), root.join("config/entry.blood")).unwrap();
+    assert!(blood_entry_for_dir(&alias, &manifest).is_none());
+    let error = parse_manifest_toml(&toml).unwrap_err();
+    assert!(matches!(error, NativeExtError::PathConfinement(_)), "{error}");
+
+    write_path_manifest(&root.join("config/manifest.toml"), "library = 'path_fixture'", blood);
+    std::fs::remove_file(root.join("blood/package.blood")).unwrap();
+    symlink(outside.join("package.blood"), root.join("blood/package.blood")).unwrap();
+    let error = parse_manifest_toml(&toml).unwrap_err();
+    assert!(matches!(error, NativeExtError::PathConfinement(_)), "{error}");
+
+    symlink(&outside, root.join("assets")).unwrap();
+    write_path_manifest(&root.join("config/manifest.toml"), "library = 'path_fixture'", "");
+    // Move the optional package out of the lookup path to isolate the assets check.
+    std::fs::rename(root.join("blood"), root.join("unused")).unwrap();
+    let error = unsafe { registry.load_path(&alias) }.unwrap_err();
+    assert!(matches!(error, NativeExtError::PathConfinement(_)), "{error}");
+
+    std::fs::remove_file(&toml).unwrap();
+    let outside_manifest = outside.join("extension.toml");
+    write_path_manifest(&outside_manifest, "library = 'path_fixture'", "");
+    symlink(outside_manifest, &toml).unwrap();
+    let error = parse_manifest_toml(&toml).unwrap_err();
+    assert!(matches!(error, NativeExtError::PathConfinement(_)), "{error}");
 }
 
 #[test]

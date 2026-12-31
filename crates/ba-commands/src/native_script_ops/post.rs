@@ -526,9 +526,10 @@ pub(super) fn handle_run(session: &mut Session<'_>, params: &Value) -> Result<Va
     if (size > inline && (!completed.is_empty() || receipt.get("error").is_some()))
         || size as u64 > remaining
     {
+        // Use the ordinal of this command; the registry counts the call after it returns.
         let path = session
             .scratch_dir
-            .join(format!("script-post-{}.json", session.command_count));
+            .join(format!("script-post-{}.json", session.command_count + 1));
         let status = |code: ErrorCode, message: String| {
             json!({"error": {
                 "code": code,

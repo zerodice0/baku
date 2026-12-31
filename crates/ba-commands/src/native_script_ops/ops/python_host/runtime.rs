@@ -31,17 +31,28 @@ fn requires_python(id: &str) -> bool {
         && OPERATORS.lines().any(|op| op == id)
 }
 
-/// Presets Baku applies itself: `script.execute_preset` polls true as Blender's does, and a
-/// call whose file is a preset of that kind needs no interpreter.
+fn polls_without_interpreter(id: &str) -> bool {
+    matches!(
+        id,
+        "preferences.addon_enable" | "preferences.addon_disable" | "script.execute_preset"
+    )
+}
+
+pub(crate) fn python_operator_poll_error(config: &ba_protocol::BaConfig, id: &str) -> Option<String> {
+    (config.python_interpreter.is_empty() && requires_python(id) && !polls_without_interpreter(id))
+        .then(|| off_error(id).message)
+}
+
 fn runs_natively(run: &Run<'_>, id: &str, args: &[HostValue]) -> bool {
-    let poll = matches!(args.get(1), Some(HostValue::Bool(true)));
+    if matches!(args.get(1), Some(HostValue::Bool(true))) {
+        return polls_without_interpreter(id);
+    }
     let path = args.get(2).and_then(HostValue::as_str);
     match id {
         "preferences.addon_enable" | "preferences.addon_disable" => {
-            let module = args.get(3).and_then(HostValue::as_str);
-            poll || module.is_some_and(|module| module == ba_core::dom::render::storm::ADDON)
+            args.get(3).and_then(HostValue::as_str) == Some(ba_core::dom::render::storm::ADDON)
         }
-        "script.execute_preset" => poll || path.is_some_and(|path| builtin::native(run, &path)),
+        "script.execute_preset" => path.is_some_and(|path| builtin::native(run, &path)),
         "script.python_file_run" => path.is_some_and(|path| builtin::bundled(&path)),
         _ => false,
     }

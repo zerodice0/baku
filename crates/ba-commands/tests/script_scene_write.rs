@@ -71,13 +71,33 @@ const mesh = (name, verts, faces, loc) => {
 };
 const cube = mesh("Cube", [[-1, -1, -1], [1, -1, -1], [1, 1, -1], [-1, 1, -1], [-1, -1, 1], [1, -1, 1], [1, 1, 1], [-1, 1, 1]],
   [[0, 3, 2, 1], [4, 5, 6, 7], [0, 1, 5, 4], [1, 2, 6, 5], [2, 3, 7, 6], [3, 0, 4, 7]], [0, 0, 0]);
-cube.data.uv_layers.new({name:"UVMap"});
+const uv = cube.data.uv_layers.new({name:"UVMap"});
+uv.data.foreach_set("uv", new Float32Array(Array.from({length: 6}, () => [0,0, 1,0, 1,1, 0,1]).flat()));
 cube.data.materials.append(D.materials.new("Paint"));
-D.images.new("Bake", 4, 4);
+D.images.new("Bake", 4, 4).use_fake_user = true;
 const skin = mesh("Skin", [[0, 0, 0], [1, 0, 0], [0, 1, 0]], [[0, 1, 2]], [3, 0, 0]);
-skin.vertex_groups.new({name: "spine"});
-const cloth = mesh("Cloth", [[-1, -1, 0], [1, -1, 0], [1, 1, 0], [-1, 1, 0]], [[0, 1, 2, 3]], [0, 0, 3]);
-cloth.modifiers.new("Cloth", "CLOTH");
+skin.vertex_groups.new({name: "spine"}).add([0, 1, 2], 1, "REPLACE");
+const arm = D.armatures.new("Rig");
+const rig = D.objects.new("Rig", arm);
+s.collection.objects.link(rig);
+C.view_layer.objects.active = rig;
+rig.select_set(true);
+bpy.ops.object.mode_set({mode:"EDIT"}, {object:rig});
+const pelvis = arm.edit_bones.new("pelvis");
+pelvis.head = [0, 0, 0]; pelvis.tail = [0, 0, 1];
+const hip = arm.edit_bones.new("l_hip");
+hip.head = [0, 0, 1]; hip.tail = [0, 0, 2]; hip.parent = pelvis;
+bpy.ops.object.mode_set({mode:"OBJECT"}, {object:rig});
+ const cloth = mesh("Cloth", [[-1, -1, 0], [1, -1, 0], [1, 1, 0], [-1, 1, 0]], [[0, 1, 2, 3]], [0, 0, 3]);
+ cloth.modifiers.new("Cloth", "CLOTH");
+ const soft = mesh("Soft", [[0,0,0],[1,0,0],[0,1,0],[0,0,1]], [[0,2,1],[0,1,3],[1,2,3],[2,0,3]], [6,0,3]);
+ soft.modifiers.new("Soft", "SOFT_BODY");
+ const rigid = D.objects.new("Rigid", cube.data); s.collection.objects.link(rigid);
+ rigid.location = [-6, 0, 3];
+ rig.select_set(false);
+ rigid.select_set(true);
+ C.view_layer.objects.active = rigid;
+ bpy.ops.rigidbody.object_add({type:"ACTIVE"});
 const cam = D.objects.new("Camera", D.cameras.new("Camera")); s.collection.objects.link(cam);
 cam.location = [7, -7, 5]; cam.rotation_euler = [1.1, 0, 0.785]; s.camera = cam;
 const sun = D.objects.new("Sun", D.lights.new("Sun", "SUN")); s.collection.objects.link(sun);
@@ -95,7 +115,24 @@ for (const o of D.objects) {
 const names = (c) => [...c].map((d) => d.name).sort();
 return {file: D.filepath, frame: C.scene.frame_current, camera: C.scene.camera ? C.scene.camera.name : null,
   objects: objects.sort(), meshes: names(D.meshes), materials: names(D.materials), cameras: names(D.cameras),
-  collections: names(D.collections)};"#;
+  collections: names(D.collections), actions: names(D.actions), images: names(D.images),
+  timeline: await ba.anim.keys.list({})};"#;
+
+const BVH: &str = r#"HIERARCHY
+ROOT Hips
+{
+    OFFSET 0 0 0
+    CHANNELS 6 Xposition Yposition Zposition Zrotation Xrotation Yrotation
+    End Site
+    {
+        OFFSET 0 1 0
+    }
+}
+MOTION
+Frames: 2
+Frame Time: 0.033333333
+0 0 0 0 0 0
+0 1 0 0 0 0"#;
 
 /// Whether every count in a run's `changed` is zero: nothing added, changed or removed.
 fn nothing_changed(v: &Value) -> bool {
@@ -109,20 +146,47 @@ fn nothing_changed(v: &Value) -> bool {
 
 #[test]
 fn a_script_run_keeps_its_pre_run_state_exactly_for_the_calls_that_change_the_scene() {
-    shared_engine(|eng| {
-        let dir = std::env::temp_dir().join(format!("ba_scene_write_{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().to_path_buf();
+    ba_protocol::platform::with_runtime_dir(&dir.join("runtime"), || shared_engine(|eng| {
         let path = |name: &str| dir.join(name).to_string_lossy().into_owned();
-        let mut s = Session::new(eng, "teartest-scene-write", &dir);
+        let mut s = Session::new(eng, &format!("teartest-scene-write-{}", std::process::id()), &dir);
         // A library to read and load from, and the scene file session.open reopens.
         s.ok("session.reset", json!({}));
         s.ok("script.run", json!({"code": SCENE}));
+        s.ok("anim.keys.set", json!({"actor":"Rig", "frame":1, "author":"agent"}));
+        s.ok("session.save", json!({"path":path("baseline.blend")}));
         s.ok(
             "script.run",
             json!({"code": "const o = D.objects.new('LibObj', D.meshes.new('LibMesh')); C.scene.collection.objects.link(o); o.asset_mark(); return 0;"}),
         );
         s.ok("session.save", json!({"path": path("library.blend")}));
+        s.ok("render.frame", json!({"preset":"workbench", "path":path("lasso.png")}));
+        s.ok("mocap.import_bvh", json!({"bvh_text":BVH, "out_path":path("input.bmot")}));
+        // Two packed SMPL-24 frames, with translation and zero axis-angle rotations.
+        std::fs::write(path("input.smpl"), [0u8; 2 * (3 + 24 * 3) * 4]).unwrap();
+        let snow = dir.join("snow");
+        std::fs::create_dir(&snow).unwrap();
+        ba_snow_gpu::cache::write_frame(
+            &snow,
+            &ba_snow_gpu::SnowFrame {
+                frame: 1,
+                mesh: ba_snow_gpu::SnowMesh {
+                    positions: vec![[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]],
+                    normals: vec![[0., 0., 1.]; 3],
+                    indices: vec![0, 1, 2],
+                    surface: vec![[0.1, 0., 0., 1.]; 3],
+                    velocities: vec![[0.; 3]; 3],
+                    stain: Vec::new(),
+                    glaze: Vec::new(),
+                    melt_columns: None,
+                },
+                ..Default::default()
+            },
+        )
+        .unwrap();
         let config_log_level = s.ok("config.get", json!({}))["config"]["log_level"].clone();
+        s.ok("macro.save", json!({"project":dir, "name":"probe", "code":"return 0;"}));
         let cube = |extra: Value| {
             let mut p = json!({"objects": ["Cube"]});
             p.as_object_mut()
@@ -138,6 +202,13 @@ fn a_script_run_keeps_its_pre_run_state_exactly_for_the_calls_that_change_the_sc
             let js = format!("await ba.{category}.{short}({params});");
             cases.push((name, params, js));
         };
+        command("anim.clip.set_length", json!({"length":9}));
+        command("anim.clip.set_loop", json!({"loop":false}));
+        command("anim.fullbody_ik", json!({"joints":[{"id":"root", "local_pos":[0,0,0], "local_rot":[0,0,0,1]}]}));
+        command("anim.keys.delete", json!({"actor":"Rig", "frame":1}));
+        command("anim.keys.list", json!({}));
+        command("anim.keys.set", json!({"actor":"Rig", "frame":2, "author":"agent"}));
+        command("anim.track.add", json!({"actor":"Cube", "length":9}));
         command("asset.catalog", json!({"path": path("library.blend")}));
         command(
             "asset.export",
@@ -164,21 +235,30 @@ fn a_script_run_keeps_its_pre_run_state_exactly_for_the_calls_that_change_the_sc
             );
         }
         command("bake.clear", json!({"kind": "CLOTH", "objects": ["Cloth"]}));
+        for sink in [json!({"path":path("cycles.png")}), json!({"image_name":"CyclesBake"})] {
+            let mut params = json!({"object":"Cube", "type":"NORMAL", "resolution":8, "samples":1, "margin":0, "device":"CPU"});
+            params.as_object_mut().unwrap().extend(sink.as_object().unwrap().clone());
+            command("bake.cycles", params);
+        }
+        command("bake.snow", json!({"cache_dir":snow, "output_dir":path("snow-maps"), "frame":1,
+                                    "maps":["height"], "format":"png8", "resolution":8, "margin_px":0}));
+        command("snow.solve", json!({"action":"load_sequence_frame", "output_dir":snow,
+                                     "frame":1, "object":"SnowMesh"}));
         command(
             "bake.physics",
-            json!({"kind": "CLOTH", "objects": ["Cloth"], "frame_start": 1, "frame_end": 2}),
+            json!({"kind":"CLOTH", "objects":["Cloth"], "frame_start":1, "frame_end":2, "solver":"BLENDER"}),
         );
         command("cloth.presets", json!({}));
         command("cloth.solve", json!({"objects":["Cloth"],"frames":2}));
         command("softbody.presets", json!({}));
         command(
             "softbody.solve",
-            json!({"objects":["Cube"],"frames":2,"solver":"GPU"}),
+            json!({"objects":["Soft"],"frames":2,"solver":"GPU"}),
         );
         command("rigid.presets", json!({}));
         command(
             "rigid.solve",
-            json!({"objects": ["Cube"], "frame_start": 1, "frame_end": 2, "to_keyframes": false, "solver": "BULLET"}),
+            json!({"objects":["Rigid"], "frame_start":1, "frame_end":2, "to_keyframes":false, "solver":"BULLET"}),
         );
         command("camera.fit", cube(json!({})));
         command("camera.fit", cube(json!({"apply": true})));
@@ -284,6 +364,23 @@ fn a_script_run_keeps_its_pre_run_state_exactly_for_the_calls_that_change_the_sc
         .unwrap();
         command("image.stats", json!({"path":"panel.png"}));
         command("image.diff", json!({"a":"panel.png","b":"panel.png"}));
+        command("image.resize", json!({"path":path("panel.png"), "out":path("resized.png"), "width":8, "height":8}));
+        command("macro.list", json!({"project":dir}));
+        command("macro.record", json!({"project":dir, "name":"recorded", "last":1}));
+        command("macro.run", json!({"project":dir, "macro":"probe", "inputs":[path("library.blend")], "dry_run":true}));
+        command("macro.save", json!({"project":dir, "name":"saved", "code":"return 0;"}));
+        command("macro.show", json!({"project":dir, "name":"probe"}));
+        command("mocap.apply_bmot", json!({"path":path("input.bmot"), "actor":"Rig"}));
+        command("mocap.export_bmot", json!({"path":path("export.bmot"), "actor":"Rig"}));
+        command("mocap.info", json!({"path":path("input.bmot")}));
+        for apply in [false, true] {
+            command("mocap.import_bvh", json!({"bvh_text":BVH, "out_path":path("bvh.bmot"), "apply":apply, "actor":"Rig"}));
+            command("mocap.import_smpl", json!({"smpl_path":path("input.smpl"), "out_path":path("smpl.bmot"), "apply":apply, "actor":"Rig"}));
+        }
+        command("rig.check_poke_through", json!({"body":"Cube", "garment":"Skin"}));
+        command("rig.reduce_game_rig", json!({"object":"Skin"}));
+        command("rig.transfer_weights", json!({"source":"Skin", "target":"Cube"}));
+        command("spatial.lasso", json!({"image":path("lasso.png"), "rect":[0.4,0.4,0.6,0.6]}));
         command("export.glb", json!({"objects":["Cube"],"path":"qa.glb"}));
         command(
             "texture.delight",
@@ -297,6 +394,10 @@ fn a_script_run_keeps_its_pre_run_state_exactly_for_the_calls_that_change_the_sc
             "texture.project",
             json!({"mesh":"panel.json","views":"views.json","size":512,"out":"project"}),
         );
+        let remove_macro = json!({"project":dir, "name":"remove-probe"});
+        let save_macro = json!({"project":dir, "name":"remove-probe", "code":"return 0;"});
+        cases.push(("macro.rm", remove_macro.clone(),
+            format!("await ba.macro.save({save_macro}); await ba.macro.rm({remove_macro});")));
         cases.push((
             "bulk.mesh_upload",
             Value::Null,
@@ -341,8 +442,7 @@ fn a_script_run_keeps_its_pre_run_state_exactly_for_the_calls_that_change_the_sc
         assert_eq!(covered, callable, "a case for every callable command");
 
         let fresh = |s: &mut Session| {
-            s.ok("session.reset", json!({}));
-            s.ok("script.run", json!({"code": SCENE}));
+            s.ok("session.open", json!({"path":path("baseline.blend")}));
             s.ok("snapshot.save", json!({"name": "base"}));
             s.state.shutdown_requested = false;
             s.ok("script.run", json!({"code": FINGERPRINT}))["result"].take()
@@ -356,9 +456,10 @@ fn a_script_run_keeps_its_pre_run_state_exactly_for_the_calls_that_change_the_sc
                 .unwrap();
             let writes = spec.writes_scene(params);
             if matches!(*name, "cloth.solve" | "softbody.solve") {
-                // The shared Blender engine deliberately has its GPU disabled.
                 let before = fresh(&mut s);
+                let gpu = std::mem::replace(&mut s.cfg.gpu, ba_protocol::GpuMode::Off);
                 let error = s.run(js).unwrap_err();
+                s.cfg.gpu = gpu;
                 assert!(
                     writes && error.message.contains("GPU disabled"),
                     "{error:?}"
@@ -425,7 +526,6 @@ fn a_script_run_keeps_its_pre_run_state_exactly_for_the_calls_that_change_the_sc
                 }
             }
         }
-        let _ = std::fs::remove_dir_all(&dir);
         assert!(failures.is_empty(), "{}", failures.join("\n"));
-    });
+    }));
 }

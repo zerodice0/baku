@@ -28,8 +28,9 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::fs;
 
-/// Keep this list in sync with `spec_examples_dispatch.rs`; both tests answer
-/// "is this example safe to run in-process, GPU-free and side-effect-free?".
+/// Commands that need a real file fixture, a worker, or a side-effect check.
+/// Local file fixtures are exercised separately below; Cycles and mocap have
+/// their own worker and armature fixtures in the handler tests.
 const SIDE_EFFECTING: &[&str] = &[
     "asset.catalog",
     "asset.export",
@@ -39,6 +40,9 @@ const SIDE_EFFECTING: &[&str] = &[
     "bake.physics",
     "rigid.solve",
     "bake.maps",
+    "bake.cycles",
+    "bake.snow",
+    "snow.solve",
     "mesh.remesh",
     "mesh.boolean",
     "texture.delight",
@@ -47,6 +51,16 @@ const SIDE_EFFECTING: &[&str] = &[
     "image.save",
     "image.stats",
     "image.diff",
+    "image.resize",
+    "macro.record",
+    "macro.rm",
+    "macro.run",
+    "macro.save",
+    "mocap.apply_bmot",
+    "mocap.export_bmot",
+    "mocap.import_bvh",
+    "mocap.import_smpl",
+    "mocap.info",
     "export.glb",
     "job.cancel",
     "job.list",
@@ -387,6 +401,10 @@ return 1;
         ("image.stats", json!({"path":frame})),
         ("image.diff", json!({"a":frame,"b":frame})),
         (
+            "image.resize",
+            json!({"path":frame, "out":dir.join("frame_small.jpg"), "model":true}),
+        ),
+        (
             "export.glb",
             json!({"path":dir.join("qa.glb"),"objects":["ImportTri"]}),
         ),
@@ -399,6 +417,40 @@ return 1;
         let errors = schema_errors(spec, &result);
         assert!(errors.is_empty(), "{cmd}: {errors:?}");
     }
+    // Use a genuine cached frame to exercise the renderer-independent snow
+    // exporter; the documented scene-backed example needs a live GPU overlay.
+    let cache = dir.join("snow_frames");
+    let maps = dir.join("snow_maps");
+    fs::create_dir(&cache).unwrap();
+    ba_snow_gpu::cache::write_frame(
+        &cache,
+        &ba_snow_gpu::SnowFrame {
+            frame: 1,
+            mesh: ba_snow_gpu::SnowMesh {
+                positions: vec![[0., 0., 0.], [1., 0., 0.], [1., 1., 0.25], [0., 1., 0.25]],
+                normals: vec![[0., 0., 1.]; 4],
+                surface: vec![[0.; 4]; 4],
+                indices: vec![0, 1, 2, 0, 2, 3],
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let spec = specs.get("bake.snow").unwrap();
+    let snow = run_example(
+        spec,
+        &json!({"cache_dir": cache, "output_dir": maps, "frame": 1,
+                "maps": ["height", "normal"], "format": "png16", "width": 8, "height": 8}),
+        &mut engine, &mut state, &mut cfg, &handlers, &specs,
+    )
+    .unwrap();
+    let errs = schema_errors(spec, &snow);
+    assert!(errs.is_empty(), "bake.snow: {errs:?}: {snow}");
+    let paths = snow["paths"].as_array().unwrap();
+    assert_eq!(paths.len(), 2, "{snow}");
+    assert!(paths.iter().all(|path| std::path::Path::new(path.as_str().unwrap()).is_file()));
+
     reset_scene(&mut engine);
     let spec = specs.get("asset.import").expect("asset.import spec");
     let imported = handlers
@@ -444,6 +496,8 @@ return 1;
     assert!(imported["elapsed_ms"].as_f64().unwrap_or(-1.0) >= 0.0);
     results += 1;
 
+    check_macro_results(&specs, &dir);
+
     set_config_path_override(None);
     let _ = fs::remove_dir_all(&dir);
 
@@ -470,4 +524,33 @@ return 1;
 "
         )
     );
+}
+
+fn check_macro_results(specs: &SpecRegistry, dir: &std::path::Path) {
+    use ba_commands::handlers::macros::{execute_rpc, record_journal_entry};
+
+    let script = dir.join("gold.js");
+    fs::write(&script, "return 42;").unwrap();
+    let obj = dir.join("asset.obj");
+    fs::write(&obj, "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n").unwrap();
+    let inputs = dir.join("*.obj");
+    record_journal_entry(dir, "lookdev", "script.run", &json!({"code": "return 42;"}));
+
+    for (cmd, params) in [
+        ("macro.save", json!({"name":"gold_swap","from":script,"project":dir})),
+        ("macro.record", json!({"name":"hero_relight","from_session":"lookdev","last":2,"project":dir})),
+        ("macro.run", json!({"macro":"qa_audit","inputs":[inputs],"project":dir,"jobs":1})),
+        ("macro.rm", json!({"name":"gold_swap","project":dir})),
+    ] {
+        let spec = specs.get(cmd).unwrap();
+        let result = execute_rpc(cmd, &params, None, Some(dir))
+            .unwrap_or_else(|error| panic!("{cmd} {params}: {error:?}"));
+        let errs = schema_errors(spec, &result);
+        assert!(errs.is_empty(), "{cmd}: {errs:?}: {result}");
+        if cmd == "macro.run" {
+            assert_eq!(result["succeeded"], 1, "{result}");
+        } else {
+            assert_eq!(result["ok"], true, "{result}");
+        }
+    }
 }

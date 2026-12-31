@@ -715,7 +715,7 @@ pub struct DeformingBvh {
     swept_hi: [f32; 3],
 }
 
-fn mesh_is_open_fast(triangles: &[[u32; 3]]) -> bool {
+pub(super) fn mesh_is_open(triangles: &[[u32; 3]]) -> bool {
     let mut keys: Vec<u64> = Vec::with_capacity(triangles.len() * 3);
     for tri in triangles {
         if tri[0] == tri[1] || tri[1] == tri[2] || tri[0] == tri[2] {
@@ -763,7 +763,7 @@ impl DeformingBvh {
     ) -> FluidResult<Self> {
         mesh.validate()?;
         let vcount = mesh.vertex_count();
-        let is_open = mesh_is_open_fast(&mesh.triangles);
+        let is_open = mesh_is_open(&mesh.triangles);
 
         let (kept_tris, kept_orig, active_verts, bvh_verts) =
             if let Some((dmin, dmax, pad)) = domain {

@@ -2005,10 +2005,24 @@ static Settings populate(ccl::Scene &scene, Store &store, const fs::path &scratc
     sync.offscreen_dicing = 0;
   }
 
-  if (auto *sample = motions.match(pose); sample && sample->transform && pose.motion == Hash{})
-    sync_asset_camera_motion(scene, sample->times, sample->transforms, shutter);
+  const auto *camera_motion = motions.match(pose);
+  if (camera_motion && camera_motion->transform && pose.motion == Hash{})
+    sync_asset_camera_motion(scene, camera_motion->times, camera_motion->transforms, shutter);
   else
     sync_camera_motion(scene, store, pose.motion, shutter);
+  // Endpoint lenses use the same viewplane and sensor fit as the current
+  // perspective camera. Reset the endpoints when a live snapshot has none.
+  const float fov = scene.camera->get_fov();
+  float pre = fov, post = fov;
+  if (camera_motion && camera_motion->lenses[0] == c.lens &&
+      scene.camera->get_camera_type() == CAMERA_PERSPECTIVE) {
+    const float half_sensor = std::tan(0.5f * fov) * c.lens;
+    pre = 2.0f * std::atan(half_sensor / camera_motion->lenses[1]);
+    post = 2.0f * std::atan(half_sensor / camera_motion->lenses[2]);
+  }
+  scene.camera->set_fov_pre(pre);
+  scene.camera->set_fov_post(post);
+  scene.camera->set_use_perspective_motion(pre != fov || post != fov);
 
   std::erase_if(sync.lights, [&](const auto &item) {
     if (lights.contains(item.first))

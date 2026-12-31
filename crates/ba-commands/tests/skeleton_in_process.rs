@@ -48,7 +48,7 @@ fn in_process_skeleton_smoke_gpu_free() {
         .unwrap();
     assert_eq!(
         info["registered_commands"].as_u64().unwrap() as usize,
-        specs.all().len()
+        handlers.names().len()
     );
 
     handlers

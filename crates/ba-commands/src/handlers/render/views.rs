@@ -285,15 +285,19 @@ pub(super) fn targets(
     aspect: f64,
     simplify: i32,
 ) -> Result<Vec<View>, CommandError> {
+    let members = crate::native_core_ops::geom::capture::RenderMembership::new(eng);
     names
         .iter()
         .zip(labels)
         .map(|(name, label)| {
             let name = name.as_str().unwrap_or_default();
-            if eng.find(Kind::Object, name).is_err() {
-                return Err(CommandError::new(
-                    ErrorCode::NotFound,
-                    format!("No scene object named '{name}'"),
+            let object = eng.find(Kind::Object, name).map_err(|_| {
+                CommandError::new(ErrorCode::NotFound, format!("No scene object named '{name}'"))
+            })?;
+            if !members.contains(object.old()) {
+                return Err(invalid(
+                    format!("Cannot frame '{name}': object is hidden in the render layer"),
+                    "Choose a render-visible geometry object.",
                 ));
             }
             let geometry::Bounds {

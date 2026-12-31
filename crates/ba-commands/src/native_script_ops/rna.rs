@@ -1271,6 +1271,7 @@ fn set(args: Vec<HostValue>) -> Host {
             .set(run.engine, &key, value)
             .map_err(|error| at(run, &reference, &key, error))?;
         run.touched = true;
+        run.wrote = true;
         if let RnaRef::Record(handle) = &reference {
             hold(run, *handle, &key, -1);
         }
@@ -1309,14 +1310,6 @@ fn named_handle(run: &Run<'_>, reference: &RnaRef, name: &str) -> Rna<Option<Han
             ("Object", "modifiers") => return modifiers::item_named(run, *owner, name),
             ("FCurve" | "NlaStrip", "modifiers") => return animation::item_named(run, *owner, key, name),
             ("LayerCollection", "children") => return render::item_named(run, *owner, key, name),
-            ("bNode", "inputs" | "outputs") => {
-                if let Some(socket) = reference.named(run.engine, name)? { return Ok(Some(socket)) }
-                return Ok(reference.items(run.engine)?.into_iter().find(|&socket| {
-                    run.engine.value(socket).is_ok_and(|v| {
-                        v.string("name") == name || v.string("identifier") == name
-                    })
-                }));
-            }
             _ => (),
         }
     }
@@ -2372,6 +2365,7 @@ fn set_element(args: Vec<HostValue>) -> Host {
         };
         result.map_err(|error| at(run, &reference, &key, error))?;
         run.touched = true;
+        run.wrote = true;
         hold(run, *handle, &key, index as i32);
         Ok(HostValue::Undefined)
     })

@@ -114,6 +114,7 @@ fn all_specs_match_handlers_and_dispatch_gpu_free() {
     let handler_names: BTreeSet<String> = handlers
         .names()
         .into_iter()
+        .filter(|s| !s.starts_with("ext.v2."))
         .map(|s| s.to_string())
         .collect();
 

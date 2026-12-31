@@ -36,9 +36,17 @@ pub(super) struct Deformations {
     pub armature_extras: HashMap<usize,serde_json::Value>,
     pub bone_extras: HashMap<usize,HashMap<String,serde_json::Value>>,
     armatures: Vec<Handle>,
+    first_loose: Option<usize>,
 }
 
 impl Deformations {
+    pub(super) fn loose_rigs(&self) -> &[Rig] {
+        &self.rigs[self.first_loose.unwrap_or(self.rigs.len())..]
+    }
+
+    pub(super) fn is_loose(&self, index: usize) -> bool {
+        self.first_loose.is_some_and(|first| index >= first)
+    }
     pub(super) fn capture_gltf_extras(&mut self,engine:&NativeEngine)->Result<(),CommandError> {
         for (index,&object) in self.armatures.iter().enumerate() {
             if let Some(extras)=super::export::collect_extras(engine,object) {
@@ -716,7 +724,7 @@ pub(super) fn collect(
 }
 
 impl Deformations {
-    pub(super) fn collect_fbx_rigs(
+    pub(super) fn collect_loose_rigs(
         &mut self,
         engine: &NativeEngine,
         objects: &scene::ObjectIndex,
@@ -736,6 +744,10 @@ impl Deformations {
                 engine.document().armatures().map(|arm| (arm.old, arm)).collect::<HashMap<_, _>>()
             });
             let Some(armature) = armatures.get(&data.old()) else { continue };
+            if armature.bones.is_empty() {
+                continue;
+            }
+            self.first_loose.get_or_insert(self.rigs.len());
             self.rigs.push(make_rig(engine, object, armature)?);
             self.armatures.push(object);
         }

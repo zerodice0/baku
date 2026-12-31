@@ -207,17 +207,15 @@ fn a_staged_position_commits_or_disappears_without_reopening_the_scene() {
         let noop = s.run("D.objects.get('P').location.x=1.25;");
         assert_eq!(noop["changed"]["objects"]["changed"], 0);
 
-        // The second operation cannot run when the preimage cannot be saved.
-        let mixed = "const p=D.objects.get('P');p.location.z=7; C.scene.frame_current=12; throw Error('after both');";
+        // The native checkpoint covers mixed writes too, without a disk preimage.
+        let mixed = "const p=D.objects.get('P');p.location.z=7; C.scene.frame_current=12; throw Error(`after both: ${p.location.z}, ${C.scene.frame_current}`);";
         let e = s.call("script.run", json!({"code":mixed})).unwrap_err();
-        assert!(!e.message.contains("after both"));
-        std::fs::remove_dir_all(&blocked).unwrap();
+        assert!(e.message.contains("after both: 7, 12"), "{e:?}");
+        assert_eq!(e.details.unwrap()["rolled_back"], true);
         let after = s.run(probe)["result"].clone();
         assert_eq!(after[0], json!([1.25, 2, 3]));
         assert_eq!(after[1], before[1]);
-        let e = s.call("script.run", json!({"code":mixed})).unwrap_err();
-        assert!(e.message.contains("after both"));
-        assert_eq!(e.details.unwrap()["rolled_back"], true);
+        std::fs::remove_dir_all(&blocked).unwrap();
         assert_eq!(s.run(probe)["result"], after);
         assert_eq!(s.run("return C.scene.frame_current;")["result"], 1);
     });

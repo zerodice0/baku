@@ -449,10 +449,6 @@ impl Mesh {
     // connected component, using local coordinates for translated meshes.
     // Reverses all CORNER attributes in lockstep with reversed face corners!
     pub(super) fn orient(&mut self, ids: &BTreeSet<usize>) -> Result<()> {
-        self.orient_islands(ids,true)
-    }
-
-    pub(super) fn orient_islands(&mut self,ids:&BTreeSet<usize>,strict:bool)->Result<()> {
         const MISSING: u32 = u32::MAX;
         const NONMANIFOLD: u32 = u32::MAX - 1;
         let mut first = FxHashMap::with_capacity_and_hasher(self.edges.len(), Default::default());
@@ -515,7 +511,7 @@ impl Mesh {
                 let flip = flips[i] == FLIP;
                 for k in offsets[i]..offsets[i + 1] {
                     let mate = opposite[k];
-                    ensure!(!strict || mate != NONMANIFOLD, "nonmanifold edge");
+                    // Only manifold edges transport orientation between faces.
                     if mate==MISSING || mate==NONMANIFOLD {
                         closed = false;
                         continue;
@@ -534,7 +530,6 @@ impl Mesh {
                         }
                         direction => {
                             if (direction == FLIP) != invert {
-                                ensure!(!strict,"non-orientable surface");
                                 closed=false;
                             }
                         }

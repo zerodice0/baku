@@ -1,8 +1,6 @@
-//! A failed script.run's rollback brings back images exactly as they were before it, unsaved
-//! pixel edits included: a dirty image's buffer is not in the pre-run .blend the rollback reopens,
-//! so reopening alone would regenerate a generated one blank and clean, and bring a packed one back
-//! as it was when packed. A clean packed image's pixels are in that file and come back as they are
-//! (with alpha: a packed image without one comes back opaque, as its PNG has it).
+//! Failed and cancelled scripts restore both the live (possibly dirty) image buffers and packed
+//! bytes. These can differ for an image painted after packing, and a generated image can have
+//! live pixels without any packed bytes at all.
 
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::{BaConfig, CommandError};
@@ -78,7 +76,7 @@ impl<'a> Session<'a> {
 /// A byte image G and a float image F, generated and then painted: values no generator gives.
 const PAINTED: &str = "const g = D.images.new('G', 4, 4);\n\
     g.pixels.foreach_set(new Float32Array(64).map((_, i) => ((i * 37) % 256) / 255));\n\
-    const f = D.images.new('F', 4, 4, false, true);\n\
+    const f = D.images.new('F', 4, 4, {float_buffer: true});\n\
     f.pixels.foreach_set(new Float32Array(64).map((_, i) => i / 64 + 0.001));\n\
     return null;";
 
@@ -132,7 +130,7 @@ fn a_rolled_back_run_leaves_a_packed_image_as_it_was() {
     shared_engine(|eng| {
         let mut s = Session::new(eng, "teartest-px-packed");
         s.run(
-            "const p = D.images.new('P', 4, 4, true);\n\
+            "const p = D.images.new('P', 4, 4, {alpha: true});\n\
              p.pixels.foreach_set(new Float32Array(64).map((_, i) => ((i * 53) % 256) / 255));\n\
              p.pack();\n\
              return null;",
@@ -163,7 +161,7 @@ fn a_rolled_back_run_keeps_the_pixels_a_packed_image_was_painted_after_packing()
     shared_engine(|eng| {
         let mut s = Session::new(eng, "teartest-px-packed-painted");
         s.run(
-            "const p = D.images.new('P', 4, 4, true);\n\
+            "const p = D.images.new('P', 4, 4, {alpha: true});\n\
              p.pixels.foreach_set(new Float32Array(64).map((_, i) => ((i * 53) % 256) / 255));\n\
              p.pack();\n\
              p.pixels.foreach_set(new Float32Array(64).map((_, i) => ((i * 29) % 256) / 255));\n\
@@ -185,6 +183,69 @@ fn a_rolled_back_run_keeps_the_pixels_a_packed_image_was_painted_after_packing()
         assert_eq!(details["rolled_back"], true, "{error:?}");
         assert!(details.get("pixels_not_restored").is_none(), "{error:?}");
         assert_eq!(s.images(&["P"]), before);
+    });
+}
+
+#[test]
+fn cancellation_rolls_back_pixels_packed_bytes_and_outputs_together() {
+    use ba_commands::handlers::jobs::with_request_cancel;
+    use ba_core::dom::Kind;
+    use std::{fs, sync::Arc, sync::atomic::{AtomicBool, Ordering}, time::{Duration, Instant}};
+
+    shared_engine(|eng| {
+        let mut s = Session::new(eng, "test-cancel-painted-files");
+        s.run(PAINTED);
+        s.run("const p = D.images.new('P', 4, 4, {alpha:true});
+               p.pixels.foreach_set(new Float32Array(64).fill(0.25));
+               p.pack();
+               p.pixels.foreach_set(new Float32Array(64).fill(0.5));");
+        let before = s.images(&["G", "F", "P"]);
+        let packed = |eng: &NativeEngine| {
+            eng.image_packed_bytes(eng.find(Kind::Image, "P").unwrap()).unwrap().unwrap()
+        };
+        let before_packed = packed(s.eng);
+        let dir = tempfile::tempdir().unwrap();
+        let ready = dir.path().join("ready");
+        let output = dir.path().join("paint.png");
+        s.call("image.save", json!({"image":"P", "path":output})).unwrap();
+        let before_output = fs::read(&output).unwrap();
+        let gone = Arc::new(AtomicBool::new(false));
+        let request = Arc::clone(&gone);
+        let observed = ready.clone();
+        let writer = output.clone();
+        let canceller = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !observed.exists() {
+                if Instant::now() >= deadline {
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let written = fs::read(writer).unwrap();
+            gone.store(true, Ordering::SeqCst);
+            Some(written)
+        });
+        let result = with_request_cancel(request, || {
+            s.call("script.run", json!({"root":dir.path(), "timeout_ms":5000,
+                "code":r#"
+                    const p = D.images['P'];
+                    p.pixels.foreach_set(new Float32Array(64).fill(0.75));
+                    p.pack();
+                    D.images['F'].pixels.foreach_set(new Float32Array(64).fill(0.9));
+                    C.scene.frame_current = 4;
+                    await ba.image.save({image:'P', path:'paint.png'});
+                    fs.write('ready', 'edited');
+                    while (true) {}
+                "#}))
+        });
+        assert_ne!(canceller.join().unwrap().expect("script published its marker"), before_output);
+        let error = result.unwrap_err();
+        assert_eq!(error.code, ba_protocol::ErrorCode::JobCancelled, "{error:?}");
+        assert_eq!(error.details.unwrap()["rolled_back"], true);
+        assert_eq!(s.images(&["G", "F", "P"]), before);
+        assert_eq!(packed(s.eng), before_packed);
+        assert_eq!(fs::read(output).unwrap(), before_output);
+        assert!(!ready.exists());
     });
 }
 

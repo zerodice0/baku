@@ -2628,38 +2628,7 @@ pub(crate) fn sim_ram_budget_bytes() -> usize {
 }
 
 fn snow_frame_heap_bytes(frame: &SnowFrame) -> usize {
-    let m = &frame.mesh;
-    let contacts = frame.contacts.iter().fold(0usize, |acc, contact| {
-        acc.saturating_add(size_of::<ba_snow_gpu::SolidContactFrame>())
-            .saturating_add(
-                contact
-                    .vertices
-                    .len()
-                    .saturating_mul(size_of::<ba_snow_gpu::SolidVertexContact>()),
-            )
-    });
-    m.positions
-        .len()
-        .saturating_mul(size_of::<[f32; 3]>())
-        .saturating_add(m.normals.len().saturating_mul(size_of::<[f32; 3]>()))
-        .saturating_add(m.indices.len().saturating_mul(size_of::<u32>()))
-        .saturating_add(m.surface.len().saturating_mul(size_of::<[f32; 4]>()))
-        .saturating_add(m.velocities.len().saturating_mul(size_of::<[f32; 3]>()))
-        .saturating_add(m.stain.len().saturating_mul(size_of::<[f32; 4]>()))
-        .saturating_add(m.glaze.len().saturating_mul(size_of::<f32>()))
-        .saturating_add(
-            frame
-                .air
-                .len()
-                .saturating_mul(size_of::<ba_snow_gpu::AirborneSnow>()),
-        )
-        .saturating_add(contacts)
-        .saturating_add(
-            frame
-                .cling
-                .len()
-                .saturating_mul(size_of::<ba_snow_gpu::ClingPoint>()),
-        )
+    ba_snow_gpu::cache::frame_heap_bytes(frame)
 }
 
 struct CoupledSnowCache {
@@ -5390,6 +5359,7 @@ mod tests {
                 velocities: vec![[0.0; 3]; 3],
                 stain: Vec::new(),
                 glaze: Vec::new(),
+                melt_columns: None,
             },
             air: Vec::new(),
             ..Default::default()
@@ -5631,6 +5601,7 @@ mod tests {
                 velocities,
                 stain: Vec::new(),
                 glaze: Vec::new(),
+                melt_columns: None,
             },
             air: Vec::new(),
             ..Default::default()

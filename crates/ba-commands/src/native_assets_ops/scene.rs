@@ -2486,6 +2486,23 @@ pub fn build(
                 batch.extend(["location", "rotation_euler", "scale"].into_iter().zip(channels)
                     .map(|(path, keys)| (path.to_owned(), keys)));
             }
+            let mut exact_curves = Vec::new();
+            let exact_bag = if joints.iter().any(|motion| {
+                model.gltf.bone_keys.contains_key(&(animation, owner, motion.joint))
+            }) {
+                let action = engine.create(Kind::Action, "Action")?;
+                let layer = engine.action_layer_new(action, "layer0")?;
+                let strip = engine.action_strip_new(layer, "KEYFRAME")?;
+                let name = name_of(engine, object)?;
+                let slot = engine.action_slot_new(action, "OBJECT", &name)?;
+                let slot_index = engine.value(slot)?.int("handle") as i32;
+                let bag = engine.action_channelbag(strip, slot, true)?
+                    .ok_or_else(|| ShimError::missing("channelbag"))?;
+                engine.bind_action(object, Some((action, slot_index)))?;
+                Some(bag)
+            } else {
+                None
+            };
             for motion in joints {
                 #[cfg(feature = "script")]
                 if crate::native_script_ops::budget_expired() {
@@ -2517,7 +2534,8 @@ pub fn build(
                 };
                 let name = rig.names[joint].replace('\\', r"\\").replace('"', r#"\""#);
                 let path = |property| format!(r#"pose.bones["{name}"].{property}"#);
-                if let Some(keys) = model.gltf.cubic_bone_locations.get(&id) {
+                let cubic_location = model.gltf.cubic_bone_locations.get(&id);
+                if let Some(keys) = cubic_location {
                     let local = rig.inverse_rest_local[joint];
                     let keys: Vec<_> = keys.iter().map(|&(frame, [incoming, value, outgoing])| {
                         (frame, [
@@ -2527,17 +2545,43 @@ pub fn build(
                         ])
                     }).collect();
                     engine.cubic_vector_keys(channel, "location", &keys)?;
-                } else if translate || nondefault(&locations, &[0., 0., 0.]) {
-                    batch.push((path("location"), locations));
                 }
-                if rotate || nondefault(&rotations, &[1., 0., 0., 0.]) {
-                    batch.push((path("rotation_quaternion"), rotations));
-                }
-                if scale || nondefault(&scales, &[1., 1., 1.]) {
-                    batch.push((path("scale"), scales));
+                if let Some(keys) = model.gltf.bone_keys.get(&id) {
+                    for (i, (property, values, active)) in [
+                        ("location", locations, translate && cubic_location.is_none()),
+                        ("rotation_quaternion", rotations, rotate),
+                        ("scale", scales, scale),
+                    ].into_iter().enumerate() {
+                        if let Some(keys) = &keys[i] {
+                            let property = path(property);
+                            for component in 0..values[0].1.len() {
+                                let points = keys.samples.iter().map(|&sample| {
+                                    let (frame, value) = &values[sample];
+                                    [*frame as f32, value[component]]
+                                }).collect();
+                                exact_curves.push((property.clone(), component as i32,
+                                    rig.names[joint].clone(), u8::from(!keys.step), points));
+                            }
+                        } else if active {
+                            batch.push((path(property), values));
+                        }
+                    }
+                } else {
+                    if cubic_location.is_none() && (translate || nondefault(&locations, &[0., 0., 0.])) {
+                        batch.push((path("location"), locations));
+                    }
+                    if rotate || nondefault(&rotations, &[1., 0., 0., 0.]) {
+                        batch.push((path("rotation_quaternion"), rotations));
+                    }
+                    if scale || nondefault(&scales, &[1., 1., 1.]) {
+                        batch.push((path("scale"), scales));
+                    }
                 }
             }
             engine.keyframes_insert_batch(object, &batch)?;
+            if let Some(bag) = exact_bag {
+                engine.action_channelbag_fcurves_bake(bag, &exact_curves)?;
+            }
             if let Some((action, slot)) = engine.bound_action(object)? {
                 let label = model.animations.get(animation).map_or("Animation", String::as_str);
                 let name = name_of(engine, object)?;

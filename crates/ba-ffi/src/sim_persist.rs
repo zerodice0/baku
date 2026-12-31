@@ -1930,6 +1930,7 @@ mod tests {
             velocities: Vec::new(),
             stain: Vec::new(),
             glaze: Vec::new(),
+            melt_columns: None,
         };
         let frame = SnowFrame {
             frame: 0,

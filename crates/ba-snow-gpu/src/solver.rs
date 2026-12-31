@@ -2947,6 +2947,14 @@ impl SnowSolver {
             gpu.commit_meltwater
                 .bind(&self.ctx, &[(7, &gpu.params), (27, pore_a), (33, mb), (34, ma)])
         });
+        let melt_columns_bind = gpu.melt_columns.as_ref()
+            .filter(|_| ov_total > 0 && cfg.melt_rate > 0.0)
+            .map(|columns| {
+                gpu.accumulate_melt_columns.bind(
+                    &self.ctx,
+                    &[(7, &gpu.params), (34, ma), (39, &columns.buffer)],
+                )
+            });
         let exfil_binds = if do_exfil {
             let ds = gpu.dead_slots.as_ref().expect("dead_slots");
             let collect = gpu.collect_dead_slots.bind(
@@ -2987,6 +2995,13 @@ impl SnowSolver {
             let (gx, gy, gz) = crate::coupling::flat_groups(ov_total, 64);
             pass.set_pipeline(&gpu.commit_meltwater.pipeline);
             pass.set_bind_group(0, cb, &[]);
+            pass.dispatch_workgroups(gx, gy, gz);
+        }
+        if let Some(columns) = &melt_columns_bind {
+            let count = gpu.last_overlap_size[0] * gpu.last_overlap_size[1];
+            let (gx, gy, gz) = crate::coupling::flat_groups(count, 64);
+            pass.set_pipeline(&gpu.accumulate_melt_columns.pipeline);
+            pass.set_bind_group(0, columns, &[]);
             pass.dispatch_workgroups(gx, gy, gz);
         }
         if let Some((collect, exfil)) = &exfil_binds {

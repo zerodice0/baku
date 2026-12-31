@@ -42,6 +42,9 @@ pub(super) fn library(args: Vec<HostValue>) -> Host {
             return Err(refused(run, error));
         }
         let mut payload: Value = serde_json::from_str(&payload).map_err(|e| thrown(&e.into()))?;
+        if op == "load" {
+            run.commands.before_media_import(run.engine);
+        }
         let jail = std::sync::Arc::clone(&run.jail);
         let clipboard = if !run.policy.confined() {
             run.commands.private_tempdir().map(|dir| (

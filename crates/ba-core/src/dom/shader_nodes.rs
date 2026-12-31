@@ -6,6 +6,137 @@ use crate::blend_bridge::ViewCurves;
 use ba_blend::Endian;
 use ba_scene_graph::Id;
 
+/// Apply Blender's socket declaration changes after writing the RNA property.
+pub(super) fn update_socket_availability(
+    edit: &mut Edit<'_>,
+    key: Key,
+    path: &str,
+    value: &serde_json::Value,
+    authored_scalar: Option<(&str, i64)>,
+) -> Result<bool> {
+    let node = edit.value(key)?;
+    let storage = node.follow("storage");
+    // The storage view is from before this edit. Overlay the encoded RNA
+    // value so a transition uses the new enum and unchanged sibling fields.
+    let read = |field: &str| authored_scalar
+        .filter(|(path, _)| *path == field)
+        .map_or_else(|| storage.map_or(0, |s| s.int(field)), |(_, value)| value);
+    let operation = value.as_str().unwrap_or_default();
+    let kind = (node.string("idname"), path);
+    if !matches!(kind,
+        ("ShaderNodeMath" | "ShaderNodeVectorMath", "operation")
+        | ("ShaderNodeMix", "data_type" | "factor_mode")
+        | ("ShaderNodeMapRange", "data_type" | "interpolation_type")
+        | ("ShaderNodeTexNoise", "noise_dimensions" | "noise_type")
+        | ("ShaderNodeTexWhiteNoise", "noise_dimensions")
+        | ("ShaderNodeTexVoronoi", "voronoi_dimensions" | "distance" | "feature")
+        | ("ShaderNodeTexGabor", "gabor_type")
+    ) {
+        return Ok(false);
+    }
+    let available = |input, index, socket: ba_blend::Value<'_>| match kind.0 {
+            "ShaderNodeMath" => match (input, index) {
+                (true, 1) => Some(!matches!(
+                    operation,
+                    "SQRT" | "SIGN" | "CEIL" | "SINE" | "ROUND" | "FLOOR" | "COSINE"
+                    | "ARCSINE" | "TANGENT" | "ABSOLUTE" | "RADIANS" | "DEGREES" | "FRACT"
+                    | "ARCCOSINE" | "ARCTANGENT" | "INVERSE_SQRT" | "TRUNC" | "EXPONENT"
+                    | "COSH" | "SINH" | "TANH"
+                )),
+                (true, 2) => Some(matches!(
+                    operation, "COMPARE" | "MULTIPLY_ADD" | "WRAP" | "SMOOTH_MIN" | "SMOOTH_MAX" | "SMOOTHMIN" | "SMOOTHMAX"
+                )),
+                _ => None,
+            },
+            "ShaderNodeVectorMath" => {
+                let scalar = matches!(operation, "DOT_PRODUCT" | "DISTANCE" | "LENGTH");
+                match (input, index, socket.string("identifier")) {
+                    (true, 1, _) => Some(!matches!(
+                        operation,
+                        "SINE" | "COSINE" | "TANGENT" | "CEIL" | "SCALE" | "FLOOR" | "LENGTH"
+                        | "ABSOLUTE" | "FRACTION" | "NORMALIZE" | "SIGN" | "ROUND"
+                    )),
+                    (true, 2, _) => Some(matches!(operation, "WRAP" | "FACEFORWARD" | "MULTIPLY_ADD")),
+                    (true, _, "Scale") => Some(matches!(operation, "SCALE" | "REFRACT")),
+                    (false, _, "Vector") => Some(!scalar),
+                    (false, _, "Value") => Some(scalar),
+                    _ => None,
+                }
+            },
+            "ShaderNodeMix" => {
+                let kind = read("data_type");
+                let vector_factor = kind == 1 && read("factor_mode") == 1;
+                let name = socket.string("identifier");
+                Some(match name {
+                    "Factor_Float" => !vector_factor,
+                    "Factor_Vector" => vector_factor,
+                    _ => name.ends_with(match kind {
+                        1 => "_Vector",
+                        2 => "_Color",
+                        14 | 16 => "_Rotation",
+                        _ => "_Float",
+                    }),
+                })
+            },
+            "ShaderNodeMapRange" => {
+                let socket_type = i64::from(read("data_type") == 48);
+                Some(socket.int("type") == socket_type
+                    && (!input || socket.string("name") != "Steps" || read("interpolation_type") == 1))
+            },
+            "ShaderNodeTexNoise" => {
+                match (input, socket.string("identifier")) {
+                    (true, "Vector") => Some(read("dimensions") != 1),
+                    (true, "W") => Some(matches!(read("dimensions"), 1 | 4)),
+                    (true, "Offset") => Some(!matches!(read("type"), 0 | 1)),
+                    (true, "Gain") => Some(matches!(read("type"), 2 | 3)),
+                    _ => None,
+                }
+            },
+            "ShaderNodeTexWhiteNoise" => match (input, socket.string("identifier")) {
+                (true, "Vector") => Some(read("custom1") != 1),
+                (true, "W") => Some(matches!(read("custom1"), 1 | 4)),
+                _ => None,
+            },
+            "ShaderNodeTexVoronoi" => {
+                let dimensions = read("dimensions");
+                let feature = read("feature");
+                let point = feature < 3;
+                match (input, socket.string("identifier")) {
+                    (true, "Vector") => Some(dimensions != 1),
+                    (true, "W") => Some(matches!(dimensions, 1 | 4)),
+                    (true, "Detail" | "Roughness" | "Lacunarity") => Some(feature != 4),
+                    (true, "Smoothness") => Some(feature == 2),
+                    (true, "Exponent") => Some(read("distance") == 3 && dimensions != 1 && point),
+                    (false, "Distance") => Some(feature != 4),
+                    (false, "Color") => Some(point),
+                    (false, "Position") => Some(point && dimensions != 1),
+                    (false, "W") => Some(point && matches!(dimensions, 1 | 4)),
+                    (false, "Radius") => Some(feature == 4),
+                    _ => None,
+                }
+            },
+            "ShaderNodeTexGabor" => match (input, socket.string("identifier")) {
+                (true, "Orientation 2D") => Some(read("type") == 0),
+                (true, "Orientation 3D") => Some(read("type") == 1),
+                _ => None,
+            },
+            _ => unreachable!(),
+        };
+    let unavailable = super::nested::geometry::SOCK_UNAVAILABLE;
+    for (input, field) in [(true, "inputs"), (false, "outputs")] {
+        for (index, socket) in node.list(field).enumerate() {
+            if let Some(enabled) = available(input, index, socket) {
+                let old = socket.int("flag");
+                let new = if enabled { old & !unavailable } else { old | unavailable };
+                if old != new {
+                    edit.int(Key::data(key.owner, socket.old()), "flag", new)?;
+                }
+            }
+        }
+    }
+    Ok(true)
+}
+
 /// Update point blocks for both pointed-to node mappings and inline modifier mappings.
 pub(super) fn write_curve_points(
     e: &mut Edit<'_>,
@@ -158,6 +289,38 @@ fn curve_mapping<'a>(
     let field = inline_field.unwrap_or("curve_mapping");
     record.field(field).filter(|value| value.ty() == "CurveMapping")
         .or_else(|| record.follow(curve_mapping_field(record)).filter(|value| value.ty() == "CurveMapping"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dom::Kind;
+    use serde_json::json;
+
+    #[test]
+    fn generated_shader_enums_refresh_typed_and_dimensional_sockets() -> Result<()> {
+        let mut engine = NativeEngine::new()?;
+        let material = engine.create(Kind::Material, "Variants")?;
+        engine.enable_nodes(material)?;
+        let tree = engine.node_tree(material)?.unwrap();
+        let range = engine.create_node_at(tree, "ShaderNodeMapRange", "Range", [0., 0.])?;
+        let noise = engine.create_node_at(tree, "ShaderNodeTexNoise", "Noise", [0., 0.])?;
+        engine.set_json(range, "data_type", json!("FLOAT_VECTOR"))?;
+        engine.set_json(range, "interpolation_type", json!("STEPPED"))?;
+        engine.set_json(noise, "noise_dimensions", json!("1D"))?;
+        engine.set_json(noise, "noise_type", json!("HYBRID_MULTIFRACTAL"))?;
+        for (node, inputs, outputs) in [
+            (range, &[false, false, false, false, false, false, true, true, true, true, true, true][..], &[false, true][..]),
+            (noise, &[false, true, true, true, true, true, true, true, true], &[true, true]),
+        ] {
+            for (sockets, expected) in [(engine.inputs(node)?, inputs), (engine.outputs(node)?, outputs)] {
+                let actual = sockets.iter().map(|&socket| engine.get_json(socket, "enabled").map(|v| v == json!(true)))
+                    .collect::<Result<Vec<_>>>()?;
+                assert_eq!(actual.as_slice(), expected);
+            }
+        }
+        Ok(())
+    }
 }
 
 fn curve_count(record: ba_blend::Value<'_>) -> usize {
@@ -769,35 +932,6 @@ impl NativeEngine {
             json!(if mapping.int(rna_field) == 2 { "FILMLIKE" } else { "STANDARD" })
         } else {
             json!(mapping.floats::<3>(rna_field))
-        })
-    }
-
-    /// Apply the selected data and factor modes to the Mix node's fixed sockets.
-    pub fn sync_shader_mix_sockets(&mut self, node: Handle) -> Result<()> {
-        let v = self.value(node)?;
-        if v.string("idname") != "ShaderNodeMix" {
-            return Err(ShimError::rna_type("expected a ShaderNodeMix"));
-        }
-        let storage = v.follow("storage");
-        let kind = storage.map_or(0, |s| s.int("data_type"));
-        let vector_factor = kind == 1 && storage.is_some_and(|s| s.int("factor_mode") == 1);
-        let suffix = match kind { 1 => "_Vector", 2 => "_Color", 16 => "_Rotation", _ => "_Float" };
-        let flag = super::nested::geometry::SOCK_UNAVAILABLE;
-        let changes = ["inputs", "outputs"].into_iter().flat_map(|list| v.list(list)).filter_map(|s| {
-            let name = s.string("identifier");
-            let enabled = match name {
-                "Factor_Float" => !vector_factor,
-                "Factor_Vector" => vector_factor,
-                _ => name.ends_with(suffix),
-            };
-            let old = s.int("flag");
-            let new = if enabled { old & !flag } else { old | flag };
-            (old != new).then(|| (Key::data(node.owner(), s.old()), new))
-        }).collect::<Vec<_>>();
-        if changes.is_empty() { return Ok(()); }
-        self.edit(|edit| {
-            for (key, flag) in changes { edit.int(key, "flag", flag)?; }
-            Ok(())
         })
     }
 

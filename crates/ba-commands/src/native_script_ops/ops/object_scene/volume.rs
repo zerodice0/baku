@@ -95,7 +95,7 @@ pub(in super::super) fn import(r: &mut Run<'_>, args: &Map<String, Value>, t: &T
             angles[0] += std::f32::consts::FRAC_PI_2;
             r.engine.set_json(object, "rotation_euler", serde_json::json!(angles))?;
         }
-        r.commands.media_imported(r.engine, Some(&resolved));
+        r.commands.media_id_loaded(r.engine, volume);
         imported = true;
     }
     Ok(status(imported))

@@ -191,6 +191,43 @@ fn main_test(eng: &mut NativeEngine) {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn opening_saved_overrides_resyncs_materialized_library_members() {
+    shared_engine(|eng| {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let master = root.join("source.blend");
+        let shot = root.join("shot.blend");
+        let mut s = Session::new(eng);
+        s.script(
+            "const c = D.collections.new('Set'); C.scene.collection.children.link(c); \
+             c.objects.link(D.objects.new('Old', null));",
+        );
+        s.ok("session.save", json!({"path": master}));
+        s.ok("session.reset", json!({}));
+        s.ok("session.save", json!({"path": shot}));
+        s.script(
+            "D.libraries.load('//source.blend', {collections:['Set'],link:true,override:true,relative:true}); \
+             C.scene.objects.get('Old').location.x = 3;",
+        );
+        s.ok("session.save", json!({"path": shot}));
+
+        s.ok("session.open", json!({"path": master}));
+        s.script(
+            "const c = D.collections.get('Set'); c.objects.link(D.objects.new('New', null)); \
+             c.objects.get('New').location.x = 7;",
+        );
+        s.ok("session.save", json!({"path": master}));
+        s.ok("session.open", json!({"path": shot}));
+        assert_eq!(
+            s.script(
+                "const obs = C.scene.objects; return [obs.get('Old').location.x, obs.get('New')?.location.x];"
+            ),
+            json!([3, 7]),
+        );
+    });
+}
+
 /// A driver from the rig puts the mesh's keys in the override hierarchy.
 /// Exercise Blender's real hierarchy resync (new child) as well as recovery
 /// mode, which must open the unsaved exact copy relative to the shot.
@@ -227,7 +264,7 @@ fn master_resync_keeps_shot_controls_and_exact_copy_origin() {
         s.ok("session.reset", json!({}));
         s.ok("session.save", json!({"path":shot}));
         s.script(r#"
-            D.libraries.load('//../../assets/hero.blend',{collections:['Hero'],link:true,override:true});
+            D.libraries.load('//../../assets/hero.blend',{collections:['Hero'],link:true,override:true,relative:true});
             const rig=C.scene.objects.get('Rig');
             rig['smile']=.75; rig.keyframe_insert('["smile"]',{frame:1});
             rig['smile']=.25; rig.keyframe_insert('["smile"]',{frame:2});

@@ -707,11 +707,13 @@ fn emit_numeric(graph: &mut MaterialGraph) -> Option<()> {
 }
 
 /// Motion vectors sample the adjacent frames, independently of beauty shutter blur.
-pub(crate) fn stage_vector_motion(file: &Blend<'_>, scene: &mut Scene, base: &Path) -> Result<()> {
+pub(crate) fn stage_vector_motion(
+    file: &Blend<'_>, scene: &mut Scene, base: &Path, namespace: ba_scene_graph::Id,
+) -> Result<()> {
     scene.render.shutter = [-1., 1.];
     scene.provenance.push_str("\nba-motion-vector-pass");
     scene.assets.0.retain(|_, bytes| !bytes.starts_with(b"BAMOT001"));
-    motion_samples::import(file, scene, base, None)
+    motion_samples::import(file, scene, base, None, Some(namespace))
 }
 
 pub(super) fn settings(
@@ -723,7 +725,7 @@ pub(super) fn settings(
     if !scene.provenance.contains("\ncycles-v1 ") {
         world_settings::apply(file, scene)?;
         light_settings::apply(file, scene);
-        motion_samples::import(file, scene, dir, caches)?;
+        motion_samples::import(file, scene, dir, caches, None)?;
         hair_shape::stage(file, scene);
         shader_normals::stage(file, scene);
         world_view::stage(file, scene);
@@ -1999,6 +2001,50 @@ pub(super) fn patch(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dom::{Kind, NativeEngine};
+    use serde_json::json;
+
+    #[test]
+    fn authored_dot_product_value_and_greater_than_threshold_survive_shader_lowering() -> Result<()> {
+        let mut engine = NativeEngine::new()?;
+        let material = engine.create(Kind::Material, "Operations")?;
+        engine.enable_nodes(material)?;
+        let tree = engine.node_tree(material)?.unwrap();
+        let dot = engine.create_node_at(tree, "ShaderNodeVectorMath", "Dot", [0., 0.])?;
+        let compare = engine.create_node_at(tree, "ShaderNodeMath", "Compare", [0., 0.])?;
+        let emission = engine.create_node_at(tree, "ShaderNodeEmission", "Emit", [0., 0.])?;
+        let output = engine.nodes(tree)?.iter().copied().find(|&node| {
+            engine.value(node).unwrap().string("idname") == "ShaderNodeOutputMaterial"
+        }).unwrap();
+
+        engine.set_json(dot, "operation", json!("DOT_PRODUCT"))?;
+        engine.set_socket_vector(engine.inputs(dot)?[0], [0.2, 0.3, 0.4])?;
+        engine.set_socket_vector(engine.inputs(dot)?[1], [0.5, 0.25, -0.25])?;
+        let dot_value = engine.outputs(dot)?[1];
+        assert_eq!(engine.get_json(dot_value, "enabled")?, json!(true));
+        assert_eq!(engine.get_json(engine.outputs(dot)?[0], "enabled")?, json!(false));
+
+        let threshold = engine.inputs(compare)?[1];
+        engine.set_json(compare, "operation", json!("ABSOLUTE"))?;
+        assert_eq!(engine.get_json(threshold, "enabled")?, json!(false));
+        engine.set_json(compare, "operation", json!("GREATER_THAN"))?;
+        engine.set_socket_float(threshold, 0.05)?;
+        engine.create_link(tree, dot, dot_value, compare, engine.inputs(compare)?[0])?;
+        engine.create_link(tree, compare, engine.outputs(compare)?[0], emission, engine.inputs(emission)?[0])?;
+        engine.create_link(tree, emission, engine.outputs(emission)?[0], output, engine.inputs(output)?[0])?;
+
+        let file = engine.document();
+        let material = file.materials().find(|material| material.name == "Operations").unwrap();
+        let graph = lower(file, &material, &mut Scene::default(), Path::new("."))?;
+        let (dot, node) = graph.nodes.iter().find(|(_, node)| node.ty == "vector_math").unwrap();
+        assert_eq!(node.params["math_type"], Value::Enum("dot_product".into()));
+        let (compare, node) = graph.nodes.iter().find(|(_, node)| node.ty == "math").unwrap();
+        assert_eq!(node.params["math_type"], Value::Enum("greater_than".into()));
+        assert_eq!(node.params["value2"], Value::F32(0.05));
+        assert!(graph.links.iter().any(|link| link.src == *dot && link.out == "value"
+            && link.dst == *compare && link.inlet == "value1"));
+        Ok(())
+    }
 
     #[test]
     fn sidecar_never_patches_a_folded_link_or_an_outer_namesake() -> Result<()> {

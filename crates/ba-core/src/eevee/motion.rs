@@ -34,13 +34,23 @@ impl Motion {
     }
 
     pub fn sample(&self, group: u32, world: Vec3, pixel: Vec2, background: bool, size: [usize; 2]) -> [f32; 4] {
-        let [width, height] = size;
+        let positions = if background { [world;2] } else {
+            self.transforms.get(group as usize).copied().unwrap_or([Mat4::IDENTITY;2])
+                .map(|transform| transform.transform_point3(world))
+        };
+        self.project(positions,pixel,background,size)
+    }
+
+    pub fn sample_points(&self, positions: [Vec3;2], pixel: Vec2, size: [usize;2]) -> [f32;4] {
+        self.project(positions,pixel,false,size)
+    }
+
+    fn project(&self, positions: [Vec3;2], pixel: Vec2, background: bool, [width,height]: [usize;2]) -> [f32;4] {
         let extent = Vec2::new(width as f32, height as f32);
-        let transforms = self.transforms.get(group as usize).copied().unwrap_or([Mat4::IDENTITY; 2]);
         let [previous, next] = std::array::from_fn(|step| {
             let view = self.cameras[step].world_to_view();
-            let view_point = if background { view.transform_vector3(world) }
-                else { view.transform_point3(transforms[step].transform_point3(world)) };
+            let view_point = if background { view.transform_vector3(positions[step]) }
+                else { view.transform_point3(positions[step]) };
             let dest = self.cameras[step].project_view_point(view_point).truncate();
             let ndc = dest / extent * 2. - Vec2::ONE;
             if !ndc.is_finite() || ndc.abs().max_element() > 5. { pixel } else { dest }

@@ -1750,7 +1750,8 @@ impl NativeEngine {
         };
         let owner_old = h.owner();
         let target_key = h.key;
-        self.check_driven(h, &data_path(key))?;
+        let path = data_path(key);
+        self.check_driven(h, &path)?;
         let metadata_only = target_key == Key::id(owner_old)
             && pointer.is_none() && (value.is_number() || value.is_boolean())
             && (!self.has_deferred_eval() || self.can_defer_graph_render())
@@ -1845,6 +1846,7 @@ impl NativeEngine {
             }
             Ok(())
         })?;
+        self.note_animated_write(h, &path, -1);
         Ok(())
     }
 

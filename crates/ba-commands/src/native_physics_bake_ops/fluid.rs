@@ -16,7 +16,7 @@
 //!
 //! Every directory a request names resolves through the host, and every cache or map file is
 //! announced to it before it is replaced. A playback mesh carries the surface's positions and
-//! smooth triangles; spray is a mesh of loose vertices.
+//! smooth triangles; spray meshes tessellate each cached particle as a droplet.
 
 pub(crate) mod material;
 pub(crate) mod manta;
@@ -72,13 +72,14 @@ const LIQUID_SHAPES: [&str; 7] = [
 /// Shape variants of `ba_fluid_gpu::emitter::GasEmitterShape`.
 const GAS_SHAPES: [&str; 4] = ["Sphere", "Box", "Cylinder", "Jet"];
 /// Shape variants of `ba_fluid_gpu::collider::ColliderShape`.
-const COLLIDER_SHAPES: [&str; 6] = [
+const COLLIDER_SHAPES: [&str; 7] = [
     "Plane",
     "Box",
     "Sphere",
     "Capsule",
     "Cylinder",
     "TriangleMesh",
+    "DeformingMesh",
 ];
 
 /// Hint for an unknown liquid preset.
@@ -2214,7 +2215,9 @@ fn run_gpu_fluid_bake(
     let include_velocity = output.include_velocity;
     let layered = thin_film.is_some()
         || shallow_water.is_some()
-        || colliders.iter().any(|c| !c.keyframes.is_empty())
+        || colliders
+            .iter()
+            .any(|c| !c.keyframes.is_empty() || c.is_deforming_animated())
         || (mode != SolverMode::Gas && domain.liquid.uses_whitewater());
     // Presets already use solver time (the wall/lake impact fires exactly once
     // at step 0). Only caller-authored windows are in scene coordinates.
@@ -2249,16 +2252,22 @@ fn run_gpu_fluid_bake(
 
     // Each session samples key i at the END of its ith step. Preserve
     // keys before the range for interpolation (including physical preroll).
+    let collider_frame = |frame: i32| -> Result<i32, CommandError> {
+        (i64::from(frame) - origin + 1).try_into().map_err(|_| {
+            validation(
+                "Collider frame outside the source clock",
+                "Use keys in the signed 32-bit frame range.",
+            )
+        })
+    };
     for collider in &mut colliders {
         for key in &mut collider.keyframes {
-            key.frame = (i64::from(key.frame) - frame_start + i64::from(output.preroll) + 1)
-                .try_into()
-                .map_err(|_| {
-                    validation(
-                        "Collider frame outside the source clock",
-                        "Use keys in the signed 32-bit frame range.",
-                    )
-                })?;
+            key.frame = collider_frame(key.frame)?;
+        }
+        if let ba_fluid_gpu::collider::ColliderShape::DeformingMesh(mesh) = &mut collider.shape {
+            for key in &mut mesh.frames {
+                key.frame = collider_frame(key.frame)?;
+            }
         }
     }
 
@@ -2431,8 +2440,8 @@ fn run_gpu_fluid_bake(
                 "Choose a new directory or set overwrite: true.",
             ));
         }
-        existing
-            .verify(dir, vdb_dir.as_deref())
+        let (spray_samples, oldest_spray_s) = existing
+            .verify_spray(dir, vdb_dir.as_deref())
             .map_err(fluid_error)?;
         let layers = existing.summary();
         return Ok(json!({
@@ -2445,6 +2454,7 @@ fn run_gpu_fluid_bake(
             "gpu_fluid": {
                 "mode": mode, "output_object": output_object, "overwrite": false,
                 "manifest": dir.join(MANIFEST), "layers": layers,
+                "liquid": {"spray_samples": spray_samples, "oldest_spray_s": oldest_spray_s},
                 "vdb": vdb_dir.as_ref().map(|dir| json!({"dir":dir,"object":volume_object, "frames":layers["vdb"]["frames"]})),
                 "bfluid": bfluid_dir.as_ref().map(|dir| json!({"dir":dir, "frames":layers["liquid"]["frames"]})),
             },
@@ -5254,7 +5264,31 @@ mod tests {
             return;
         }
         let root = tempfile::tempdir().unwrap();
-        let mut engine = NativeEngine::init_default(true).unwrap();
+        // The direct solver fixture uses the probed wgpu adapter, independently
+        // of the render-worker GPU status shared by the handler unit tests.
+        let mut session = Session::rooted(testing::factory(), root.path());
+        session
+            .run(
+                "fluid.solve",
+                json!({
+                    "frames": 2, "output_object": "Water", "sequence_dir": "water-cache",
+                    "playback": "none", "layers": ["shallow_water"],
+                    "shallow_water": {
+                        "resolution": [24, 24], "origin_xy": [-0.12, -0.12],
+                        "size_xy": [0.24, 0.24], "surface_z": 0.01, "base_depth_m": 0.01,
+                        "capillary": {
+                            "rain": { "rate_mm_hr": 200.0, "drop_radius_m": 0.002,
+                                "seed": 3, "start_frame": 1, "end_frame": 2 },
+                            "drops": [{
+                                "frame": 1, "center": [0.0, 0.0], "radius_m": 0.03,
+                                "impulse_m_s": -1.5, "volume_ml": 0.05
+                            }]
+                        }
+                    }
+                }),
+            )
+            .unwrap();
+        let mut engine = session.engine;
         let mut state = crate::SessionState::new("fluid-dev89");
         let mut config = ba_protocol::BaConfig::default();
         let specs = ba_spec::SpecRegistry::load_all();
@@ -5272,22 +5306,6 @@ mod tests {
                 .map(|reply| reply["result"].clone())
         };
         let result = run(r#"
-            await ba.fluid.solve({
-                frames: 2, output_object: "Water", sequence_dir: "water-cache",
-                playback: "none", layers: ["shallow_water"],
-                shallow_water: {
-                    resolution: [24, 24], origin_xy: [-0.12, -0.12],
-                    size_xy: [0.24, 0.24], surface_z: 0.01, base_depth_m: 0.01,
-                    capillary: {
-                        rain: { rate_mm_hr: 200.0, drop_radius_m: 0.002,
-                            seed: 3, start_frame: 1, end_frame: 2 },
-                        drops: [{
-                            frame: 1, center: [0.0, 0.0], radius_m: 0.03,
-                            impulse_m_s: -1.5, volume_ml: 0.05
-                        }]
-                    }
-                }
-            });
             const seek = ba.fluid.load_sequence_frame({
                 sequence_dir: "water-cache", frame: 2, layer: "shallow_water",
                 object: "Seek"

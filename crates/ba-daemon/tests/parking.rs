@@ -1252,6 +1252,7 @@ fn make_snow_quad_frame(frame: u32, x_min: f32, x_max: f32, z: f32) -> ba_snow_g
             velocities: vec![[0.0, 0.0, 0.0]; 4],
             stain: vec![[0.0, 0.0, 0.0, 0.0]; 4],
             glaze: vec![0.0; 4],
+            melt_columns: None,
         },
         air: Vec::new(),
         ..Default::default()

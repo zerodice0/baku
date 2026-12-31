@@ -181,15 +181,20 @@ pub(super) struct Pass<'a> {
     scratch: program::Scratch,
 }
 impl<'a> Pass<'a> {
-    pub(super) fn new(snapshot: &'a Snapshot, sidecar: &BlendSidecar, workbench: bool) -> Result<Self> {
+    pub(super) fn new(snapshot: &'a Snapshot, sidecar: &BlendSidecar, workbench: bool,
+        ordinary: &mut Vec<DecodedPointCloud<'a>>,
+    ) -> Result<Self> {
         let mut clouds = Vec::new();
         let mut materials = Vec::new();
         let mut slots = rustc_hash::FxHashMap::<Id, Option<usize>>::default();
         let mut blended = None;
         for id in super::scene::ids(snapshot, snapshot.root_record().assets) {
-            let Some(data) = snapshot.asset(id).filter(|data| data.get(40..44)
-                .is_some_and(|flags| u32::from_le_bytes(flags.try_into().unwrap()) & BAPCLD02_FLAG_SPLAT != 0)) else { continue };
-            let Some(pc) = decode_bapcld02(data) else { continue };
+            let Some(data) = snapshot.asset(id).filter(|data| data.starts_with(b"BAPCLD02")) else { continue };
+            let Some(flags) = data.get(40..44) else { continue };
+            let splat = u32::from_le_bytes(flags.try_into().unwrap()) & BAPCLD02_FLAG_SPLAT != 0;
+            if !splat && workbench { continue; }
+            let Some(pc) = decode_bapcld02(data) else { continue; };
+            if !splat { ordinary.push(pc); continue; }
             let Some(entity) = snapshot.entity(pc.entity).filter(|entity| entity.visibility & 1 != 0) else { continue };
             let shader = if workbench || pc.material == [0; 16] {
                 None

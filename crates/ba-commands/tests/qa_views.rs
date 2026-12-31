@@ -66,7 +66,14 @@ sc.frame_set(1);
 const key=D.objects.new("Key",D.lights.new("Key","SUN"));sc.collection.objects.link(key);
 "#})
     );
-    let probe = json!({"code":"return [...C.scene.objects].map(o=>[o.name,o.hide_render,o.hide_viewport]).sort()"});
+    let probe = json!({"code":r#"
+const a = D.objects.get("Blocker").animation_data;
+const curve = a.action.layers[0].strips[0].channelbag(a.action_slot).fcurves[0];
+return {
+    flags: [...C.scene.objects].map(o => [o.name, o.hide_render, o.hide_viewport]).sort(),
+    visibility_curve_muted: curve.mute,
+};
+"#});
     let before = ok!("script.run", probe.clone())["result"].clone();
     let original = pixels(&ok!("render.frame", json!({"path":path})));
     assert!(original.get_pixel(48, 32)[1] > 200);

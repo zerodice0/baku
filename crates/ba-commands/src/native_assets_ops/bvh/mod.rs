@@ -99,10 +99,11 @@ fn parse_bvh(text: &str) -> Result<BvhFile, String> {
     };
     let parse_f64 = |pos: &mut usize| -> Result<f64, String> {
         let t = next(pos)?;
-        t.parse::<f64>()
-            .ok()
-            .filter(|v| v.is_finite())
-            .ok_or_else(|| format!("BVH: invalid number '{t}'"))
+        let number = t.parse::<f64>().map_err(|_| format!("BVH: invalid number '{t}'"))?;
+        if !number.is_finite() {
+            return Err(format!("BVH: non-finite number '{t}'"));
+        }
+        Ok(number)
     };
 
     expect(&mut pos, "HIERARCHY")?;
@@ -119,8 +120,11 @@ fn parse_bvh(text: &str) -> Result<BvhFile, String> {
         }
         if kw.eq_ignore_ascii_case("ROOT") || kw.eq_ignore_ascii_case("JOINT") {
             pos += 1;
-            let mut name = next(&mut pos)?.to_owned();
-            while tokens.get(pos).is_some_and(|&word| word != "{") {
+            let mut name = match tokens.get(pos) {
+                Some(&word) if word != "{" && word != "}" => next(&mut pos)?.to_owned(),
+                _ => return Err(format!("BVH: {kw} is missing its joint name")),
+            };
+            while tokens.get(pos).is_some_and(|&word| word != "{" && word != "}") {
                 name.push('_');
                 name.push_str(next(&mut pos)?);
             }
@@ -158,18 +162,36 @@ fn parse_bvh(text: &str) -> Result<BvhFile, String> {
                 .parse()
                 .map_err(|_| "BVH: invalid CHANNELS count")?;
             let cur = *stack.last().ok_or("BVH: CHANNELS outside joint")?;
+            let joint = &mut nodes[cur];
+            if !joint.channels.is_empty() {
+                return Err(format!("BVH: joint '{}' declares CHANNELS more than once", joint.name));
+            }
+            let mut seen = 0u8;
+            let mut rotations = 0;
             for _ in 0..count {
-                let cname = next(&mut pos)?;
-                let ch = match cname.to_ascii_lowercase().as_str() {
-                    "xposition" => Channel::XPos,
-                    "yposition" => Channel::YPos,
-                    "zposition" => Channel::ZPos,
-                    "xrotation" => Channel::XRot,
-                    "yrotation" => Channel::YRot,
-                    "zrotation" => Channel::ZRot,
-                    other => return Err(format!("BVH: unknown channel '{other}'")),
+                let cname = next(&mut pos)
+                    .map_err(|error| format!("BVH: joint '{}': invalid CHANNELS: {error}", joint.name))?;
+                let (ch, index) = match cname.to_ascii_lowercase().as_str() {
+                    "xposition" => (Channel::XPos, 0),
+                    "yposition" => (Channel::YPos, 1),
+                    "zposition" => (Channel::ZPos, 2),
+                    "xrotation" => (Channel::XRot, 3),
+                    "yrotation" => (Channel::YRot, 4),
+                    "zrotation" => (Channel::ZRot, 5),
+                    other => return Err(format!("BVH: unknown channel '{other}' in CHANNELS for joint '{}'", joint.name)),
                 };
-                nodes[cur].channels.push(ch);
+                let bit = 1 << index;
+                if seen & bit != 0 {
+                    return Err(format!("BVH: joint '{}' declares channel '{cname}' more than once", joint.name));
+                }
+                seen |= bit;
+                if index >= 3 {
+                    rotations += 1;
+                }
+                joint.channels.push(ch);
+            }
+            if rotations != 0 && rotations != 3 {
+                return Err(format!("BVH: joint '{}' must declare all three rotation channels or none", joint.name));
             }
             total_channels += count;
         } else if kw.eq_ignore_ascii_case("End") {

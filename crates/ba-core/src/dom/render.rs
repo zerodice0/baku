@@ -1440,7 +1440,9 @@ impl NativeEngine {
         if passes.iter().any(|pass| matches!(pass.kind, "vector" | "denoising_backward_motion" | "denoising_specular_motion")) {
             let source = self.file_path();
             let base = std::path::Path::new(&source).parent().unwrap_or_else(|| std::path::Path::new("."));
-            crate::blend_bridge::stage_vector_motion(self.document(), &mut scene, base)?;
+            crate::blend_bridge::stage_vector_motion(
+                self.document(), &mut scene, base, self.doc.file.namespace(),
+            )?;
         }
         let built = scene.build()
             .map_err(|e| ShimError::value(format!("pass snapshot build failed: {e}")))?;
@@ -1579,7 +1581,7 @@ fn affine_columns(affine: &[f32; 12]) -> [Vec3; 3] {
 /// True when a BSG1 material graph contains only Cycles volume closures
 /// (`BACL0001` / `BACL0002` with kind 1..=3: absorption, scatter, principled
 /// volume) and no surface shader, such as a fog/haze domain box.
-pub(super) fn is_volume_only_material(snapshot: &Snapshot, material_id: ba_scene_graph::Id) -> bool {
+pub(crate) fn is_volume_only_material(snapshot: &Snapshot, material_id: ba_scene_graph::Id) -> bool {
     if material_id == [0; 16] {
         return false;
     }

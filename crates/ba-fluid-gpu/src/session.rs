@@ -481,9 +481,11 @@ impl FluidSession {
     /// Add a validated analytic or triangle-mesh collider obstacle.
     pub fn add_obstacle(&mut self, collider: Collider) -> FluidResult<()> {
         collider.validate()?;
-        if !collider.keyframes.is_empty() && self.require_domain()?.mode != SolverMode::Liquid {
+        if (!collider.keyframes.is_empty() || collider.deforming_mesh().is_some())
+            && self.require_domain()?.mode != SolverMode::Liquid
+        {
             return Err(FluidError::InvalidConfig(
-                "animated colliders require mode: liquid".into(),
+                "animated and deforming mesh colliders require mode: liquid".into(),
             ));
         }
         if !self.explicit_receivers && self.liquid.is_none() {
