@@ -202,14 +202,17 @@ fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
 
 fn for_corner_angle(positions: &[[f32; 3]], verts: &[i32], mut consume: impl FnMut(i32, f32)) {
     if let Some(&last) = verts.last() {
-        let mut prev = positions[last as usize];
-        for (&vertex, &next) in verts.iter().zip(verts[1..].iter().chain(&verts[..1])) {
-            let p = positions[vertex as usize];
+        let mut p = positions[verts[0] as usize];
+        let closing = normalize(sub(p, positions[last as usize]));
+        let mut incoming = closing.map(|value| -value);
+        for (&vertex, &next) in verts.iter().zip(&verts[1..]) {
             let next = positions[next as usize];
-            let angle = corner_angle(dot(normalize(sub(prev, p)), normalize(sub(next, p))));
-            consume(vertex, angle);
-            prev = p;
+            let outgoing = normalize(sub(next, p));
+            consume(vertex, corner_angle(dot(incoming, outgoing)));
+            incoming = outgoing.map(|value| -value);
+            p = next;
         }
+        consume(last, corner_angle(dot(incoming, closing)));
     }
 }
 
@@ -223,61 +226,46 @@ fn compute_vertex_normals(
         let normal = normalize(sum.unwrap_or(positions[index]));
         if dot(normal, normal) > 0. { normal } else { [0., 0., 1.] }
     };
-    if corner_verts.len() >= 1 << 16 && face_offsets[0] == 0 {
-        use rayon::prelude::*;
-        const NONE: u32 = u32::MAX;
-        let faces = face_offsets.len() - 1;
-        let (angles, (heads, next)) = rayon::join(
-            || {
-                // Store one scalar and the face index instead of a 3-float term
-                // at every corner. The ordered sum applies the same mul then add.
-                let mut terms = vec![(0f32, 0u32); corner_verts.len()];
-                let mut rest = terms.as_mut_slice();
-                let runs: Vec<_> = (0..faces).step_by(4096).map(|first| {
-                    let last = (first + 4096).min(faces);
-                    let count = (face_offsets[last] - face_offsets[first]) as usize;
-                    let (run, tail) = std::mem::take(&mut rest).split_at_mut(count);
-                    rest = tail;
-                    (first..last, run)
-                }).collect();
-                runs.into_par_iter().for_each(|(range, out)| {
-                    let mut out = out.iter_mut();
-                    for face in range {
-                        let verts = &corner_verts[face_offsets[face] as usize..face_offsets[face + 1] as usize];
-                        for_corner_angle(positions, verts, |_, angle| {
-                            *out.next().unwrap() = (angle, face as u32);
-                        });
-                    }
-                });
-                terms
-            },
-            || {
-                // Built from the last corner back, so each vertex adds its
-                // corners in ascending order, as the serial sum does.
-                let mut heads = vec![NONE; positions.len()];
-                let mut next = vec![NONE; corner_verts.len()];
-                let used = face_offsets[faces] as usize;
-                for (corner, &vertex) in corner_verts[..used].iter().enumerate().rev() {
-                    next[corner] = std::mem::replace(&mut heads[vertex as usize], corner as u32);
-                }
-                (heads, next)
-            },
-        );
-        return heads.into_par_iter().enumerate().map(|(index, head)| {
-            let mut sum = [0f32; 3];
-            let mut corner = head;
-            while corner != NONE {
-                let (angle, face) = angles[corner as usize];
-                for (sum, value) in sum.iter_mut().zip(face_normals[face as usize]) {
-                    *sum += value * angle;
-                }
-                corner = next[corner as usize];
-            }
-            finish(index, (head != NONE).then_some(sum))
-        }).collect();
-    }
     let mut sums = vec![[0f32; 3]; positions.len()];
     let mut used = vec![false; positions.len()];
+    if corner_verts.len() >= 1 << 16 && face_offsets[0] == 0 {
+        use rayon::prelude::*;
+        let faces = face_offsets.len() - 1;
+        let mut angles = vec![0f32; face_offsets[faces] as usize];
+        let mut rest = angles.as_mut_slice();
+        let runs: Vec<_> = (0..faces).step_by(FACE_RUN).map(|first| {
+            let last = (first + FACE_RUN).min(faces);
+            let (run, tail) = std::mem::take(&mut rest)
+                .split_at_mut((face_offsets[last] - face_offsets[first]) as usize);
+            rest = tail;
+            (first..last, run)
+        }).collect();
+        runs.into_par_iter().for_each(|(range, out)| {
+            let mut out = out.iter_mut();
+            for face in range {
+                let verts = &corner_verts[face_offsets[face] as usize..face_offsets[face + 1] as usize];
+                for_corner_angle(positions, verts, |_, angle| {
+                    *out.next().unwrap() = angle;
+                });
+            }
+        });
+        // Stream the corners once in polygon order. The sums retain the
+        // original rounding without a per-corner face index or linked list.
+        for (face, pair) in face_offsets.windows(2).enumerate() {
+            let range = pair[0] as usize..pair[1] as usize;
+            for (&vertex, &angle) in corner_verts[range.clone()].iter().zip(&angles[range]) {
+                let vertex = vertex as usize;
+                used[vertex] = true;
+                for (sum, value) in sums[vertex].iter_mut().zip(face_normals[face]) {
+                    *sum += value * angle;
+                }
+            }
+        }
+        sums.par_iter_mut().zip(used).enumerate().for_each(|(index, (sum, used))| {
+            *sum = finish(index, used.then_some(*sum));
+        });
+        return sums;
+    }
     for (face, pair) in face_offsets.windows(2).enumerate() {
         let verts = &corner_verts[pair[0] as usize..pair[1] as usize];
         for_corner_angle(positions, verts, |vertex, angle| {
@@ -1545,8 +1533,15 @@ fn lower_attributes(
             ..Default::default()
         });
     }
-    let flat_normals = (any_flat && custom_corner.is_none() && custom_face.is_none()
-        && custom_point.is_none()).then(|| faces().as_slice());
+    let needs_flat = any_flat && custom_corner.is_none() && custom_face.is_none() && custom_point.is_none();
+    let precomputed_faces = face_normals.get().map(Vec::as_slice);
+    let flat_normal = |face: usize, verts: &[i32]| {
+        if let Some(normals) = precomputed_faces {
+            normals[face]
+        } else {
+            polygon_normal(&m.positions, verts)
+        }
+    };
     let triangle_normals = |face, flat_normal, corners: [usize; 3], verts: [i32; 3]| -> Result<_> {
         Ok(if let Some(normal) = flat_normal {
             [normal; 3]
@@ -1586,12 +1581,18 @@ fn lower_attributes(
                     || (0..face_count).into_par_iter().map(|f| u8::from(is_smooth(m, f))).collect::<Vec<_>>(),
                 ),
             );
-            let normals = if corner_normals {
+            let normals = if needs_flat && !any_smooth {
+                let mut normals: Vec<[[f32; 3]; 3]> = Vec::new();
+                normals.try_reserve_exact(face_count)?;
+                triangles.par_iter().enumerate().map(|(face, verts)| [flat_normal(face, verts); 3])
+                    .collect_into_vec(&mut normals);
+                normals.into_flattened()
+            } else if corner_normals {
                 let mut normals = Vec::new();
                 normals.try_reserve_exact(3 * face_count)?;
                 normals.resize(3 * face_count, [0.; 3]);
                 normals.par_chunks_exact_mut(3).enumerate().try_for_each(|(face, dst)| -> Result<()> {
-                    let flat = flat_normals.filter(|_| tri_flags[face] == 0).map(|normals| normals[face]);
+                    let flat = (needs_flat && tri_flags[face] == 0).then(|| flat_normal(face, &triangles[face]));
                     let first = face * 3;
                     dst.copy_from_slice(&triangle_normals(face, flat, [first, first + 1, first + 2], triangles[face])?);
                     Ok(())
@@ -1634,7 +1635,7 @@ fn lower_attributes(
             let smooth = is_smooth(m, face);
             let flag = u8::from(smooth);
             let material = face_material(face);
-            let flat_normal = flat_normals.filter(|_| !smooth).map(|normals| normals[face]);
+            let flat_normal = (needs_flat && !smooth).then(|| flat_normal(face, &m.corner_verts[start..end]));
             triangulate(
                 end - start,
                 |i| m.positions[m.corner_verts[start + i] as usize],
@@ -2292,6 +2293,33 @@ mod tests {
         assert!(out.attrs.is_empty());
         assert_eq!(out.author_topology, NULL);
         assert_eq!(out.deform, NULL);
+    }
+
+    #[test]
+    fn dense_smooth_normals_keep_polygon_order_and_angle_bits() {
+        let positions = [[0., 0., 0.], [1., 0.2, 0.], [0.1, 1., 0.], [0.3, -0.4, 0.9], [1., 1., 1.]];
+        let verts = [0, 1, 2, 1, 0, 3, 2, 1, 1].repeat(8_000);
+        let offsets: Vec<_> = (0..=verts.len() as i32).step_by(3).collect();
+        let faces: Vec<_> = verts.chunks_exact(3).map(|face| polygon_normal(&positions, face)).collect();
+        let mut sums = [[0.; 3]; 4];
+        for (&normal, face) in faces.iter().zip(verts.chunks_exact(3)) {
+            for i in 0..3 {
+                let p = positions[face[i] as usize];
+                let a = normalize(sub(positions[face[(i + 2) % 3] as usize], p));
+                let b = normalize(sub(positions[face[(i + 1) % 3] as usize], p));
+                let angle = corner_angle(dot(a, b));
+                for (sum, value) in sums[face[i] as usize].iter_mut().zip(normal) {
+                    *sum += value * angle;
+                }
+            }
+        }
+        let expected: Vec<_> = sums.into_iter().chain([positions[4]]).map(|sum| {
+            let n = normalize(sum);
+            if dot(n, n) > 0. { n } else { [0., 0., 1.] }
+        }).map(|n| n.map(f32::to_bits)).collect();
+        let actual: Vec<_> = compute_vertex_normals(&positions, &verts, &offsets, &faces)
+            .into_iter().map(|n| n.map(f32::to_bits)).collect();
+        assert_eq!(actual, expected);
     }
 
     #[test]

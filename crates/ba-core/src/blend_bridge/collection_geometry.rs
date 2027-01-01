@@ -22,7 +22,7 @@ use std::{
 const OB_DUPLIVERTS: i64 = 1 << 4;
 const OB_DUPLIFACES: i64 = 1 << 9;
 const OB_DUPLICOLLECTION: i16 = 1 << 8;
-const OB_DUPLI: i16 = (1 << 4) | OB_DUPLICOLLECTION | (1 << 9) | (1 << 11);
+pub(in crate::blend_bridge) const OB_DUPLI: i16 = (1 << 4) | OB_DUPLICOLLECTION | (1 << 9) | (1 << 11);
 const OB_DUPLI_FLAG_RENDER: u8 = 1 << 1;
 
 fn prototypes(file: &Blend<'_>, objects: &[Object]) -> BTreeMap<u64, Vec<Instance>> {

@@ -1202,32 +1202,63 @@ pub(crate) struct InitialEvaluation(Arc<CachedLower>);
 #[derive(Default)]
 struct AuthoredCages(std::sync::Mutex<AuthoredCageEntries>);
 
+type CageCounts = ([usize; 4], bool);
+
+#[derive(Default)]
+struct CageProof {
+    revision: u64,
+    counts: Option<Option<CageCounts>>,
+    plain_render: Option<bool>,
+}
+
 #[derive(Default)]
 struct AuthoredCageEntries {
     meshes: HashMap<u64, (u64, Arc<ba_blend::mesh::Mesh>, usize)>,
-    counts: HashMap<u64, (u64, Option<([usize; 4], bool)>)>,
+    counts: HashMap<u64, CageProof>,
     bytes: usize,
     shapes: Option<Arc<PolygonShapes>>,
+}
+
+impl AuthoredCageEntries {
+    fn proof(&mut self, old: u64, revision: u64) -> &mut CageProof {
+        let proof = self.counts.entry(old).or_default();
+        if proof.revision != revision {
+            *proof = CageProof { revision, ..Default::default() };
+        }
+        proof
+    }
 }
 
 impl EvalCache {
     pub(crate) fn validated_cage_counts(
         &self, mesh: ba_blend::Value<'_>,
-    ) -> Option<([usize; 4], bool)> {
+    ) -> Option<CageCounts> {
         let file = mesh.file();
         let old = mesh.old();
         let revision = file.id_revision(old)?;
         let mut entries = self.2.0.lock().unwrap_or_else(|error| error.into_inner());
-        if let Some((source, counts)) = entries.counts.get(&old)
-            && *source == revision
-        {
-            return *counts;
-        }
-        #[cfg(test)]
-        EVAL_COUNTS.with(|counts| counts.borrow_mut().mesh_count_validations += 1);
-        let counts = file.validated_mesh_counts(mesh);
-        entries.counts.insert(old, (revision, counts));
-        counts
+        *entries.proof(old, revision).counts.get_or_insert_with(|| {
+            #[cfg(test)]
+            EVAL_COUNTS.with(|counts| counts.borrow_mut().mesh_count_validations += 1);
+            file.validated_mesh_counts(mesh)
+        })
+    }
+
+    fn plain_render_cages_valid(&self, file: &Blend<'_>) -> bool {
+        let mut entries = self.2.0.lock().unwrap_or_else(|error| error.into_inner());
+        file.ids("ME").all(|mesh| {
+            let Some(revision) = file.id_revision(mesh.old()) else { return false; };
+            let proof = entries.proof(mesh.old(), revision);
+            if let Some(valid) = proof.plain_render {
+                return valid;
+            }
+            let counts = file.validated_plain_mesh_counts(mesh);
+            proof.plain_render = Some(counts.is_some());
+            if let Some(counts) = counts {
+                proof.counts = Some(Some((counts, false)));
+            }
+            counts.is_some()
+        })
     }
 
     /// Fill the same revision-keyed proof cache a scalar query uses. Rejected
@@ -1240,7 +1271,9 @@ impl EvalCache {
             let entries = self.2.0.lock().unwrap_or_else(|error| error.into_inner());
             file.ids("ME").filter_map(|mesh| {
                 let revision = file.id_revision(mesh.old())?;
-                (!entries.counts.get(&mesh.old()).is_some_and(|entry| entry.0 == revision))
+                (!entries.counts.get(&mesh.old()).is_some_and(|entry| {
+                    entry.revision == revision && entry.counts.is_some()
+                }))
                     .then_some((mesh, revision))
             }).collect()
         };
@@ -1250,13 +1283,15 @@ impl EvalCache {
             (mesh.old(), (revision, file.validated_mesh_counts(mesh)))
         }).collect();
         let mut entries = self.2.0.lock().unwrap_or_else(|error| error.into_inner());
-        entries.counts.extend(proved);
+        for (mesh, (revision, counts)) in proved {
+            entries.proof(mesh, revision).counts = Some(counts);
+        }
         read(&|mesh| {
-            let (revision, proof) = entries.counts.get(&mesh)?;
-            if *revision != file.id_revision(mesh)? {
+            let proof = entries.counts.get(&mesh)?;
+            if proof.revision != file.id_revision(mesh)? {
                 return None;
             }
-            proof.map(|(counts, _)| counts)
+            proof.counts.flatten().map(|(counts, _)| counts)
         })
     }
 }
@@ -4076,7 +4111,7 @@ fn modifier_targets(blend: &Blend<'_>, object: &ba_blend::scene::Object) -> Vec<
         if let Some(target) = modifier.target {
             targets.push(target);
         }
-        let Some(raw) = blend.get(modifier.old) else {
+        let Some(raw) = modifier.value(blend) else {
             continue;
         };
         for field in FIELDS {
@@ -5465,6 +5500,74 @@ pub(crate) fn lower_for_export(
         Some((objects, &mut weights)), None, None,
     )?;
     Ok((lowered.scene, weights, lowered.warnings))
+}
+
+/// Validate the geometry part of a frame seek without constructing triangles
+/// or derived normals. Unknown stacks, fan/shape topology, instancing and
+/// geometry consumers still use the ordinary lowering and its diagnostics.
+pub(crate) fn validate_frame_skin_geometry(
+    blend: &Blend<'_>, path: &Path, revision: u64, cache: &EvalCache,
+) -> bool {
+    if ["LI", "VO", "VF", "SO", "CF", "MC", "PA"].iter().any(|code| blend.ids(code).next().is_some())
+        || rigid::has_world(source_scene(blend))
+        || blend.ids("OB").any(|object| {
+            !matches!(object.int("type"), 0 | 1 | 10 | 11 | 25)
+                || object.ptr("constraints.first") != 0
+                || object.ptr("instance_collection") != 0
+                || object.int("transflag") as i16 & eval::nonmesh::collection_geometry::OB_DUPLI != 0
+                || object.ptr("particlesystem.first") != 0
+                || object.int("partype") & 15 != 0
+                || object.follow("pose").is_some_and(|pose|
+                    pose.list("chanbase").any(|channel| channel.ptr("constraints.first") != 0))
+        })
+    {
+        return false;
+    }
+    let mut skins = Vec::new();
+    for object in blend.objects_with_modifiers() {
+        let mut modifiers = object.list("modifiers");
+        let Some(modifier) = modifiers.next() else { return false };
+        let Some(mesh) = object.follow("data").filter(|mesh| mesh.ty() == "Mesh") else { return false };
+        if object.int("type") != 1 || modifiers.next().is_some() || modifier.ty() != "ArmatureModifierData"
+            || modifier.int("modifier.mode") & ((1 << 31) | 3) != 3
+            || !modifier.follow("object").is_some_and(|arm| arm.int("type") == 25)
+            || object.int("visibility_flag") & 5 == 5 || object.int("restrictflag") & 5 == 5
+        {
+            return false;
+        }
+        let count = |modern, legacy| mesh.field(modern).or_else(|| mesh.field(legacy)).map(|v| v.int(""));
+        let (Some(vertices), Some(faces), Some(corners)) = (
+            count("verts_num", "totvert"),
+            count("faces_num", "totpoly"),
+            count("corners_num", "totloop"),
+        ) else { return false };
+        // With valid offsets and exactly three corners per face, the skin
+        // cannot affect ear clipping. It only replaces point coordinates.
+        if vertices <= 0 || faces <= 0 || faces.checked_mul(3) != Some(corners) {
+            return false;
+        }
+        skins.push((object.old(), vertices as usize));
+    }
+    if skins.is_empty() || !cache.plain_render_cages_valid(blend) {
+        return false;
+    }
+    let mut objects: Vec<_> = blend.objects().collect();
+    let (frame, subframe) = scene_frame(blend);
+    let frame = frame as f32 + subframe;
+    let mut warnings = Vec::new();
+    let actions = cache.actions(blend);
+    animation::sample_with_actions(
+        blend, &mut objects, frame, &mut warnings, Some((actions.actions.as_slice(), actions.stacks.as_ref())),
+    );
+    if !warnings.is_empty() {
+        return false;
+    }
+    let dir = path.parent().filter(|path| !path.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let sample = rigs::evaluate_with_programs(blend, dir, path.file_stem(), &objects, frame, Some((revision, &cache.3)));
+    sample.cache_warnings.is_empty() && skins.iter().all(|(old, vertices)| {
+        sample.skins.get(old).is_some_and(|points| points.len() == *vertices
+            && points.iter().flatten().copied().all(ba_blend::mesh::safe_local_position))
+    })
 }
 
 #[allow(clippy::too_many_arguments)]

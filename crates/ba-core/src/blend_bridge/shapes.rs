@@ -138,6 +138,48 @@ impl PreparedShapes {
     }
 }
 
+/// Relative, unmasked keys with finite blend arithmetic cannot introduce
+/// deformation diagnostics on a cage with validated topology.
+pub(crate) fn count_preserving(mesh: ba_blend::Value<'_>, vertices: usize) -> bool {
+    let Some(key) = mesh.follow("key").filter(|key| key.ty() == "Key") else { return false; };
+    let Ok(Some(keys)) = ba_blend::shape::shape_key_metadata(mesh) else { return false };
+    if !keys.relative || keys.blocks.is_empty() || key.int("elemsize") != 12
+        || keys.blocks.iter().enumerate().any(|(index, block)| index != keys.basis
+            && (block.relative >= keys.blocks.len() || !block.vertex_group.is_empty()))
+    {
+        return false;
+    }
+    let mut bound = 0.0f32;
+    let Some(bytes) = vertices.checked_mul(12) else { return false };
+    for block in key.list("block") {
+        if usize::try_from(block.int("totelem")) != Ok(vertices) {
+            return false;
+        }
+        if bytes == 0 {
+            continue;
+        }
+        let Some(data) = block.data("data").and_then(|data| data.get(..bytes)) else { return false };
+        for word in data.as_chunks::<4>().0 {
+            let value = f32::from_le_bytes(*word).abs();
+            if !value.is_finite() {
+                return false;
+            }
+            bound = bound.max(value);
+        }
+    }
+    let (frame, subframe) = super::scene_frame(mesh.file());
+    let frame = frame as f32 + subframe;
+    if !frame.is_finite() { return false; }
+    let mut warnings = Vec::new();
+    let Ok(coefficients) = coefficients(mesh.file(), key, &keys, frame, &mut warnings) else { return false };
+    if !warnings.is_empty() { return false; }
+    let delta_bound = 2.0 * bound;
+    delta_bound.is_finite() && coefficients.into_iter().try_fold(bound, |sum, coefficient| {
+        let sum = sum + delta_bound * coefficient.abs();
+        sum.is_finite().then_some(sum)
+    }).is_some()
+}
+
 pub(super) fn mesh_keys(blend: &Blend<'_>, mesh: &Mesh) -> Result<Option<ba_blend::shape::ShapeKeys>> {
     let Some(value) = blend.get(mesh.old).filter(|v| v.ty() == "Mesh") else {
         return Ok(None);
