@@ -457,7 +457,10 @@ fn p_bb_26_03_flapping_worker_kill_resume_churn_mid_sequence() {
     set_node_cycles_delay(&cluster.workers[0].sb, 0.5);
     set_node_cycles_delay(&cluster.workers[1].sb, 1.0);
 
-    let frames: Vec<i32> = (0..14).collect();
+    // Use the fixture's full animated span so the surviving lane cannot drain
+    // the short queue during the two cold restarts.
+    let frames: Vec<i32> = (0..=24).collect();
+    let total = frames.len() as u64;
     let out_dir = cluster.home.sb.path("churn-out");
     let job_id = submit_bg_sequence(
         &cluster.home.sb,
@@ -516,7 +519,7 @@ fn p_bb_26_03_flapping_worker_kill_resume_churn_mid_sequence() {
     set_node_cycles_delay(&cluster.workers[0].sb, 0.0);
     set_node_cycles_delay(&cluster.workers[1].sb, 0.0);
 
-    let job = wait_job_complete(&cluster.home, &job_id, 14, Duration::from_secs(90), prop);
+    let job = wait_job_complete(&cluster.home, &job_id, total, Duration::from_secs(90), prop);
     assert!(
         job["retries"].as_u64().unwrap_or(0) > 0,
         "{prop}: killed mid-render leases must be retried: {job}"
@@ -534,7 +537,7 @@ fn p_bb_26_03_flapping_worker_kill_resume_churn_mid_sequence() {
         lane_verified(&job, &wid1) > 0,
         "{prop}: W1 verified no frames: {job}"
     );
-    assert_partition(&job, 14, prop);
+    assert_partition(&job, total, prop);
     assert_png_set(&out_dir, &frames, 128, 128, prop);
     let (_local, oracle_dir) =
         render_local_oracle(prop, "t26-03-churn-local", &frames, 128, 128, 3);

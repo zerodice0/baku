@@ -138,7 +138,7 @@ impl LibraryRead {
         match self {
             Self::Bytes(hash) => Some(*hash),
             Self::File(before) => {
-                if !before.matches(std::fs::symlink_metadata(path)) {
+                if !before.matches(std::fs::metadata(path)) {
                     return None;
                 }
                 let mut file = File::open(path).ok()?;
@@ -147,7 +147,7 @@ impl LibraryRead {
                 }
                 let mut hasher = blake3::Hasher::new();
                 hasher.update_reader(&mut file).ok()?;
-                (before.matches(file.metadata()) && before.matches(std::fs::symlink_metadata(path)))
+                (before.matches(file.metadata()) && before.matches(std::fs::metadata(path)))
                     .then(|| hasher.finalize())
             }
         }
@@ -155,11 +155,15 @@ impl LibraryRead {
 
     pub fn is_current(&self, path: &Path) -> bool {
         match self {
-            Self::File(before) => before.matches(std::fs::symlink_metadata(path)),
-            Self::Bytes(hash) => std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file())
-                && File::open(path).is_ok_and(|file| {
+            Self::File(before) => before.matches(std::fs::metadata(path)),
+            Self::Bytes(hash) => std::fs::metadata(path).is_ok_and(|meta| meta.is_file())
+                && File::open(path).is_ok_and(|mut file| {
+                    let Ok(before) = file.metadata().and_then(LibraryFileStamp::capture) else {
+                        return false;
+                    };
                     let mut hasher = blake3::Hasher::new();
-                    hasher.update_reader(file).is_ok() && *hash == hasher.finalize()
+                    hasher.update_reader(&mut file).is_ok() && *hash == hasher.finalize()
+                        && before.matches(file.metadata()) && before.matches(std::fs::metadata(path))
                 }),
         }
     }

@@ -10017,6 +10017,20 @@ fn dispatch(
     let author =
         !ctx.state.render_replica && !(matches!(op, Operation::Sheet) && !p["images"].is_null());
     let source = if author {
+        #[cfg(feature = "farm")]
+        {
+            let worker = p["worker"].as_str();
+            let farm_candidate = !worker.is_some_and(ba_protocol::farm::is_home) && match op {
+                Operation::Frame => worker.is_some() || p["farm"] == true || crate::render_plan::skip_home(),
+                Operation::Sequence => worker.is_some() || ctx.config.farm || crate::render_plan::skip_home(),
+                Operation::Sheet => ctx.config.farm,
+                _ => false,
+            };
+            if farm_candidate {
+                ctx.state.inputs.refresh(ctx.engine)?;
+                farm::check_input_scope(&ctx.state.inputs)?;
+            }
+        }
         ctx.state.inputs.refresh_libraries(ctx.engine)?;
         let source = super::source::Render::before(ctx, p, |eng| source_frames(eng, p, op))?;
         if source.is_none() {

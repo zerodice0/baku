@@ -1434,6 +1434,15 @@ priv fn home_peer_index(st: BrokerState, peer: Hash32) -> Option<u64> {
     .None
 }
 
+priv fn home_duplicate_handshake(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, peer: Hash32) -> bool needs { std.sys.Clock } {
+    h.with_mutex { st =>
+        let .Some(pi) = home_peer_index(st, peer) else { return false }
+        // Sample under the peer lock: accepting a connection can race a newer
+        // last_seen_ms from another conversation.
+        st.peers[pi].state == .Warming && home_now_ms() - st.peers[pi].last_seen_ms < HELLO_MS
+    }
+}
+
 priv fn home_peer_live_auth(st: BrokerState, peer: Hash32, now_ms: u64) -> bool needs { std.sys.Clock } {
     if trust_admitted(st.trust, peer) {
         return true
@@ -4694,19 +4703,7 @@ pub fn home_serve(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, mut s: H
             home_conn_close(conn, 1u32, "busy")
             continue
         }
-        let dup_handshake = h.with_mutex { st =>
-            let dup = false
-            match home_peer_index(st, peer) {
-                .Some(pi) => {
-                    if st.peers[pi].state == .Warming && now - st.peers[pi].last_seen_ms < HELLO_MS {
-                        dup = true
-                    }
-                },
-                .None => {},
-            }
-            dup
-        }
-        if dup_handshake {
+        if home_duplicate_handshake(h, peer) {
             home_conn_close(conn, 1u32, "handshake")
             continue
         }
@@ -4980,23 +4977,9 @@ pub fn home_serve_full(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, mut
             home_conn_close(conn, 1u32, "busy")
             continue
         }
-        if is_render || is_mesh {
-            let dup_handshake = h.with_mutex { st =>
-                let dup = false
-                match home_peer_index(st, peer) {
-                    .Some(pi) => {
-                        if st.peers[pi].state == .Warming && now - st.peers[pi].last_seen_ms < HELLO_MS {
-                            dup = true
-                        }
-                    },
-                    .None => {},
-                }
-                dup
-            }
-            if dup_handshake {
-                home_conn_close(conn, 1u32, "handshake")
-                continue
-            }
+        if (is_render || is_mesh) && home_duplicate_handshake(h, peer) {
+            home_conn_close(conn, 1u32, "handshake")
+            continue
         }
         if is_cas || is_watch {
             if !home_alpn_allowed(h, peer) {

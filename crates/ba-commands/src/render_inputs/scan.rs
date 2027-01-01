@@ -733,6 +733,30 @@ mod tests {
         assert!(inputs.has_cache());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn loaded_image_link_cannot_be_retargeted_without_reloading() {
+        let dir = tempfile::tempdir().unwrap();
+        let image = dir.path().join("image.png");
+        let original = dir.path().join("original.png");
+        let replacement = dir.path().join("replacement.png");
+        std::fs::write(&original, b"image").unwrap();
+        std::fs::hard_link(&original, &replacement).unwrap();
+        std::os::unix::fs::symlink(&original, &image).unwrap();
+
+        let mut inputs = Inputs::default();
+        inputs.loaded(&image);
+        inputs.verify().unwrap();
+
+        std::fs::remove_file(&image).unwrap();
+        std::os::unix::fs::symlink(&replacement, &image).unwrap();
+        let refused = inputs.verify().unwrap_err();
+        assert!(refused.message.contains("changed content, identity or modification time"), "{refused:?}");
+
+        inputs.loaded(&image);
+        inputs.verify().unwrap();
+    }
+
     #[test]
     fn library_owners_rejects_cycles() {
         let err = library_owners(1i64, |id| match id {

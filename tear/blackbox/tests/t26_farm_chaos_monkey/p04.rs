@@ -28,7 +28,7 @@ pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
     let mat = s.material("Mat", baku.pbr(0.8, 0.25, 0.2, 0.1, 0.4))?
     let b = s.box("Cube", 1.2, 1.2, 1.2)?.at(0.0, 0.0, 0.6)?.mat(mat)?
     let _ = b.key_loc(0u32, -0.8, 0.0, 0.6)?
-    let _ = b.key_loc(11u32, 0.8, 0.0, 0.6)?
+    let _ = b.key_loc(23u32, 0.8, 0.0, 0.6)?
     let _ = s.light(baku.point(500.0, 0.1).at(2.0, -2.0, 3.0))?
     s.shot(baku.Shot {
         frame: 0u32,
@@ -485,9 +485,11 @@ fn p_bb_26_04_all_workers_sigkill_within_grace_survives_on_resume() {
         set_node_cycles_delay(&cluster.workers[1].sb, worker_d);
     };
 
-    // (a) Unpinned hybrid sequence across home + both workers.
+    // (a) Unpinned hybrid sequence across home + both workers. Leave work for
+    // both lanes while hashing the first commits and delivering both SIGKILLs.
     set_delays(1.5, 0.6);
-    let frames: Vec<i32> = (0..8).collect();
+    let frames: Vec<i32> = (0..24).collect();
+    let total = frames.len() as u64;
     let out_dir = home.sb.path("grace-hybrid-out");
     let job_id = submit_bg_sequence(&home.sb, "film", sequence_payload(&out_dir, &frames, None), prop);
     let home_pids = verified_broker_pids(home, "--farm-home");
@@ -506,7 +508,8 @@ fn p_bb_26_04_all_workers_sigkill_within_grace_survives_on_resume() {
             let rendering =
                 job["stage"] == json!("render") && job["verified"].as_u64().unwrap_or(0) >= 1;
             let files = committed_png_frames(&out_dir);
-            (leased0 && leased1 && rendering && (1..=7).contains(&files.len())).then_some(files)
+            (leased0 && leased1 && rendering && !files.is_empty() && files.len() < frames.len())
+                .then_some(files)
         },
     )
     .unwrap_or_else(|e| {
@@ -556,7 +559,7 @@ fn p_bb_26_04_all_workers_sigkill_within_grace_survives_on_resume() {
     );
     assert_eq!(
         done["result"]["frames_rendered"].as_u64(),
-        Some(8),
+        Some(total),
         "{prop}: {done}"
     );
     let job = wait_farm_job(
@@ -570,8 +573,8 @@ fn p_bb_26_04_all_workers_sigkill_within_grace_survives_on_resume() {
                 && j["verified"] == j["total"]
         },
     );
-    assert_eq!(job["total"].as_u64(), Some(8), "{prop}: {job}");
-    assert_eq!(job["verified"].as_u64(), Some(8), "{prop}: {job}");
+    assert_eq!(job["total"].as_u64(), Some(total), "{prop}: {job}");
+    assert_eq!(job["verified"].as_u64(), Some(total), "{prop}: {job}");
     let final_hashes = assert_final_frames(&out_dir, &frames, prop);
     for (&frame, old) in &committed_hashes {
         assert_eq!(

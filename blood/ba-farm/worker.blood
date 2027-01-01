@@ -3454,7 +3454,7 @@ priv fn worker_accept_conn(conn: u64, cache: view std.sync.Shared<std.sync.Mutex
     }
 }
 
-priv fn worker_render_pump(mut link: WorkerLink, mut w: WorkerState, cache: view std.sync.Shared<std.sync.Mutex<CasState>>, mut ss: WorkerSession, ep: u64, runtime_root: str, run: Id16, stop: view std.sync.Shared<std.sync.Atomic<bool>>, child_stopped: bool) -> u8 needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Random, FarmTransport, ba_bridge.Bridge } {
+priv fn worker_render_pump(mut link: WorkerLink, mut w: WorkerState, cache: view std.sync.Shared<std.sync.Mutex<CasState>>, mut ss: WorkerSession, ep: u64, runtime_root: str, run: Option<Id16>, stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> u8 needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Random, FarmTransport, ba_bridge.Bridge } {
     if worker_conn_revoked(link.conn) {
         return 1u8
     }
@@ -3464,7 +3464,6 @@ priv fn worker_render_pump(mut link: WorkerLink, mut w: WorkerState, cache: view
     if stop_is_set(stop) {
         return 1u8
     }
-    let _ = child_stopped
     worker_accept_poll(ep, cache, w.cloud_home, trust_id(w.trust), worker_pinned_home_id(w), mut ss, stop, runtime_root.clone())
     let now = worker_now_ms()
     if now > link.last_recv_ms + 9000u64 {
@@ -3517,7 +3516,7 @@ priv fn worker_render_pump(mut link: WorkerLink, mut w: WorkerState, cache: view
         return 0u8
     }
     if m.tag == 25u8 {
-        if m.run == run {
+        if run is .Some(active) && m.run == active {
             return 1u8
         }
         return 0u8
@@ -3702,7 +3701,7 @@ pub fn worker_leases(mut link: WorkerLink, mut w: WorkerState, cache: view std.s
             let sg: u64 = if work.slice_gen > 0u64 { work.slice_gen } else { ss.slice_gen }
             let t0 = worker_now_ms()
             let rr: Result<Vec<u8>, FarmError> = try {
-                let bytes = launch_pool_render(mut pool, work.scene_path.clone(), work.recipe, unit, slice_opt, sg, stop, { stopped => worker_render_pump(mut link, mut w, cache, mut ss, w.ep, root.clone(), work.run, stop, stopped) })?
+                let bytes = launch_pool_render(mut pool, work.scene_path.clone(), work.recipe, unit, slice_opt, sg, stop, { _ => worker_render_pump(mut link, mut w, cache, mut ss, w.ep, root.clone(), .Some(work.run), stop) })?
                 .Ok(bytes)
             } catch {
                 FarmError { kind, message, where_at, fix } => .Err(FarmError { kind: kind, message: message, where_at: where_at, fix: fix })
@@ -4759,8 +4758,9 @@ pub fn worker_pull(mut w: WorkerState, cache: view std.sync.Shared<std.sync.Mute
                 w.reason = ""
                 w.leased = 0u32
             }
+            // A cold renderer probe can outlast the control connection's idle deadline.
             let wr: Result<(), FarmError> = try {
-                launch_pool_warmup(mut pool, stop)?
+                launch_pool_warmup(mut pool, stop, { _ => worker_render_pump(mut link, mut w, cache, mut mut2, w.ep, root.clone(), .None, stop) })?
                 .Ok(())
             } catch {
                 FarmError { kind, message, where_at, fix } => .Err(FarmError { kind: kind, message: message, where_at: where_at, fix: fix })
@@ -4769,6 +4769,9 @@ pub fn worker_pull(mut w: WorkerState, cache: view std.sync.Shared<std.sync.Mute
                 let .Err(er) = wr else { fail farm_err(.Other, "warmup failed") }
                 ipc_log("worker warmup failed: ${er.message} (${er.where_at})")
                 let rc = worker_reason_from_message(er.message.clone())
+                if er.kind == .Closed || (er.kind == .Cancelled && rc != Reason.code(.LocalPriority)) {
+                    fail er
+                }
                 if rc == Reason.code(.LocalPriority) {
                     w.state = "yielded"
                     w.reason = "local_priority"

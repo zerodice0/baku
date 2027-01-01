@@ -71,18 +71,30 @@ enum State {
 
 #[derive(Debug, PartialEq, Eq, Clone)]
 struct Frame {
+    target: Option<PathBuf>,
     identity: (u64, u64, u64),
     stamp: file_rollback::Stamp,
 }
 
 impl Frame {
     fn read(path: &Path) -> Option<Self> {
-        // Both checks reject symbolic links. Identity also catches a
-        // replacement that preserves bytes and modification time.
-        let identity = file_rollback::file_identity(path)?;
-        let stamp = file_rollback::stamp(path).ok()?;
-        (matches!(stamp, file_rollback::Stamp::File { .. }) && file_rollback::file_identity(path)? == identity)
-            .then_some(Self { identity, stamp })
+        // Keep the authored name as the inventory key. A link's receipt belongs
+        // to the canonical target actually read, not to the link's own metadata.
+        let (target, identity) = if let Some(identity) = file_rollback::file_identity(path) {
+            (None, identity)
+        } else if std::fs::symlink_metadata(path).ok()?.is_symlink() {
+            let target = path.canonicalize().ok()?;
+            let identity = file_rollback::file_identity(&target)?;
+            (Some(target), identity)
+        } else {
+            return None;
+        };
+        let source = target.as_deref().unwrap_or(path);
+        let stamp = file_rollback::stamp(source).ok()?;
+        (matches!(stamp, file_rollback::Stamp::File { .. })
+            && file_rollback::file_identity(source)? == identity
+            && target.as_ref().is_none_or(|target| path.canonicalize().ok().as_ref() == Some(target)))
+            .then_some(Self { target, identity, stamp })
     }
 }
 
@@ -230,7 +242,9 @@ fn script_write_affects(path: &Path, allow_created: bool) -> bool {
 fn load(path: &Path) -> State {
     match std::fs::symlink_metadata(path) {
         Ok(meta) if meta.is_dir() => dir_stamp(path),
-        Ok(meta) if meta.is_file() => Frame::read(path).map_or(State::Unverified, State::Loaded),
+        Ok(meta) if meta.is_file() || meta.is_symlink() => {
+            Frame::read(path).map_or(State::Unverified, State::Loaded)
+        }
         Ok(_) => State::Unverified,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => State::Absent,
         Err(_) => State::Unverified,
@@ -304,7 +318,7 @@ impl Inputs {
     pub(crate) fn restamp_restored(&mut self, path: &Path) {
         let path = self.resolve_loaded(path);
         let Some(now) = Frame::read(&path) else { return };
-        let same = |before: &Frame| before.stamp.same(&now.stamp);
+        let same = |before: &Frame| before.target == now.target && before.stamp.same(&now.stamp);
         for sequence in self.sequences.values_mut() {
             if sequence.frames.get(&path).and_then(Option::as_ref).is_some_and(same) {
                 std::sync::Arc::make_mut(&mut sequence.frames).insert(path.clone(), Some(now.clone()));
@@ -344,7 +358,7 @@ impl Inputs {
         }
         for (path, state) in &self.files {
             let reason = match state {
-                State::Loaded(before) => match std::fs::symlink_metadata(path) {
+                State::Loaded(before) => match std::fs::metadata(path) {
                     Ok(meta) if meta.is_file() => {
                         if let file_rollback::Stamp::File { size, .. } = before.stamp
                             && meta.len() != size

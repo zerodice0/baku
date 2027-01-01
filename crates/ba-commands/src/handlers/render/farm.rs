@@ -3081,6 +3081,18 @@ pub(crate) fn run_sheet(
 // Publishing
 // --------------------------------------------------------------------------- //
 
+/// Refuse a protected path before comparing any recorded input contents.
+pub(super) fn check_input_scope(inputs: &crate::render_inputs::Inputs) -> Result<(), CommandError> {
+    for path in inputs.paths() {
+        if let Err(err) = crate::render_export::check_home_path(path)
+            && err.reason == crate::render_export::ASSET_OUTSIDE_ROOT
+        {
+            return Err(worker_error(json!({"reason": err.reason, "detail": err.local_detail()})));
+        }
+    }
+    Ok(())
+}
+
 /// Both products need live override rules, even when rendering on a warm
 /// replica. CPU Cycles bypasses the replica's author-side input checks.
 pub(crate) fn prepare_export(ctx: &CommandContext<'_>) -> Result<(), CommandError> {
@@ -3091,6 +3103,7 @@ pub(crate) fn prepare_export(ctx: &CommandContext<'_>) -> Result<(), CommandErro
     {
         let mut inputs = ctx.state.inputs.clone();
         inputs.refresh(ctx.engine)?;
+        check_input_scope(&inputs)?;
         inputs.verify_render()?;
     }
     Ok(())

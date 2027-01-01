@@ -441,11 +441,7 @@ fn check_dangling_or_ancestor_denied(raw_path: &Path) -> Option<PathBuf> {
 ///
 /// Calls `fs::canonicalize(raw_path)` directly (BEFORE lexical `..` collapsing)
 /// so POSIX/Blender symlink-before-`..` semantics match 100%.
-///
-/// When `require_file` is `true`, verifies the canonical target is a non-empty
-/// regular file (rejecting directories, FIFOs, sockets and device nodes).
-/// When `require_file` is `false`, verifies the canonical target is a directory.
-pub fn check_home_asset(raw_path: &Path, require_file: bool) -> Result<PathBuf, ExportError> {
+pub(crate) fn check_home_path(raw_path: &Path) -> Result<PathBuf, ExportError> {
     if !raw_path.is_absolute() {
         return Err(ExportError::denied(raw_path));
     }
@@ -462,22 +458,6 @@ pub fn check_home_asset(raw_path: &Path, require_file: bool) -> Result<PathBuf, 
                 } else {
                     ExportError::denied(canonical)
                 });
-            }
-            let meta = fs::metadata(&canonical).map_err(|e| {
-                ExportError::missing_path(format!("cannot inspect file: {e}"), lexical.clone())
-            })?;
-            if require_file {
-                if !meta.is_file() {
-                    return Err(ExportError::denied(lexical));
-                }
-                if meta.len() == 0 {
-                    return Err(ExportError::missing_path("file is empty", lexical.clone()));
-                }
-            } else if !meta.is_dir() {
-                return Err(ExportError::missing_path(
-                    "target is not a directory",
-                    lexical.clone(),
-                ));
             }
             Ok(canonical)
         }
@@ -496,6 +476,25 @@ pub fn check_home_asset(raw_path: &Path, require_file: bool) -> Result<PathBuf, 
             Err(ExportError::missing_path(cause, lexical))
         }
     }
+}
+
+/// Validate Home's path policy and require a usable file or directory.
+pub fn check_home_asset(raw_path: &Path, require_file: bool) -> Result<PathBuf, ExportError> {
+    let canonical = check_home_path(raw_path)?;
+    let lexical = || normalize_lexical(raw_path);
+    let meta = fs::metadata(&canonical)
+        .map_err(|e| ExportError::missing_path(format!("cannot inspect file: {e}"), lexical()))?;
+    if require_file {
+        if !meta.is_file() {
+            return Err(ExportError::denied(lexical()));
+        }
+        if meta.len() == 0 {
+            return Err(ExportError::missing_path("file is empty", lexical()));
+        }
+    } else if !meta.is_dir() {
+        return Err(ExportError::missing_path("target is not a directory", lexical()));
+    }
+    Ok(canonical)
 }
 
 /// Query the kernel's actual resolved path for an already-opened file descriptor

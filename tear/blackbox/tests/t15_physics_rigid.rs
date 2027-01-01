@@ -1047,7 +1047,8 @@ fn expect_cpu_rigid(
     assert_eq!(result["frame_start"], start, "{prop}");
     assert_eq!(result["frame_end"], end, "{prop}");
     assert_eq!(result["frame_step"], step, "{prop}");
-    assert_eq!(result["total_frames"], frames, "{prop}");
+    // A point cache always holds every frame from 1; keyframes follow the requested range.
+    assert_eq!(result["total_frames"], if keyed.is_empty() { end } else { frames }, "{prop}");
     if keyed.is_empty() {
         for field in ["keyed", "keys_inserted", "keyed_frames"] {
             assert!(result.get(field).is_none(), "{prop}: cache bake returned {field}");

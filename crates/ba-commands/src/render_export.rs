@@ -21,6 +21,7 @@ mod policy;
 pub use linked::resolve as resolve_linked;
 pub(crate) use linked::{native_relative_slot, project_root, relative_blender_path};
 pub use policy::{ExportError, check_home_asset, is_denied_path, sanitize_portable_filename};
+pub(crate) use policy::check_home_path;
 
 /// Biggest exact copy the broker accepts. A larger scene keeps the ordinary
 /// local path; it is never truncated or split.

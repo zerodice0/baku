@@ -2059,7 +2059,7 @@ pub fn launch_pool_retire(mut p: LaunchPool) -> () needs { FarmOs, std.sys.Fs } 
     p.running = false
 }
 
-pub fn launch_pool_warmup(mut p: LaunchPool, stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> () needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Poll, ba_bridge.Bridge } fails { FarmError } {
+pub fn launch_pool_warmup(mut p: LaunchPool, stop: view std.sync.Shared<std.sync.Atomic<bool>>, pump: bool -> u8) -> () needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Poll, ba_bridge.Bridge } fails { FarmError } {
     p.diagnostic = ""
     if p.ready {
         if p.device != .Cpu && p.device != .Metal {
@@ -2074,11 +2074,11 @@ pub fn launch_pool_warmup(mut p: LaunchPool, stop: view std.sync.Shared<std.sync
     let task = launch_task_probe(p.device)
     p.running = true
     let result = try {
-        launch_pool_render_inner(mut p, .None, task, .None, 0u64, stop, { _ => 0u8 })?
+        launch_pool_render_inner(mut p, .None, task, .None, 0u64, stop, pump)?
     } catch {
         FarmError { kind, message, where_at, fix } => {
             p.running = false
-            if kind == .Cancelled && std.text.starts_with(message, "local_priority:") {
+            if kind == .Cancelled || kind == .Closed {
                 fail FarmError { kind: kind, message: message, where_at: where_at, fix: fix }
             }
             if kind == .DiskFull {
