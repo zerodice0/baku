@@ -1469,7 +1469,6 @@ fn edit_kernel_with_ids(
             op["thickness"]=json!(super::number(k,"thickness",0.,0.,1e12)?);
             op["depth"]=json!(super::number(k,"depth",0.,-1e12,1e12)?);
             op["individual"] = json!(boolean(k, "use_individual", false)?);
-            op["edit_inset"]=json!(true);
             name
         }
         "subdivide" => {

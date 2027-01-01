@@ -164,7 +164,7 @@ mod native {
             let ops = [
                 json!({"op":"subdivide","cuts":1+i%3}),
                 json!({"op":"extrude","selection":{"faces":[1]},"offset":[0,0,rng.unit()+0.1]}),
-                json!({"op":"bevel","segments":1+i%3,"affect":if i%2==0{"VERTICES"}else{"EDGES"}}),
+                json!({"op":"bevel","offset":0.05,"segments":1+i%3,"affect":if i%2==0{"VERTICES"}else{"EDGES"}}),
                 json!({"op":"smooth","factor":0.1+rng.unit()*0.3}),
                 json!({"op":"triangulate"}),
                 json!({"op":"recalc_normals"}),
@@ -194,8 +194,9 @@ mod native {
                     "triangulate" => assert!(mesh.faces.iter().all(|f| f.corners.len() == 3)),
                     "set_smooth_shading" => assert!(mesh.faces.iter().all(|f| f.smooth)),
                     "recalc_normals" | "merge_by_distance" => assert_eq!(mesh.faces, base.faces),
-                    "subdivide" | "extrude" | "bevel" | "inset" => {
-                        assert!(mesh.faces.len() > base.faces.len())
+                    "extrude" => assert_eq!(mesh.faces.len(), base.faces.len() + n),
+                    "subdivide" | "bevel" | "inset" => {
+                        assert!(mesh.faces.len() > base.faces.len(), "{name} on {n}-sided prism")
                     }
                     _ => assert_ne!(mesh.positions, base.positions),
                 }
@@ -327,6 +328,53 @@ mod native {
                 let normal = (b - a).cross(c - a).normalize();
                 assert!(out.positions.iter().all(|p| (*p - a).dot(normal) < 1e-5));
             }
+        }
+    }
+
+    #[test]
+    fn weld_targets_follow_blender_search_order_and_keep_vertices() {
+        let cloud = |positions: Vec<Vec3>| Mesh {
+            positions,
+            ..Mesh::default()
+        };
+        let pair = cloud(vec![Vec3::ZERO, Vec3::Z * 0.125]);
+        for (order, survivor) in [([0, 1], 1), ([1, 0], 0)] {
+            let mut mesh = pair.clone();
+            mesh.stock_operator(
+                "remove_doubles",
+                &json!({"distance":0.2}),
+                [Some(&order), None, None],
+            ).unwrap();
+            assert_eq!(mesh.positions, [pair.positions[survivor]]);
+        }
+
+        let chain = cloud((0..4).map(|i| Vec3::X * (i as f32 * 0.125)).collect());
+        let weld = |op| chain.apply(&[op]).unwrap().positions;
+        assert_eq!(
+            weld(json!({"op":"merge_by_distance","distance":0.2})),
+            [Vec3::X * 0.125, Vec3::X * 0.375]
+        );
+        assert_eq!(
+            weld(json!({"op":"merge_by_distance","distance":0.2,"use_unselected":true,
+                        "selection":{"verts":[0,3]}})),
+            [Vec3::X * 0.125, Vec3::X * 0.25]
+        );
+        assert_eq!(
+            weld(json!({"op":"merge_by_distance","distance":0.2,"use_unselected":true,
+                        "selection":{"verts":[0,3]},"use_centroid":true})),
+            [Vec3::X * 0.0625, Vec3::X * 0.3125]
+        );
+        for (middle, expected) in [
+            (0.125, [0.0625, 0.25, 0.375]),
+            (0.1875, [0., 0.21875, 0.375]),
+        ] {
+            let mesh = cloud([0., middle, 0.25, 0.375].map(|x| Vec3::X * x).into());
+            assert_eq!(
+                mesh.apply(&[json!({"op":"merge_by_distance","distance":0.2,
+                    "use_unselected":true,"selection":{"verts":[1]},"use_centroid":true})])
+                    .unwrap().positions,
+                expected.map(|x| Vec3::X * x)
+            );
         }
     }
 

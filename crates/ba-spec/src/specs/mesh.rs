@@ -254,7 +254,7 @@ fn op_table() -> Vec<Value> {
             "bevel",
             "Bevel selected edges or vertices, replacing sharp corners with rounded strips.",
             json!({
-                "offset": {"type": "number", "minimum": 0.0, "default": 0.05, "description": "Bevel width in metres."},
+                "offset": {"type": "number", "minimum": 0.0, "default": 0.0, "description": "Bevel width in metres. A zero width leaves the mesh unchanged."},
                 "segments": {"type": "integer", "minimum": 1, "maximum": 32, "default": 2, "description": "Bevel segments; more segments give a rounder result."},
                 "affect": {"type": "string", "enum": ["EDGES", "VERTICES"], "default": "EDGES", "description": "Bevel edges or vertices."},
                 "profile": {"type": "number", "minimum": 0.0, "maximum": 1.0, "default": 0.5, "description": "Bevel profile, concave to convex. The Blender bmesh.ops.bevel binding instead defaults to 0."},

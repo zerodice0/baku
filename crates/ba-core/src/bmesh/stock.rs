@@ -172,7 +172,21 @@ impl Mesh {
                 if flag(op, "use_connected", false) {
                     self.weld_connected(indices[0], distance)?;
                 } else {
-                    let verts = verts()?;
+                    let verts: Vec<_> = if let Some(ids) = indices[0] {
+                        let mut seen = FxHashSet::default();
+                        let n = self.positions.len();
+                        let mut verts = Vec::with_capacity(ids.len());
+                        for &i in ids {
+                            let i = i as usize;
+                            ensure!(i < n, "BMesh element index out of bounds");
+                            if seen.insert(i) {
+                                verts.push(i);
+                            }
+                        }
+                        verts
+                    } else {
+                        (0..self.positions.len()).collect()
+                    };
                     if verts.len() > 1 && distance >= 0. {
                         self.weld(&verts, distance, false, None)?;
                     }

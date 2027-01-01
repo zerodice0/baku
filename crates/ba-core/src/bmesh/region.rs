@@ -29,6 +29,11 @@ fn miter(v: Vec3, even: bool) -> Vec3 {
         v.normalize_or_zero()
     }
 }
+
+fn inset_shell(cosine: f32) -> f32 {
+    let cosine = cosine.abs();
+    if cosine < 1e-8 { 1. } else { cosine.recip() }
+}
 #[derive(Clone, Copy)]
 struct InsetBoundary {
     inner: usize,
@@ -245,6 +250,13 @@ impl Mesh {
     }
 
     pub(super) fn region(&mut self, op: &Value, sel: &Selection) -> Result<()> {
+        if op["op"] == "inset" {
+            return if flag(op, "individual", false) {
+                self.inset_edit_individual(op, &sel.ids)
+            } else {
+                self.inset_edit_region(op, &sel.ids)
+            };
+        }
         self.region_faces(op, sel, None, None)
     }
 
@@ -347,10 +359,6 @@ impl Mesh {
             self.extrude_discrete_faces(op,&sel.ids,delta,scale);
             return Ok(());
         }
-        if flag(op,"edit_inset",false) {
-            return if individual { self.inset_edit_individual(op, &sel.ids) }
-                else { self.inset_edit_region(op,&sel.ids) };
-        }
         let outset=op["op"]=="inset"&&!individual&&flag(op,"use_outset",false);
         let depth=number(op,"depth",0.);
         let outside;
@@ -370,7 +378,7 @@ impl Mesh {
         }
         if individual {
             for &i in ids {
-                self.offset_region(op, &[i], |edge| all.get(&edge).copied().unwrap_or(1), tops.as_deref_mut(), stock_keep_originals)?;
+                self.offset_region(op, &[i], |edge| all.get(&edge).copied().unwrap_or(1), tops.as_deref_mut(), stock_keep_originals, None)?;
             }
         } else {
             let mut incident = BTreeMap::<Edge, Vec<usize>>::new();
@@ -379,6 +387,20 @@ impl Mesh {
                     incident.entry(key(a.vertex, b.vertex)).or_default().push(i);
                 }
             }
+            // A native face selection includes its edges, and Blender
+            // duplicates those in mesh edge order before copying the faces.
+            let order = (op["op"] == "extrude" && stock_keep_originals.is_none()).then(|| {
+                let mut order = FxHashMap::default();
+                for &[a, b] in &self.edges {
+                    if incident.contains_key(&key(a, b)) {
+                        for v in [a, b] {
+                            let slot = order.len();
+                            order.entry(v).or_insert(slot);
+                        }
+                    }
+                }
+                order
+            });
             let mut remaining = ids.clone();
             while let Some(root) = remaining.pop_first() {
                 let mut island = vec![root];
@@ -393,7 +415,7 @@ impl Mesh {
                     }
                     j += 1;
                 }
-                self.offset_region(op, &island, |edge| all.get(&edge).copied().unwrap_or(1), tops.as_deref_mut(), stock_keep_originals)?;
+                self.offset_region(op, &island, |edge| all.get(&edge).copied().unwrap_or(1), tops.as_deref_mut(), stock_keep_originals, order.as_ref())?;
             }
         }
         if outset&&depth!=0. {
@@ -451,7 +473,7 @@ impl Mesh {
         let even = flag(op, "use_even_offset", true);
         let relative = flag(op, "use_relative_offset", false);
         let interpolate = flag(op, "use_interpolate", true);
-        let thickness = number(op, "thickness", 0.);
+        let thickness = number(op, "thickness", 0.05);
         let depth = number(op, "depth", 0.);
         // Only boundary edges of the selected faces need radial use counts.
         let mut slots = FxHashMap::<Edge, (usize, usize)>::default();
@@ -488,8 +510,13 @@ impl Mesh {
             for (i, c) in outer.iter().enumerate() {
                 let (previous, left) = tangent[(i + n - 1) % n];
                 let (next, right) = tangent[i];
+                let mut dir = (previous + next).normalize_or_zero();
+                if even {
+                    dir *= inset_shell(previous.dot(dir));
+                }
                 let length = if relative { (left + right) * 0.5 } else { 1. };
-                let point = src_pos[i] + (miter((previous + next) * 0.5, even) * thickness + normal * depth) * length;
+                dir *= length;
+                let point = src_pos[i] + dir * thickness + normal * (depth * length);
                 let vertex = self.add_copy(c.vertex, point);
                 let (uv, data) = if let Some(plane) = &src_plane {
                     let weights = crate::blend_bridge::interp_weights_poly(plane, project(point));
@@ -566,7 +593,7 @@ impl Mesh {
         let rail=flag(op,"use_edge_rail",false);
         let relative=flag(op,"use_relative_offset",false);
         let interpolate=flag(op,"use_interpolate",true);
-        let thickness=number(op,"thickness",0.);
+        let thickness=number(op,"thickness",0.05);
         let depth=number(op,"depth",0.);
         let hidden=self.attrs.face_attrs.iter().find(|a|a.name==".hide_poly");
         let inside:Vec<_>=(0..self.faces.len()).map(|i| {
@@ -765,15 +792,22 @@ impl Mesh {
                         let use_rail=rail&&a.face!=b.face&&a_other==adjacent(b);
                         let dir=if use_rail {(self.positions[a_other]-base).normalize_or_zero()}
                             else{(a.normal+b.normal).normalize_or_zero()};
-                        (dir,(a.length+b.length)*0.5,if dir.dot(a.normal)<dir.dot(b.normal) {a.normal}else{b.normal})
+                        let project = if !use_rail || dir.distance_squared(a.normal) > dir.distance_squared(b.normal) {
+                            a.normal
+                        } else {
+                            b.normal
+                        };
+                        (dir,(a.length+b.length)*0.5,project)
                     }else {
                         (if even {(self.positions[adjacent(a)]-base).normalize_or_zero()}else{a.normal},a.length,a.normal)
                     };
                     if even {
-                        let d=dir.dot(project).abs();
-                        if d>1e-8 {dir/=d;}
+                        dir *= inset_shell(dir.dot(project));
                     }
-                    if thickness!=0. {moved.insert(dest,base+dir*(thickness*if relative{len}else{1.}));}
+                    if relative {
+                        dir *= len;
+                    }
+                    if thickness!=0. {moved.insert(dest,base+dir*thickness);}
                 }
             }
         }
@@ -975,13 +1009,14 @@ impl Mesh {
         Ok(())
     }
 
-    pub(crate) fn offset_region(
+    fn offset_region(
         &mut self,
         op: &Value,
         ids: &[usize],
         face_uses: impl Fn(Edge) -> usize,
         mut output_tops: Option<&mut Vec<usize>>,
         stock_keep_originals: Option<bool>,
+        order: Option<&FxHashMap<usize, usize>>,
     ) -> Result<()> {
         let extrude = op["op"] == "extrude";
         let mut delta = vector(op, "offset", Vec3::ZERO)?;
@@ -1050,13 +1085,19 @@ impl Mesh {
                 }
             }
         }
+        let ordered = order.map(|order| {
+            let mut vertices: Vec<_> = std::mem::take(&mut normals).into_iter().collect();
+            vertices.sort_unstable_by_key(|&(v, _)| (order.get(&v).copied().unwrap_or(usize::MAX), v));
+            vertices
+        });
+        let scale = number(op, "scale", 1.);
         let mut deferred_depth=Vec::new();
-        for (v, n) in normals {
+        for (v, n) in ordered.into_iter().flatten().chain(normals) {
             let p = self.positions[v];
             let q = if stock_keep_originals.is_some() {
                 p
             } else if extrude {
-                center + (p - center) * number(op, "scale", 1.) + delta
+                center + (p - center) * scale + delta
             } else {
                 let border=inset_border.get(&v).map_or(&[][..],Vec::as_slice);
                 let mut dir=miter(inward.get(&v).copied().unwrap_or_default(),even);
