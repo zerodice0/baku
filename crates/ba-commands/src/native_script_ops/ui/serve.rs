@@ -121,6 +121,7 @@ fn with_session<T>(session: &mut Session<'_>, refs: &mut Refs, f: impl FnOnce() 
         previews: Vec::new(),
         touched: false,
         wrote: false,
+        import_generation: None,
         saved: Vec::new(),
         operators: Vec::new(),
         redo_operator: None,

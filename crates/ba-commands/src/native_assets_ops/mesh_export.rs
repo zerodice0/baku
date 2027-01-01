@@ -1560,6 +1560,7 @@ fn prepare_obj<'a, const ROUND_TRIP: bool>(piece: &'a Piece, options: &Options) 
         .flatten().map_or_else(|| Cow::Borrowed(&*piece.mesh), |map| {
             Cow::Owned(triangulated(&piece.mesh, &map, piece.packed_normals.as_deref()))
         });
+    let corners = mesh.corner_verts.as_slice();
     let linear = Mat3::from_mat4(piece.matrix);
     let determinant = linear.determinant();
     let mirrored = determinant < 0.0;
@@ -1585,7 +1586,7 @@ fn prepare_obj<'a, const ROUND_TRIP: bool>(piece: &'a Piece, options: &Options) 
             "POINT" => {
                 let values = vertex_normals(&mesh)?;
                 let mut used = vec![false; values.len()];
-                for &v in &mesh.corner_verts {
+                for &v in corners {
                     used[v as usize] = true;
                 }
                 let mut by_vertex = vec![0; values.len()];
@@ -1594,7 +1595,7 @@ fn prepare_obj<'a, const ROUND_TRIP: bool>(piece: &'a Piece, options: &Options) 
                         *slot = add(n);
                     }
                 }
-                corner_normal = mesh.corner_verts.iter().map(|&v| by_vertex[v as usize]).collect();
+                corner_normal = corners.iter().map(|&v| by_vertex[v as usize]).collect();
             }
             _ => {
                 let values = match &mesh.custom_normals {
@@ -1707,14 +1708,15 @@ fn obj_part<const ROUND_TRIP: bool>(piece: &ObjPiece<'_>, part: &ObjPart, option
             }
         }
         ObjPart::Vertices(range) => {
-            for at in range.clone() {
+            let start = range.start;
+            for (index, &position) in mesh.positions[range.clone()].iter().enumerate() {
                 out.push(b'v');
-                for v in piece.piece.matrix.transform_point3(Vec3::from_array(mesh.positions[at])).to_array() {
+                for v in piece.piece.matrix.transform_point3(Vec3::from_array(position)).to_array() {
                     out.push(b' ');
                     obj_float::<ROUND_TRIP, 6>(out, v);
                 }
                 if let Some(colors) = &piece.colors {
-                    let [r, g, b, _] = colors[at];
+                    let [r, g, b, _] = colors[start + index];
                     for v in [r, g, b].map(blender_linear_to_srgb) {
                         out.push(b' ');
                         push_fixed::<4>(out, v);
@@ -1759,15 +1761,18 @@ fn obj_part<const ROUND_TRIP: bool>(piece: &ObjPiece<'_>, part: &ObjPart, option
 
 fn obj_faces(piece: &ObjPiece<'_>, range: Range<usize>, options: &Options, out: &mut Vec<u8>) {
     let mesh = &*piece.mesh;
+    let corner_verts = mesh.corner_verts.as_slice();
+    let sharp_face = mesh.sharp_face.as_slice();
+    let material_indices = mesh.material_indices.as_slice();
     let face_at = |i: usize| piece.order.get(i).map_or(i, |&f| f as usize);
     let smooth = |face: usize| {
-        if mesh.sharp_face.get(face) == Some(&true) {
+        if sharp_face.get(face) == Some(&true) {
             0
         } else {
             piece.smooth.get(face).copied().unwrap_or(1)
         }
     };
-    let material = |face: usize| mesh.material_indices.get(face).copied().unwrap_or(0).max(0) as usize;
+    let material = |face: usize| material_indices.get(face).copied().unwrap_or(0).max(0) as usize;
     let groups = mesh.vertex_groups.len();
     let mut weights = vec![0.0f32; if options.vertex_groups { groups } else { 0 }];
     // The group whose weight over the face's corners is largest.
@@ -1777,7 +1782,7 @@ fn obj_faces(piece: &ObjPiece<'_>, range: Range<usize>, options: &Options, out: 
         }
         weights.fill(0.0);
         let mut found = false;
-        for &vertex in &mesh.corner_verts[face_range(mesh, face)] {
+        for &vertex in &corner_verts[face_range(mesh, face)] {
             for &(group, weight) in &mesh.weights[vertex as usize] {
                 if let Some(sum) = weights.get_mut(group as usize) {
                     *sum += weight;
@@ -1825,7 +1830,7 @@ fn obj_faces(piece: &ObjPiece<'_>, range: Range<usize>, options: &Options, out: 
             // A mirrored transform keeps the first corner and runs backwards.
             let corner = corners.start + if piece.mirrored && k != 0 { count - k } else { k };
             out.push(b' ');
-            push_int(out, mesh.corner_verts[corner] as u64 + piece.vertex_base);
+            push_int(out, corner_verts[corner] as u64 + piece.vertex_base);
             if uvs {
                 out.push(b'/');
                 push_int(out, u64::from(piece.corner_uv[corner]) + piece.uv_base);

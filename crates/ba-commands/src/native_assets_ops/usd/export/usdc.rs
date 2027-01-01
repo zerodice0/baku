@@ -64,21 +64,27 @@ fn heap(ty: Type, offset: u64, array: bool) -> u64 {
 }
 
 /// The common delta, then two code bits per value, then the other deltas.
-fn code_ints(deltas: &[i64], wide: bool) -> Vec<u8> {
-    let mut near = vec![0u32; 1 << 16];
-    let mut far = HashMap::<i64, u32>::new();
-    for &d in deltas {
-        match i16::try_from(d) {
-            Ok(d) => near[usize::from(d as u16)] += 1,
-            Err(_) => *far.entry(d).or_default() += 1,
+fn code_ints(deltas: impl Iterator<Item = i64> + Clone, len: usize, wide: bool) -> Vec<u8> {
+    if len == 0 {
+        return Vec::new();
+    }
+    let mut near = (len >= 1 << 14).then(|| vec![0u32; 1 << 16]);
+    let mut sparse = rustc_hash::FxHashMap::<i64, u32>::default();
+    for d in deltas.clone() {
+        if let (Some(near), Ok(d)) = (near.as_mut(), i16::try_from(d)) {
+            near[usize::from(d as u16)] += 1;
+        } else {
+            *sparse.entry(d).or_default() += 1;
         }
     }
     let mut common = (0i64, 0u32);
     let candidates = near
+        .as_deref()
+        .unwrap_or_default()
         .iter()
         .enumerate()
         .map(|(i, &n)| (i64::from(i as u16 as i16), n))
-        .chain(far);
+        .chain(sparse);
     for (value, count) in candidates {
         if count > common.1 || count == common.1 && value < common.0 {
             common = (value, count);
@@ -87,15 +93,15 @@ fn code_ints(deltas: &[i64], wide: bool) -> Vec<u8> {
     let common = common.0;
     let width = if wide { 8 } else { 4 };
     let codes = width;
-    let mut out = Vec::with_capacity(width + deltas.len().div_ceil(4) + deltas.len() * 2);
+    let mut out = Vec::with_capacity(width + len.div_ceil(4) + len * 2);
     out.extend_from_slice(&common.to_le_bytes()[..width]);
-    out.resize(width + deltas.len().div_ceil(4), 0);
+    out.resize(width + len.div_ceil(4), 0);
     let (small, medium) = if wide { (2, 4) } else { (1, 2) };
     let fits = |d: i64, bytes: usize| {
         let bits = bytes as u32 * 8 - 1;
         d >= -(1i64 << bits) && d < (1i64 << bits)
     };
-    for (i, &d) in deltas.iter().enumerate() {
+    for (i, d) in deltas.enumerate() {
         let (code, bytes) = if d == common {
             (0u8, 0)
         } else if fits(d, small) {
@@ -111,35 +117,19 @@ fn code_ints(deltas: &[i64], wide: bool) -> Vec<u8> {
     out
 }
 
-fn code_i32(values: impl Iterator<Item = i32>) -> Vec<u8> {
-    let mut previous = 0i32;
-    let deltas: Vec<i64> = values
-        .map(|v| {
-            let d = v.wrapping_sub(previous);
-            previous = v;
-            i64::from(d)
-        })
-        .collect();
-    if deltas.is_empty() {
-        return Vec::new();
-    }
-    code_ints(&deltas, false)
+fn code_i32(values: impl ExactSizeIterator<Item = i32> + Clone) -> Vec<u8> {
+    let len = values.len();
+    let deltas = values.scan(0i32, |previous, value| {
+        Some(i64::from(value.wrapping_sub(std::mem::replace(previous, value))))
+    });
+    code_ints(deltas, len, false)
 }
 
 fn code_i64(values: &[i64]) -> Vec<u8> {
-    let mut previous = 0i64;
-    let deltas: Vec<i64> = values
-        .iter()
-        .map(|&v| {
-            let d = v.wrapping_sub(previous);
-            previous = v;
-            d
-        })
-        .collect();
-    if deltas.is_empty() {
-        return Vec::new();
-    }
-    code_ints(&deltas, true)
+    let deltas = values.iter().copied().scan(0i64, |previous, value| {
+        Some(value.wrapping_sub(std::mem::replace(previous, value)))
+    });
+    code_ints(deltas, values.len(), true)
 }
 
 /// `TfFastCompression` framing: a zero chunk count, then one LZ4 block.
@@ -584,7 +574,7 @@ impl<W: Write + Seek> Writer<'_, W> {
         self.bytes(data)
     }
 
-    fn ints(&mut self, values: impl Iterator<Item = i32>) -> io::Result<()> {
+    fn ints(&mut self, values: impl ExactSizeIterator<Item = i32> + Clone) -> io::Result<()> {
         let data = lz4(&code_i32(values));
         self.block(&data)
     }

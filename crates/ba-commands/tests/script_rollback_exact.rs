@@ -258,6 +258,60 @@ fn a_rolled_back_run_that_loaded_its_scene_says_what_is_left() {
     });
 }
 
+#[test]
+fn obj_script_import_preserves_diagnostics_and_rolls_back_on_operator_error() {
+    shared_engine(|eng| {
+        let dir = tempfile::tempdir().unwrap();
+        let obj = dir.path().join("triangle.obj");
+        let bad = dir.path().join("invalid.obj");
+        std::fs::write(&obj, "o Triangle\nv 0 0 0\nv 1 0 0\nv 0 1 0\np 1\nf 1 2 3\n").unwrap();
+        std::fs::write(&bad, "v 0 0 0\n").unwrap();
+        let mut s = Session::new(eng, "script-import-rollback", BaConfig::default());
+        let result = s.ok("script.run", json!({
+            "code": "const out = await ba.asset.import({path: params.obj}); return out.warnings;",
+            "params": {"obj": obj}
+        }));
+        assert_eq!(result["result"], json!(["1 point element(s) were not imported"]));
+        assert!(s.eng.has_deferred_eval(), "pure import does not lower the scene");
+        s.ok("session.reset", json!({}));
+        let initial = s.scene();
+        let error = s.fails(
+            "bpy.ops.wm.obj_import({filepath: params.obj});\n\
+             bpy.ops.wm.obj_import({filepath: params.bad});\n\
+             throw new Error('operator did not fail');",
+            json!({"params": {"obj": obj, "bad": bad}}),
+        );
+        assert_eq!(error.details.as_ref().unwrap()["rolled_back"], true);
+        assert_eq!(error.details.as_ref().unwrap()["first_error"]["command"], "bpy.ops.wm.obj_import");
+        assert!(
+            error.details.as_ref().unwrap()["first_error"]["message"].as_str().unwrap().contains("no faces"),
+            "{error:?}"
+        );
+        assert_eq!(s.scene(), initial);
+    });
+}
+
+#[test]
+fn obj_import_does_not_defer_unrelated_scene_edits() {
+    shared_engine(|eng| {
+        let dir = tempfile::tempdir().unwrap();
+        let obj = dir.path().join("triangle.obj");
+        std::fs::write(&obj, "o Triangle\nv 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n").unwrap();
+        let mut s = Session::new(eng, "script-mixed-import", BaConfig::default());
+        let import = "bpy.ops.wm.obj_import({filepath: params.obj});";
+        let edit = "C.scene.render.resolution_x = 320;";
+        for code in [format!("{edit}{import}"), format!("{import}{edit}")] {
+            s.ok("session.reset", json!({}));
+            let result = s.ok("script.run", json!({
+                "code": format!("{code} return C.scene.render.resolution_x;"),
+                "params": {"obj": obj},
+            }));
+            assert_eq!(result["result"], 320);
+            assert!(!s.eng.has_deferred_eval(), "mixed edits use ordinary validation");
+        }
+    });
+}
+
 /// Whether a request waits in the slot queue `dir` (its ticket file is there).
 fn ticket_in(dir: &Path) -> bool {
     std::fs::read_dir(dir).is_ok_and(|entries| {

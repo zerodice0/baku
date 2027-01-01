@@ -471,7 +471,11 @@ pub(super) fn dispatch(run: &mut Run<'_>, cmd: &str, params: Value) -> Result<Va
         run.wrote = true;
     }
     let is_copy_save = cmd == "session.save" && (params["copy"] == true || params["recovery"] == true);
-    let result = run.commands.dispatch(run.engine, cmd, params);
+    let result = if cmd == "asset.import" {
+        run.run_file_import(|run| run.commands.dispatch(run.engine, cmd, params))
+    } else {
+        run.commands.dispatch(run.engine, cmd, params)
+    };
     if let Ok(value) = &result {
         // A command that saves or replaces the open file changes what the session holds, the
         // file's path and generation included: a failed run puts that back and says so.
@@ -1798,6 +1802,7 @@ pub(super) fn run(
         previews: Vec::new(),
         touched: false,
         wrote: false,
+        import_generation: Some(checkpoint.doc_generation()),
         saved: Vec::new(),
         operators: Vec::new(),
         redo_operator,
@@ -1875,7 +1880,12 @@ pub(super) fn run(
         Ok(Ok(Some(_))) if is_cancelled => Err(cancelled()),
         Ok(Ok(Some(outcome))) => {
             let validation = if outcome.result.is_ok() || !atomic {
-                run.engine.validate_command_edits(&checkpoint)
+                let generation = run.engine.doc_generation();
+                if generation != checkpoint.doc_generation() && run.import_generation == Some(generation) {
+                    run.engine.validate_import_edits(&checkpoint)
+                } else {
+                    run.engine.validate_command_edits(&checkpoint)
+                }
             } else {
                 Ok(())
             };

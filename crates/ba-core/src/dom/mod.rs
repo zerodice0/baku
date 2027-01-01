@@ -2992,6 +2992,17 @@ impl NativeEngine {
         Ok(())
     }
 
+    /// Start an export that reads sampled transforms and polygon cages, not the render graph.
+    pub fn prepare_polygon_export(&mut self) -> Result<()> {
+        if !self.doc.dirty || self.has_live_observers() || !self.doc.stacks.is_empty()
+            || self.save_needs_evaluation()
+            || *self.doc.lazy.polygon_path_dependent.get_or_init(|| blend_bridge::polygon_path_dependent(self.document()))
+        {
+            return self.depsgraph_update();
+        }
+        self.prepare_evaluated_view(true)
+    }
+
     pub fn flush_deferred_eval(&mut self) -> Result<()> {
         self.materialize_pending_link()?;
         self.finish_evaluation(false)

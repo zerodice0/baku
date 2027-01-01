@@ -364,7 +364,7 @@ fn prepare(engine: &mut NativeEngine, state: &mut State, objects: &[Handle]) -> 
         }
     }
     if changed {
-        engine.depsgraph_update()?;
+        engine.prepare_polygon_export()?;
     }
     Ok(schemes)
 }
@@ -780,7 +780,7 @@ fn frame_times(animation: Option<(i64, i64)>) -> Vec<Option<i64>> {
 fn seek(engine: &mut NativeEngine, frame: i32) -> DomResult<()> {
     if engine.frame() != frame || engine.subframe() != 0. {
         engine.frame_set(frame)?;
-        engine.depsgraph_update()?;
+        engine.prepare_polygon_export()?;
     }
     Ok(())
 }
@@ -963,7 +963,7 @@ fn build(
         let first = i32::try_from(*first).map_err(|_| ShimError::range("frame outside scene limits"))?;
         // Authored transforms can have changed since this frame was evaluated.
         engine.frame_set(first)?;
-        engine.depsgraph_update()?;
+        engine.prepare_polygon_export()?;
     }
     let animate = animation.is_some();
     let mut graph = graph(engine, state, wanted, &candidates, &by_address, animate)?;
@@ -1172,6 +1172,7 @@ pub(in super::super) fn export(
         warnings,
     };
     let extract = ba_core::dom::file_phase("usd.extract");
+    ctx.engine.prepare_polygon_export()?;
     let checkpoint = ctx.engine.checkpoint();
     let built = build(ctx.engine, &mut state, wanted.as_ref(), animation);
     let textures = match &built {

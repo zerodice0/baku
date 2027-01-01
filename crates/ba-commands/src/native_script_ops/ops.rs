@@ -1423,7 +1423,7 @@ pub(super) fn call(args: Vec<HostValue>) -> Result<HostValue, HostValue> {
                         .collect(),
                 )
             };
-            let result = entry(&mut super::host_io::HostIoCall {
+            let invoke = |run: &mut Run<'_>| entry(&mut super::host_io::HostIoCall {
                 engine: &mut *run.engine,
                 jail: &jail,
                 files: run.commands.files(),
@@ -1432,6 +1432,11 @@ pub(super) fn call(args: Vec<HostValue>) -> Result<HostValue, HostValue> {
                 active_object: export_active,
                 selected_objects: export_targets.and_then(|t| t.selected),
             });
+            let result = if binding.entry == "asset.import" {
+                run.run_file_import(invoke)
+            } else {
+                invoke(run)
+            };
             run.stats.record(&name, &result, None, started);
             if run.cancelled() {
                 return Err(HostValue::Interrupt);

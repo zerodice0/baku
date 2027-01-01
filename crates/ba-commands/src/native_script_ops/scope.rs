@@ -254,6 +254,8 @@ pub(super) struct Run<'a> {
     pub(super) touched: bool,
     /// A command that writes the scene ran: the result reports what changed, were it nothing.
     pub(super) wrote: bool,
+    /// The last document generation reached using only successful imports.
+    pub(super) import_generation: Option<u64>,
     /// The .blend files session.save wrote during the run: a rollback does not unsave them.
     pub(super) saved: Vec<String>,
     /// The document as it was before each operator with a script body now running, innermost
@@ -286,6 +288,18 @@ pub(super) struct Run<'a> {
 }
 
 impl Run<'_> {
+    pub(super) fn run_file_import<T>(
+        &mut self,
+        run: impl FnOnce(&mut Self) -> Result<T, CommandError>,
+    ) -> Result<T, CommandError> {
+        let contiguous = self.import_generation == Some(self.engine.doc_generation());
+        let result = run(self);
+        if result.is_ok() {
+            self.import_generation = contiguous.then(|| self.engine.doc_generation());
+        }
+        result
+    }
+
     pub(super) fn flush_rna_scalars(&mut self) -> ba_core::dom::Result<()> {
         self.flush_mesh_float_column()?;
         self.flush_scalar_property()

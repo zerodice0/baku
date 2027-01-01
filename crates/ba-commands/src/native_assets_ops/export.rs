@@ -4446,10 +4446,6 @@ fn export(ctx: &mut NativeContext<'_>, params: &Value, qa: bool) -> Result<Value
             ctx, path, path_text, params, format, &selection, span, animate, animations, started,
         );
     }
-    ctx.engine.depsgraph_update()?;
-    if format == Format::Abc {
-        return super::alembic::export(ctx, path, params, &selection);
-    }
     if format == Format::Usd {
         let warnings = if animations.is_none() && !animate && has_actions {
             vec!["animation is not exported: the native writer writes the current frame".to_owned()]
@@ -4458,6 +4454,10 @@ fn export(ctx: &mut NativeContext<'_>, params: &Value, qa: bool) -> Result<Value
         };
         return super::usd::export(ctx, path, params, &selection, animate.then_some(span), warnings);
     }
+    if format == Format::Abc {
+        return super::alembic::export(ctx, path, params, &selection);
+    }
+    ctx.engine.depsgraph_update()?;
     let wanted = scene::wanted(ctx.engine, &selection)?;
 
     if animate && span.0 > span.1 {

@@ -570,7 +570,8 @@ impl Mesh {
 
     pub fn auto_corner_normals(&self) -> Result<Vec<[f32; 3]>> {
         let mut normals = vec![[0.; 3]; self.corner_verts.len()];
-        split::visit_fans(self, &self.sharp_edge, false, |fan, _, n, _| {
+        split::visit_fans(self, &self.sharp_edge, false, |fan, _, topology| {
+            let n = topology.normal(fan);
             for &i in fan {
                 normals[i] = n;
             }
@@ -603,8 +604,9 @@ impl Mesh {
         if slots.len() != self.corner_verts.len() {
             return Err(Error::Invalid("invalid custom normal count"));
         }
-        split::visit_fans(self, &self.sharp_edge, false, |fan, _, n, basis| {
-            let (first, last, alpha) = basis();
+        split::visit_fans(self, &self.sharp_edge, false, |fan, _, topology| {
+            let n = topology.normal(fan);
+            let (first, last, alpha) = topology.basis(fan, n);
             let old=split::decode(n,first,last,alpha,slots[fan[0]]);
             if let Some(direction) = map(fan, old) {
                 let pair = split::encode(n, first, last, alpha, direction);
@@ -620,7 +622,7 @@ impl Mesh {
         &self,rows:&mut [[f32;3]],mut map:impl FnMut(&[usize],[f32;3])->Option<[f32;3]>,
     )->Result<()> {
         if rows.len()!=self.corner_verts.len() {return Err(Error::Invalid("invalid custom normal count"));}
-        split::visit_fans(self, &self.sharp_edge, false, |fan, _, _, _| {
+        split::visit_fans(self, &self.sharp_edge, false, |fan, _, _| {
             if let Some(direction)=map(fan,rows[fan[0]]) {
                 for &c in fan {rows[c]=direction;}
             }

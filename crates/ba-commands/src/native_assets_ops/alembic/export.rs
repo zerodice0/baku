@@ -229,6 +229,7 @@ pub(in super::super) fn export(
     let out = std::io::BufWriter::with_capacity(1 << 20, file);
     let mut encoder = Encoder::new(out, options.pack).map_err(|e| write_failed(&e))?;
     let extract = ba_core::dom::file_phase("alembic.extract_with_samples");
+    ctx.engine.prepare_polygon_export()?;
     let checkpoint = ctx.engine.checkpoint();
     let collected = collect(ctx.engine, &options, &frames, wanted.as_ref(), &mut encoder);
     drop(extract);
@@ -560,7 +561,7 @@ fn collect<W: Write + Seek>(
             engine.frame_set_subframe(floor as i32, subframe)?;
         }
         if seek || refresh {
-            engine.depsgraph_update()?;
+            engine.prepare_polygon_export()?;
         }
         worlds.clear();
         for (entry, node) in entries.iter().zip(nodes.iter_mut()) {
