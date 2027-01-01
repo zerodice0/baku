@@ -1466,9 +1466,13 @@ impl NativeEngine {
 
     /// Direct memberships of one object, including scene master collections.
     pub fn object_collections(&self, object: Handle) -> Result<Vec<Handle>> {
+        self.object_collections_indexed(object, true)
+    }
+
+    fn object_collections_indexed(&self, object: Handle, batch: bool) -> Result<Vec<Handle>> {
         object_target(self, object)?;
         let mut seen = HashSet::new();
-        self.doc.cache.object_collection_links(self.document(), object.old()).into_iter()
+        self.doc.cache.object_collection_links(self.document(), object.old(), batch).into_iter()
             .filter(|(collection, _)| seen.insert(*collection))
             .map(|(collection, _)| self.handle(collection))
             .collect()
@@ -1526,8 +1530,9 @@ impl NativeEngine {
         let mut ordered = Vec::with_capacity(objects.len());
         let mut data_copies = HashMap::new();
         let mut based = HashSet::new();
+        let batch = !self.doc.cold_edit_basis || objects.len() != 1;
         for &object in objects {
-            let memberships = self.object_collections(object)?;
+            let memberships = self.object_collections_indexed(object, batch)?;
             let copy = self.copy_id(object)?;
             if !linked && let Some(data) = self.ptr(object, "data")? {
                 let new_data = match data_copies.entry(data.old()) {
@@ -1625,7 +1630,7 @@ impl NativeEngine {
                 continue;
             }
             let old = object_target(self, object)?;
-            let links = self.doc.cache.object_collection_links(self.document(), old);
+            let links = self.doc.cache.object_collection_links(self.document(), old, !self.doc.cold_edit_basis || objects.len() != 1);
             let add = !links.iter().any(|&(collection, _)| collection == destination.key);
             let mut remove = Vec::new();
             let mut retain = Vec::new();
@@ -1733,7 +1738,7 @@ impl NativeEngine {
             return Ok(());
         }
         self.materialize_pending_link()?;
-        let memberships = self.doc.cache.object_collection_links(self.document(), object_old);
+        let memberships = self.doc.cache.object_collection_links(self.document(), object_old, !self.doc.cold_edit_basis);
         if !memberships.iter().any(|&(key, _)| key == collection_key) {
             return Err(fail("object is not linked to the collection"));
         }

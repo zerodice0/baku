@@ -2105,13 +2105,10 @@ impl NativeEngine {
         if !self.has_unevaluated_edits_only() {
             return Ok(None);
         }
-        let scene = self.active_scene()?;
-        let master = self.ptr(scene, "master_collection")?;
-        let master = master.map(|master| Ok::<_, ShimError>((master.key, self.value(master)?))).transpose()?;
-        Ok(crate::blend_bridge::standalone_world_matrix(self.document(), object.old(), || {
-            master.is_some_and(|(key, value)| {
-                !self.doc.collection_data(key, value).object_links(object.old()).is_empty()
-            })
+        let file = self.document();
+        Ok(crate::blend_bridge::standalone_world_matrix(file, object.old(), || {
+            crate::blend_bridge::source_scene(file)
+                .is_some_and(|scene| crate::blend_bridge::scene_has_object(scene, object.old()))
         }))
     }
 
@@ -2188,6 +2185,18 @@ impl NativeEngine {
         {
             if let Some(columns) = self.standalone_world_matrix(object)? {
                 return Ok(columns);
+            }
+            let file = self.document();
+            if self.doc.cold_edit_basis && self.value(object)?.ptr("parent") != 0
+                && self.has_unevaluated_edits_only() && !self.doc.has_frame_bindings()
+                && !super::rig_constraints::tracking_has_pending(file)
+                && let Some(scene) = crate::blend_bridge::source_scene(file)
+                && scene.ptr("rigidbody_world") == 0
+                && let Some(world) = file.object_world(object.old()).map(|world| Mat4::from_cols_array_2d(&world))
+                && world.is_finite() && { let determinant = world.determinant(); determinant.is_finite() && determinant != 0. }
+                && crate::blend_bridge::scene_has_object(scene, object.old())
+            {
+                return Ok(world.to_cols_array().map(|value| if value == 0. { 0. } else { value }));
             }
             let frame = self.doc.transform_frame(object.old())?;
             let Some(mut matrix) = frame.world(object.old()) else {

@@ -1317,9 +1317,10 @@ impl DependencyPlan {
         let plain_objects = if local_object_graph && isolated_materials {
             source.and_then(|source| {
                 let mut links = HashMap::new();
-                let collections = super::visit_scene_collections(source, |old| {
+                let std::ops::ControlFlow::Continue(collections) = super::visit_scene_collections(source, |old| {
                     *links.entry(old).or_default() += 1;
-                })?;
+                    std::ops::ControlFlow::Continue(())
+                })? else { return None; };
                 let mut children = HashMap::<u64, HashSet<u64>>::new();
                 let mut parents = HashMap::new();
                 let mut light_data = HashMap::new();
