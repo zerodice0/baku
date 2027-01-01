@@ -1643,7 +1643,7 @@ impl Document {
             self.transform_original_matrices = None;
         }
         let evaluated_basis = !self.dirty || self.lazy.flushed.get().is_some();
-        let base = (evaluated_basis || (self.plain_mesh_validated && self.mesh_rows.is_none()))
+        let base = (evaluated_basis || frame_only || (self.plain_mesh_validated && self.mesh_rows.is_none()))
             .then_some(self.plan_rev);
         let keys = || finished.added.iter().chain(&finished.deleted).chain(&finished.changed_keys);
         let kind = if base.is_none() && self.local_edits.is_none() {
@@ -2597,12 +2597,27 @@ impl NativeEngine {
         {
             return false;
         }
-        // Keep camera, material, scene and object validation on the ordinary
-        // path. In this projection only the independently validated columns
-        // are omitted. Anything uncertain retries through the unchanged reader
-        // so its original error and diagnostics still win.
+        Self::validate_mesh_scene_metadata(blend, path, (namespace, document_id), false)
+    }
+
+    /// Keep camera, materials, transforms and scene settings on the original
+    /// lowering path, without constructing any proven mesh streams. Decline
+    /// on diagnostics so the real evaluation preserves their order and text.
+    fn validate_mesh_scene_metadata(
+        blend: &Blend<'static>,
+        path: &Path,
+        (namespace, document_id): (ba_scene_graph::Id, ba_scene_graph::Id),
+        remove_validated_skins: bool,
+    ) -> bool {
         let validate = || -> Result<()> {
             let mut edit = Edit::new(blend);
+            if remove_validated_skins {
+                for object in blend.objects_with_modifiers() {
+                    let key = Key::id(object.old());
+                    edit.ptr(key, "modifiers.first", 0)?;
+                    edit.ptr(key, "modifiers.last", 0)?;
+                }
+            }
             for mesh in blend.ids("ME") {
                 let key = Key::id(mesh.old());
                 for (current, legacy) in [
@@ -3445,8 +3460,8 @@ impl NativeEngine {
         }
     }
 
-    /// The frame field has already been type-checked. Only a previously
-    /// validated, frame-invariant scene proves the rest is still valid.
+    /// The frame writer has checked its own fields. A static graph can reuse
+    /// its old verdict; a supported animated graph still checks its new sample.
     fn can_defer_frame_render(&self, before: &Document) -> bool {
         let doc = &self.doc;
         doc.authored_rev == before.authored_rev && doc.plan_rev == before.plan_rev
@@ -3458,7 +3473,18 @@ impl NativeEngine {
             && !doc.has_frame_bindings() && doc.tracking_result().is_none()
             && !rig_constraints::tracking_has_pending(doc.blend())
             && !(doc.stretch_unmeasured && rig_constraints::stretch_has_pending(doc.blend()))
-            && doc.eval_cache.has_frame_invariant_lowering(&doc.file, &doc.path, doc.plan_rev)
+            && (doc.eval_cache.has_frame_invariant_lowering(&doc.file, &doc.path, doc.plan_rev)
+                || (doc.mesh_rows.is_none() && doc.mesh_topology.is_none()
+                    && doc.sampled_blend().is_ok_and(|sampled| {
+                        let external = crate::blend_bridge::eval::external_touches();
+                        crate::blend_bridge::validate_frame_skin_geometry(
+                            sampled, &doc.path, doc.plan_rev, &doc.eval_cache,
+                        ) && crate::blend_bridge::with_denoise_use_gpu_override(doc.denoise_use_gpu_override, || {
+                            Self::validate_mesh_scene_metadata(
+                                sampled, &doc.path, (doc.file.namespace(), doc.file.document_id()), true,
+                            )
+                        }) && crate::blend_bridge::eval::external_touches() == external
+                    })))
     }
 
     /// Armature edits are checked by the pose/edit-bone writers. Their
@@ -3717,6 +3743,7 @@ impl NativeEngine {
         self.mode_transfer_view = checkpoint.mode_transfer_view;
         Ok(())
     }
+
     /// Keep intermediate states private, even from live render subscribers.
     /// Dropping the candidate rolls back both `Err` and unwinding closures.
     pub fn transaction<T>(&mut self, run: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {

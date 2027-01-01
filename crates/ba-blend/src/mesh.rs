@@ -631,10 +631,17 @@ impl Blend<'_> {
     /// Check raw, ordinary mesh columns without decoding any vertex-sized arrays.
     /// A rejected mesh must still take the regular reader to diagnose its error.
     pub fn plain_mesh_columns_valid(&self) -> bool {
-        self.ids("ME").all(|mesh| mesh.ptr("key") == 0
-            && raw_mesh_counts(mesh).is_some_and(|counts| {
-                validate_mesh_columns(self, mesh, counts, true).is_ok_and(|proof| proof.is_some())
-            }))
+        self.ids("ME").all(|mesh| self.validated_plain_mesh_counts(mesh).is_some())
+    }
+
+    /// The packed streams also satisfy the renderer's coordinate, UV, and normal rules.
+    pub fn validated_plain_mesh_counts(&self, mesh: Value<'_>) -> Option<[usize; 4]> {
+        if mesh.ptr("key") != 0 {
+            return None;
+        }
+        let counts = raw_mesh_counts(mesh)?;
+        validate_mesh_columns(self, mesh, counts, true).ok()??;
+        Some(counts)
     }
 
     /// Validate the packed cage without allocating columns or deriving normals.
@@ -1815,20 +1822,44 @@ fn extract_weights(
         }
         Ok(dw_bytes[..need].as_chunks::<8>().0)
     };
-    // Validate the blocks in vertex order, retaining only the row boundaries.
-    // Then allocate the packed result once and fill disjoint ranges.
+    // Blender normally writes one weight DATA block per nonempty vertex in
+    // vertex order. Those lengths prove the allocation size without doing
+    // the same indexed owner lookup twice for every vertex. The decoder still
+    // resolves the canonical block in case a raw address occurs more than once.
     let mut ends = vec_capacity(vertex_count)?;
     let mut total = 0usize;
-    for vertex in 0..vertex_count {
-        total = total.checked_add(row(vertex)?.len()).ok_or(Error::Invalid("mesh too large"))?;
-        ends.push(total);
+    let ordered = vertex_count >= 1 << 15 && {
+        let mut stored = deform_weight_blocks(blend, id).peekable();
+        bytes[..need].chunks_exact(STRIDE).all(|record| {
+            let Ok(count) = usize::try_from(i32_at(record, POINTER_SIZE).unwrap()) else { return false };
+            if count != 0 {
+                let pointer = u64_at(record, 0).unwrap();
+                if pointer == 0 || stored.next_if(|&(old, _)| old == pointer)
+                    .is_none_or(|(_, len)| count > len / 8)
+                {
+                    return false;
+                }
+                let Some(next) = total.checked_add(count) else { return false };
+                total = next;
+            }
+            ends.push(total);
+            true
+        })
+    };
+    if !ordered {
+        ends.clear();
+        total = 0;
+        for vertex in 0..vertex_count {
+            total = total.checked_add(row(vertex)?.len()).ok_or(Error::Invalid("mesh too large"))?;
+            ends.push(total);
+        }
     }
-    let decode = |first: usize, last: usize, out: &mut [(u32, f32)]| {
+    let decode = |first: usize, last: usize, out: &mut [(u32, f32)]| -> Result<()> {
         let base = if first == 0 { 0 } else { ends[first - 1] };
         let mut at = base;
         for (vertex, &end) in (first..last).zip(&ends[first..last]) {
             if end > at {
-                let packed = row(vertex).expect("immutable row validated before decode");
+                let packed = row(vertex)?;
                 for (&word, entry) in packed.iter().zip(&mut out[at - base..end - base]) {
                     let [group, weight] = *word.as_chunks::<4>().0.first_chunk::<2>().unwrap();
                     *entry = (u32::from_le_bytes(group), f32::from_le_bytes(weight));
@@ -1836,6 +1867,7 @@ fn extract_weights(
                 at = end;
             }
         }
+        Ok(())
     };
     let mut entries = filled_vec((0, 0.), total)?;
     if vertex_count >= 1 << 15 {
@@ -1851,9 +1883,10 @@ fn extract_weights(
             remaining = tail;
             start = end;
         }
-        ranges.into_par_iter().for_each(|(first, last, out)| decode(first, last, out));
+        let results: Vec<_> = ranges.into_par_iter().map(|(first, last, out)| decode(first, last, out)).collect();
+        for result in results { result?; }
     } else {
-        decode(0, vertex_count, &mut entries);
+        decode(0, vertex_count, &mut entries)?;
     }
     Ok(DeformWeights(Some(Arc::new(WeightRows { ends, entries }))))
 }
@@ -2403,6 +2436,13 @@ fn visit_storage_attrs<'a>(mesh: Value<'a>, mut visit: impl FnMut(RawAttr<'a>) -
     Ok(true)
 }
 
+fn deform_weight_blocks<'a>(blend: &'a Blend<'_>, mesh: Value<'_>) -> impl Iterator<Item = (u64, usize)> + 'a {
+    let weight_sdna = blend.dna().find("MDeformWeight");
+    blend.owned_data(mesh.old())
+        .filter(move |(block, _)| Some(block.sdna) == weight_sdna)
+        .map(|(block, payload)| (block.old, payload.len()))
+}
+
 /// The conditions `extract_weights` reports, checked without copying weights.
 fn plain_weights_valid(blend: &Blend<'_>, mesh: Value<'_>, verts: usize) -> Result<bool> {
     let Some(bytes) = find_deform_verts(blend, mesh)? else {
@@ -2414,11 +2454,7 @@ fn plain_weights_valid(blend: &Blend<'_>, mesh: Value<'_>, verts: usize) -> Resu
     };
     // Weight blocks are normally stored in vertex order, so walk them alongside
     // the records and look up only the ones which are elsewhere.
-    let weight_sdna = blend.dna().find("MDeformWeight");
-    let mut stored = blend.owned_data(mesh.old())
-        .filter(|(block, _)| Some(block.sdna) == weight_sdna)
-        .map(|(block, payload)| (block.old, payload.len()))
-        .peekable();
+    let mut stored = deform_weight_blocks(blend, mesh).peekable();
     for record in records.chunks_exact(STRIDE) {
         let pointer = u64_at(record, 0)?;
         let total = i32_at(record, POINTER_SIZE)?;

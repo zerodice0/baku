@@ -643,7 +643,7 @@ fn evaluate_pose_impl(
             continue;
         }
         if let Some(target) = first.target
-            && let Some(flags) = file.get(first.old).map(|m| m.int("deformflag"))
+            && let Some(flags) = first.value(file).map(|m| m.int("deformflag"))
             && flags & 3 != 0
             // A bound palette fixes its weights, but envelope factors follow
             // the shape-keyed points: those meshes deform in the modifier stack.

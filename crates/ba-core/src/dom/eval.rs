@@ -684,8 +684,11 @@ impl NativeEngine {
         let Some(mesh) = value.follow("data").filter(|m| m.ty() == "Mesh")
         else { return Ok(None); };
         let counts = if let Some((counts, custom_normals)) = from_packed(mesh) {
-            if custom_normals && mesh.ptr("key") != 0 {
-                // Shape evaluation can report errors when refreshing the layer.
+            if custom_normals && mesh.ptr("key") != 0
+                && !blend_bridge::shapes::count_preserving(mesh, counts.columns[0])
+            {
+                // The packed proof covers the fan topology; the shape
+                // coefficients must not introduce a coordinate diagnostic.
                 return Ok(None);
             }
             counts
@@ -3351,6 +3354,64 @@ mod tests {
         assert_eq!(work.mesh_lowers, 1);
         assert_eq!([actual.positions.len(), actual.edges.len(), actual.face_offsets.len(),
             actual.corner_verts.len()], counts.columns);
+        Ok(())
+    }
+
+    #[test]
+    fn animated_shape_counts_keep_encoded_corner_normals_lazy() -> Result<()> {
+        let mut engine = patch_eval_scene()?;
+        let object = engine.find(crate::dom::Kind::Object, "Patch")?;
+        let mesh = engine.ptr(object, "data")?.unwrap();
+        engine.mesh_set_packed_corner_normals(mesh, &[[512, -256]; 6])?;
+        engine.shape_key_add(object, "Basis", false)?;
+        let lift = engine.shape_key_add(object, "Lift", false)?;
+        let mut points = engine.key_block_points(lift)?;
+        points[0][2] += 0.5;
+        engine.key_block_set_points_flat(lift, points.as_flattened())?;
+        engine.keyframes_insert(lift, "value", &[(1., vec![0.]), (10., vec![1.])])?;
+        engine.defer_edit_no_flush(|engine| engine.frame_set(10))?;
+
+        let (counts, work) = count_eval(|| engine.object_polygon_count_columns(object))?;
+        assert_eq!(work.mesh_lowers, 0);
+        let counts = counts.unwrap();
+        let mut warnings = Vec::new();
+        let cage = engine.object_polygon_mesh(object, true, &mut warnings)?.unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(cage.positions[0][2], points[0][2]);
+        assert_eq!(counts.columns, [cage.positions.len(), cage.edges.len(),
+            cage.face_offsets.len(), cage.corner_verts.len()]);
+        Ok(())
+    }
+
+    #[test]
+    fn skinned_frame_validation_defers_geometry_and_matches_full_sample() -> Result<()> {
+        use crate::dom::Kind;
+        let mut engine = patch_eval_scene()?;
+        let mesh = engine.find(Kind::Object, "Patch")?;
+        let data = engine.create(Kind::Armature, "Rig")?;
+        let rig = engine.create_object("Rig", Some(data))?;
+        engine.create_bone(data, "Bone", [0.; 3], [0., 1., 0.], None)?;
+        engine.ensure_object_pose(rig)?;
+        engine.vertex_group_assign(mesh, "Bone", &[], &[1.; 4], 0)?;
+        let skin = engine.create_modifier(mesh, "ARMATURE", "Skin")?;
+        engine.set_ptr(skin, "object", Some(rig))?;
+        engine.keyframes_insert(rig, "pose.bones[\"Bone\"].location",
+            &[(1., vec![0.; 3]), (10., vec![0., 0., 2.])])?;
+
+        let old = engine.evaluated_mesh_named("Patch")?.positions;
+        let authored = ba_blend::Blend::from_reader(engine.exact_save(), usize::MAX)?;
+        let mut engine = NativeEngine::open_blend(authored, std::path::Path::new(""), None, None, true)?;
+        let checkpoint = engine.checkpoint();
+        engine.defer_edit_no_flush(|engine| engine.frame_set(10))?;
+        engine.validate_command_edits(&checkpoint)?;
+        assert!(engine.has_deferred_eval(), "the frame validation must not publish render geometry");
+        let mut cold = engine.doc.clone();
+        cold.eval_cache = Default::default();
+        cold.local_edits = None;
+        let expected = cold.lower_document(true)?;
+        engine.flush_deferred_eval()?;
+        assert_eq!(engine.snapshot().root(), expected.graph.root());
+        assert_ne!(engine.evaluated_mesh_named("Patch")?.positions, old);
         Ok(())
     }
 
