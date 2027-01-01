@@ -534,8 +534,7 @@ fn create_bezts_for(
     e: &mut Edit<'_>, namespace_owner: u64, keys: &[KeyData], smoothing: bool, cycle: bool, constant: bool,
 ) -> Result<Key> {
     let (layout, payload) = encode_bezts(|| bez_layout(e.file), e.file.header().endian, keys, smoothing, cycle, constant)?;
-    let old = e.append_data_batch(namespace_owner, layout.sdna, std::iter::once((keys.len(), payload.into())))?;
-    Ok(Key::data(namespace_owner, old))
+    e.add_shared_data(namespace_owner, layout.sdna, keys.len(), payload.into())
 }
 
 fn encode_bezts(
@@ -2234,7 +2233,7 @@ impl NativeEngine {
                         for (&(path, axis, frames, _), payload) in curves.iter().zip(encoded) {
                             let count = frames.len();
                             let namespace = container.namespace_owner;
-                            let old = e.append_data_batch(namespace, layout.sdna, std::iter::once((count, payload?.into())))?;
+                            let old = e.add_shared_data(namespace, layout.sdna, count, payload?.into())?.old;
                             let curve = write_new_fcurve(e, namespace, path, path_field, axis as i32, count, old)?;
                             link_curve(e, curve)?;
                         }
