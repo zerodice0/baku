@@ -377,6 +377,17 @@ impl BlendSidecar {
         }
         Ok(())
     }
+    /// Replace the authored stream without resolving its deferred open identity.
+    pub(crate) fn with_unlowered_blend(&self, blend: Blend<'static>, original: Arc<Snapshot>) -> Self {
+        Self {
+            blend: Arc::new(blend),
+            identity: self.identity.clone(),
+            original,
+            warnings: Vec::new(),
+            polygons: Arc::default(),
+        }
+    }
+
     /// Apply UI state without discarding the evaluated scene or its polygon data.
     pub(crate) fn with_view_delta(&self, delta: ba_blend::BlockDelta) -> ba_blend::Result<Self> {
         Ok(Self {
@@ -8024,7 +8035,7 @@ impl TransformFrame {
     }
 
     pub(crate) fn new(
-        file: &Blend<'_>, path: &Path, namespace: Id, previous_pose: &Snapshot,
+        file: &Blend<'_>, path: &Path, namespace: impl FnOnce() -> Id, previous_pose: Option<&Snapshot>,
         cache: &EvalCache, revision: u64, root: Option<u64>,
     ) -> Self {
         let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
@@ -8048,7 +8059,12 @@ impl TransformFrame {
         );
         let poses = rigs::transform_poses(file, dir, &objects, time);
         let mut scene = Scene { frame, subframe, ..Scene::default() };
-        let id = |old| key(namespace, b"OB", old);
+        // Only a previous graph or an external rigid-body playback consumes
+        // these graph keys. A transient transform solve indexes local IDs.
+        let namespace = (previous_pose.is_some() || rigid::has_world(source)).then(namespace);
+        let id = |old: u64| namespace.map_or_else(
+            || u128::from(old).to_le_bytes(), |namespace| key(namespace, b"OB", old),
+        );
         for object in &objects {
             if object.old == dicing_camera || membership.as_ref().is_none_or(|ids| ids.contains(&object.old)) {
                 let mut entity = Entity::new(id(object.old));
@@ -8058,7 +8074,7 @@ impl TransformFrame {
         }
         solve_worlds(
             file, dir, path.file_stem(), &mut scene, &objects, &poses, &influences, &id,
-            &mut warnings, Some(previous_pose), Some((&cache.5, revision)),
+            &mut warnings, previous_pose, Some((&cache.5, revision)),
         );
         Self {
             worlds: objects.into_iter().filter_map(|object| {

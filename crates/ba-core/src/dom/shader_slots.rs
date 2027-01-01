@@ -446,14 +446,27 @@ pub(super) fn install_import_slots(edit: &mut Edit, mesh: u64, object: u64, mate
         return Ok(());
     }
     validate_import_slots(materials.len())?;
-    // Each old append allocated these three arrays afresh. Leave the same
-    // address gaps for the intermediate tables, none of which survives.
-    edit.take_addresses((materials.len() - 1) * 3)?;
+    let count = materials.len();
+    let key = Key::id(object);
+    // The old append replaced both pointer tables but reused the padded
+    // matbits block whenever its logical size caught up with that padding.
+    // Reserve the discarded tables' addresses in the same order.
+    let earlier = count - 1;
+    edit.take_addresses(earlier * 3 - earlier / 4 - usize::from(count % 4 == 0))?;
+    let bits = vec![0; count];
+    if count % 4 == 0 {
+        write_raw_field(edit, key, object, "matbits", &bits)?;
+    }
     let mut pointers: Vec<_> = materials.iter().map(|material| material.map_or(0, Handle::old)).collect();
     write_mesh_table(edit, mesh, &pointers)?;
     pointers.fill(0);
-    let bits = vec![0; materials.len()];
-    write_object_table(edit, object, &pointers, &bits, 1)
+    let pointers = encode_pointers(edit.file.header(), &pointers);
+    write_raw_field(edit, key, object, "mat", &pointers)?;
+    if count % 4 != 0 {
+        write_raw_field(edit, key, object, "matbits", &bits)?;
+    }
+    edit.int(key, "totcol", count as i64)?;
+    edit.int(key, "actcol", 1)
 }
 
 pub(super) fn validate_import_slots(count: usize) -> Result<()> {

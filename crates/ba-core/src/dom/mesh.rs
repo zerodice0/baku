@@ -69,6 +69,16 @@ impl MeshGeometry {
     }
 }
 
+/// Owned import columns with topology and layer bounds checked off the edit thread.
+pub struct ImportGeometry(BuiltGeometry<'static>);
+
+impl ImportGeometry {
+    pub fn prepare(geometry: MeshGeometry, slots: usize) -> Result<Self> {
+        super::shader_slots::validate_import_slots(slots)?;
+        build_geometry(geometry, slots as i64, EdgeOrder::FaceLoops, None).map(Self)
+    }
+}
+
 struct BuiltGeometry<'a> {
     bounded_positions: bool,
     positions: Cow<'a, [[f32; 3]]>,
@@ -2082,18 +2092,22 @@ impl NativeEngine {
         &mut self,
         mesh: Handle,
         object: Handle,
-        geometry: MeshGeometry,
+        geometry: ImportGeometry,
         slots: &[Option<Handle>],
-    ) -> Result<()> {
-        super::shader_slots::validate_import_slots(slots.len())?;
+    ) -> Result<bool> {
         let mesh = self.mesh_target_write(mesh)?;
-        let plan = self.build_replace_plan_with_slots(
-            mesh, geometry, false, Vec::new(), false, GeometrySharing::None,
-            EdgeOrder::FaceLoops, Some(slots.len() as i64),
+        let me = self.value(mesh)?;
+        let schema = require_modern_mesh(self.document(), me)?;
+        require_rewritable_mesh(me, geometry.0.counts(), false)?;
+        let inspect = inspect_attrs(me, &schema)?;
+        let plan = self.build_column_plan(
+            me, schema, inspect, geometry.0, Vec::new(), GeometrySharing::None, false,
         )?;
+        let typed = plan.topology_proof == Some(super::MeshTopologyProof::Typed);
         self.apply_plan_between(plan, true, |e| {
             super::shader_slots::install_import_slots(e, mesh.old(), object.old(), slots)
-        }, |_| Ok(()))
+        }, |_| Ok(()))?;
+        Ok(typed)
     }
 
     /// Detach the mesh's Key data-block without deleting it.
@@ -2520,26 +2534,10 @@ impl NativeEngine {
         sharing: GeometrySharing<'a>,
         edge_order: EdgeOrder,
     ) -> Result<RewritePlan> {
-        self.build_replace_plan_with_slots(
-            mesh, geometry, drop_incompatible, extra_attrs, preserve_bmesh_layers, sharing, edge_order, None,
-        )
-    }
-
-    fn build_replace_plan_with_slots<'a>(
-        &self,
-        mesh: Handle,
-        geometry: impl Into<GeometryInput<'a>>,
-        drop_incompatible: bool,
-        extra_attrs: Vec<OutAttr>,
-        preserve_bmesh_layers: bool,
-        sharing: GeometrySharing<'a>,
-        edge_order: EdgeOrder,
-        slots: Option<i64>,
-    ) -> Result<RewritePlan> {
         let doc = self.document();
         let me = self.value(mesh)?;
         let schema = require_modern_mesh(doc, me)?;
-        let material_slots = slots.unwrap_or_else(|| me.int("totcol").max(0));
+        let material_slots = me.int("totcol").max(0);
         let evaluated_edges = match sharing {
             GeometrySharing::MatchingColumns(indices) => Some(indices),
             _ => None,
@@ -4955,18 +4953,25 @@ mod tests {
             material_indices: vec![2],
             ..Default::default()
         };
-        let write = |fused: bool| -> Result<Vec<u8>> {
+        let write = |fused: bool, count: usize| -> Result<Vec<u8>> {
             let mut engine = NativeEngine::new()?;
             engine.transaction(|engine| engine.defer_edit_no_flush(|engine| {
                 let first = engine.create(Kind::Material, "First")?;
                 let last = engine.create(Kind::Material, "Last")?;
                 let (mesh, object) = engine.create_mesh_object("Imported")?;
+                let mut slots = vec![None; count];
+                slots[0] = Some(first);
+                slots[count - 1] = Some(last);
                 if fused {
-                    engine.mesh_install_import(mesh, object, geometry.clone(), &[Some(first), None, Some(last)])?;
+                    engine.mesh_install_import(mesh, object, ImportGeometry::prepare(geometry.clone(), count)?, &slots)?;
                 } else {
-                    engine.append_material(mesh, first)?;
-                    engine.append_empty_material_slot(mesh)?;
-                    engine.append_material(mesh, last)?;
+                    for slot in slots {
+                        if let Some(material) = slot {
+                            engine.append_material(mesh, material)?;
+                        } else {
+                            engine.append_empty_material_slot(mesh)?;
+                        }
+                    }
                     engine.mesh_replace_owned(mesh, geometry.clone(), false)?;
                 }
                 // Subsequent allocations must see the same highest address.
@@ -4975,7 +4980,9 @@ mod tests {
             }))?;
             Ok(engine.exact_save().to_vec())
         };
-        assert_eq!(write(true)?, write(false)?);
+        for count in [3, 4, 5, 8, 9] {
+            assert_eq!(write(true, count)?, write(false, count)?, "{count} slots");
+        }
         Ok(())
     }
 

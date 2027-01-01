@@ -863,6 +863,7 @@ pub(super) enum MeshTopologyProof {
 struct MeshTopologyEdits {
     base: u64,
     plain_base: bool,
+    import_only: bool,
     meshes: im::HashMap<u64, MeshTopologyProof>,
     /// Meshes written since a command boundary last checked them. Any edit
     /// that could change a checked cage drops this whole record instead.
@@ -876,7 +877,7 @@ struct MeshTopologyEdits {
 impl MeshTopologyEdits {
     fn new(base: u64, plain_base: bool) -> Self {
         Self {
-            base, plain_base, meshes: Default::default(), unchecked: Default::default(), validated: false,
+            base, plain_base, import_only: false, meshes: Default::default(), unchecked: Default::default(), validated: false,
             positions: Default::default(), unlinked_copies: Default::default(), new_objects: Default::default(),
         }
     }
@@ -1610,7 +1611,7 @@ impl Document {
             // Only edit paths needing a validated plain-mesh basis pay for
             // the proof; an open/read never scans all polygon columns.
             self.plain_mesh_validated = NativeEngine::validate_plain_mesh_scene(
-                self.blend(), &self.path, (self.file.namespace(), self.file.document_id()), false,
+                self.blend(), &self.path, || (self.file.namespace(), self.file.document_id()), false,
             );
         }
         let was_plain = self.plain_mesh_validated;
@@ -1677,7 +1678,7 @@ impl Document {
                 // Confined lowering never records a shared render plan. Verify
                 // the authored basis here while the modifier list is unchanged.
                 && NativeEngine::validate_plain_mesh_scene(
-                    self.file.blend(), &self.path, (self.file.namespace(), self.file.document_id()), false,
+                    self.file.blend(), &self.path, || (self.file.namespace(), self.file.document_id()), false,
                 ));
 
         if self.editor_undo.is_some() {
@@ -1721,12 +1722,7 @@ impl Document {
             sidecar.apply_delta_unlowered(finished.delta, relation_basis)?;
         } else {
             let new_blend = self.file.blend().with_delta(finished.delta)?;
-            self.file = Arc::new(crate::blend_bridge::BlendSidecar::from_parts(
-                new_blend,
-                self.file.namespace(),
-                self.file.document_id(),
-                relation_basis,
-            ));
+            self.file = Arc::new(self.file.with_unlowered_blend(new_blend, relation_basis));
         }
 
         self.cache
@@ -1937,12 +1933,7 @@ impl Document {
         let lifetimes = Lifetimes::for_blend(&blend, next_addr, fresh, Some(previous));
         let driver_state = Arc::new(previous.driver_state.next(&blend));
         let empty_graph = empty_snapshot();
-        let sidecar = Arc::new(crate::blend_bridge::BlendSidecar::from_parts(
-            blend,
-            previous.file.namespace(),
-            previous.file.document_id(),
-            Arc::clone(&empty_graph),
-        ));
+        let sidecar = Arc::new(previous.file.with_unlowered_blend(blend, Arc::clone(&empty_graph)));
         Self {
             pending_frame: previous.pending_frame,
             pending_bind: previous.pending_bind,
@@ -2064,8 +2055,10 @@ impl Document {
         let root = self.lazy.scoped_geometry_transforms.get_or_init(|| {
             crate::blend_bridge::TransformFrame::needs_scoped_geometry(blend)
         }).then_some(object);
+        let previous = self.file.original();
         let frame = Arc::new(crate::blend_bridge::TransformFrame::new(
-            blend, &self.path, self.file.namespace(), self.file.original(),
+            blend, &self.path, || self.file.namespace(),
+            (previous.root() != empty_snapshot().root()).then_some(previous.as_ref()),
             &self.eval_cache, self.plan_rev, root,
         ));
         if root.is_none() && (frame.file_independent || !confined) {
@@ -2571,7 +2564,7 @@ impl NativeEngine {
     fn validate_plain_mesh_scene(
         blend: &Blend<'static>,
         path: &Path,
-        (namespace, document_id): (ba_scene_graph::Id, ba_scene_graph::Id),
+        identity: impl FnOnce() -> (ba_scene_graph::Id, ba_scene_graph::Id),
         allow_resolved_libraries: bool,
     ) -> bool {
         let has_external_geometry = if allow_resolved_libraries {
@@ -2617,6 +2610,7 @@ impl NativeEngine {
             }
             let metadata = blend.with_delta(edit.finish_meta()?.delta)?;
             let dir = path.parent().unwrap_or_else(|| Path::new("."));
+            let (namespace, document_id) = identity();
             let loaded = crate::blend_bridge::load_blend_cached_rev(
                 metadata, dir, path.file_stem(), Some(namespace), Some(document_id), None, None, false,
             )?;
@@ -2801,6 +2795,22 @@ impl NativeEngine {
             self.doc.mesh_topology = Some(basis);
         }
         Ok(published.value)
+    }
+
+    /// Keep known-good authored cages through the remaining edits of a mixed
+    /// import. Only the import validator can use these proofs; placements,
+    /// animation, existing dependencies and deformers still need their checks.
+    pub fn record_imported_meshes(&mut self, meshes: Vec<WrittenMesh>) {
+        let mut basis = MeshTopologyEdits::new(self.doc.plan_rev, false);
+        basis.import_only = true;
+        for WrittenMesh { mesh, typed, new } in meshes {
+            if new && typed {
+                basis.meshes.insert(mesh.old(), MeshTopologyProof::Typed);
+            }
+        }
+        if !basis.meshes.is_empty() {
+            self.doc.mesh_topology = Some(basis);
+        }
     }
 
     /// Whether the writer of `mesh`'s geometry checked every render input column.
@@ -3193,7 +3203,7 @@ impl NativeEngine {
 
     fn can_defer_topology_evaluation(&self) -> bool {
         let Some(edits) = &self.doc.mesh_topology else { return false };
-        if !self.doc.dirty || !self.doc.stacks.is_empty() || self.doc.pending_frame.is_some()
+        if edits.import_only || !self.doc.dirty || !self.doc.stacks.is_empty() || self.doc.pending_frame.is_some()
             || self.doc.pending_bind.is_some() || !self.doc.pending_studio_props.is_empty()
             || self.transaction_pending_link.is_some() || self.has_live_observers() || self.renderer.is_some()
         {
@@ -3587,7 +3597,13 @@ impl NativeEngine {
                         transforms.push(old);
                     }
                 }
-                "Mesh" => meshes.push(old),
+                "Mesh" => {
+                    if !doc.mesh_topology.as_ref().is_some_and(|proofs| {
+                        proofs.import_only && proofs.meshes.get(&old) == Some(&MeshTopologyProof::Typed)
+                    }) {
+                        meshes.push(old);
+                    }
+                }
                 "Curve" | "Camera" | "Light" | "Collection" | "Material" | "Image"
                     | "bNodeTree" | "bAction" | "bArmature" | "Key" | "CacheFile" => {}
                 _ => return false,
@@ -3605,7 +3621,9 @@ impl NativeEngine {
     /// Validate imported authored data at the command rollback point. Unknown
     /// dependency patterns use the same evaluation/error path as ordinary edits.
     pub fn validate_import_edits(&mut self, checkpoint: &Checkpoint) -> Result<()> {
-        self.validate_command_edits_impl(checkpoint, true)
+        let result = self.validate_command_edits_impl(checkpoint, true);
+        self.doc.mesh_topology.take_if(|proofs| proofs.import_only);
+        result
     }
 
     /// Validate at the command boundary while its rollback point is still
@@ -3641,7 +3659,7 @@ impl NativeEngine {
                 self.materialize_pending_link()?;
                 if Self::validate_plain_mesh_scene(
                     self.doc.blend(), &self.doc.path,
-                    (self.doc.file.namespace(), self.doc.file.document_id()), true,
+                    || (self.doc.file.namespace(), self.doc.file.document_id()), true,
                 ) {
                     return Ok(());
                 }

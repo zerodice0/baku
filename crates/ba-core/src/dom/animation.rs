@@ -554,19 +554,24 @@ fn encode_bezts(
         return Err(ShimError::value("non-finite keyframe"));
     }
     let layout = layout()?;
+    Ok((layout, write_bezts(layout, endian, keys, smoothing, cycle, constant, None)?))
+}
+
+fn write_bezts(
+    layout: BezLayout, endian: Endian, keys: &[KeyData],
+    smoothing: bool, cycle: bool, constant: bool, template: Option<&[u8]>,
+) -> Result<Vec<u8>> {
     let len = layout.size.checked_mul(keys.len()).ok_or_else(|| ShimError::range("block size overflow"))?;
     if i64::try_from(len).is_err() || i64::try_from(keys.len()).is_err() {
         return Err(ShimError::range("invalid block size"));
     }
     let mut payload = Vec::new();
     payload.try_reserve_exact(len).map_err(|_| ShimError::range("out of memory allocating block"))?;
-    payload.resize(len, 0);
-    let bytes = payload.as_mut_slice();
+    if template.is_none() {
+        payload.resize(len, 0);
+    }
     let handles = fcurve_handles(keys, smoothing, cycle, constant);
     for (i, key) in keys.iter().enumerate() {
-        let base = i
-            .checked_mul(layout.size)
-            .ok_or_else(|| ShimError::range("keyframe array overflow"))?;
         let prev = i.checked_sub(1).and_then(|j| keys.get(j));
         let next = keys.get(i + 1);
         let dx0 = prev.map_or_else(
@@ -577,13 +582,17 @@ fn encode_bezts(
         if dx0 < 0.0 || dx1 < 0.0 {
             return Err(ShimError::range("unordered keyframes"));
         }
+        if let Some(row) = template {
+            payload.extend_from_slice(row);
+        }
+        let row = &mut payload[i * layout.size..][..layout.size];
         let [left, right] = handles[i];
         let coords = [
             left[0], left[1], 0.0, key.frame, key.value, 0.0, right[0], right[1], 0.0,
         ];
-        let at = base + layout.vec.offset;
+        let at = layout.vec.offset;
         let end = at.checked_add(36).ok_or_else(|| ShimError::invalid("field offset overflow"))?;
-        let destination = bytes.get_mut(at..end).ok_or_else(|| ShimError::invalid("field outside block"))?;
+        let destination = row.get_mut(at..end).ok_or_else(|| ShimError::invalid("field outside block"))?;
         if matches!(endian, Endian::Little) == cfg!(target_endian = "little") {
             destination.copy_from_slice(bytemuck::cast_slice(&coords));
         } else {
@@ -595,43 +604,29 @@ fn encode_bezts(
                 slot.copy_from_slice(&encoded);
             }
         }
-        put_optional_uint(
-            bytes,
-            base,
-            layout.ipo,
-            u64::from(key.interpolation),
-            endian,
-        )?;
-        put_optional_uint(
-            bytes,
-            base,
-            layout.h1,
-            u64::from(key.handle_left_type),
-            endian,
-        )?;
-        put_optional_uint(
-            bytes,
-            base,
-            layout.h2,
-            u64::from(key.handle_right_type),
-            endian,
-        )?;
-        put_optional_uint(bytes, base, layout.f1, u64::from(key.f1), endian)?;
-        put_optional_uint(bytes, base, layout.f2, u64::from(key.f2), endian)?;
-        put_optional_uint(bytes, base, layout.f3, u64::from(key.f3), endian)?;
-        put_optional_uint(bytes, base, layout.key_type, u64::from(key.key_type), endian)?;
-        put_optional_uint(bytes, base, layout.easing, u64::from(key.easing), endian)?;
-        if let Some(field) = layout.back {
-            put_f32(bytes, base + field.offset, key.back, endian)?;
-        }
-        if let Some(field) = layout.amplitude {
-            put_f32(bytes, base + field.offset, key.amplitude, endian)?;
-        }
-        if let Some(field) = layout.period {
-            put_f32(bytes, base + field.offset, key.period, endian)?;
+        if template.is_none() {
+            write_bezt_metadata(row, layout, key, endian)?;
         }
     }
-    Ok((layout, payload))
+    Ok(payload)
+}
+
+fn write_bezt_metadata(row: &mut [u8], layout: BezLayout, key: &KeyData, endian: Endian) -> Result<()> {
+    for (field, value) in [
+        (layout.ipo, key.interpolation), (layout.h1, key.handle_left_type),
+        (layout.h2, key.handle_right_type), (layout.f1, key.f1), (layout.f2, key.f2), (layout.f3, key.f3),
+        (layout.key_type, key.key_type), (layout.easing, key.easing),
+    ] {
+        put_optional_uint(row, 0, field, u64::from(value), endian)?;
+    }
+    for (field, value) in [
+        (layout.back, key.back), (layout.amplitude, key.amplitude), (layout.period, key.period),
+    ] {
+        if let Some(field) = field {
+            put_f32(row, field.offset, value, endian)?;
+        }
+    }
+    Ok(())
 }
 
 /// A run of ascending inserts on existing curves. Store key data, not another
@@ -2212,11 +2207,15 @@ impl NativeEngine {
                     }
                     Ok(())
                 };
+                let path_field = fcurve_path_field(e.file)?;
+                let layout = bez_layout(e.file)?;
+                let endian = e.file.header().endian;
+                let mut template = vec![0; layout.size];
+                let defaults = KeyData { interpolation: 1, ..KeyData::new(0.0, 0.0) };
+                write_bezt_metadata(&mut template, layout, &defaults, endian)?;
+                let encode = |keys: &[KeyData]| write_bezts(layout, endian, keys, true, false, true, Some(&template));
                 let frame_count = prepared.iter().map(|(_, width, frames, _)| width * frames.len()).sum::<usize>();
                 if count > 1 && frame_count >= 4096 && rayon::current_num_threads() > 1 {
-                    let path_field = fcurve_path_field(e.file)?;
-                    let layout = bez_layout(e.file)?;
-                    let endian = e.file.header().endian;
                     let components: Vec<_> = prepared.iter().flat_map(|(path, width, frames, rows)| {
                         (0..*width).map(move |axis| (path, axis, frames.as_slice(), *rows))
                     }).collect();
@@ -2228,7 +2227,7 @@ impl NativeEngine {
                             keys.extend(frames.iter().zip(rows).map(|(&frame, (_, row))| KeyData {
                                 interpolation: 1, ..KeyData::new(frame, row.as_ref()[axis])
                             }));
-                            encode_bezts(|| Ok(layout), endian, keys, true, false, true).map(|(_, payload)| payload)
+                            encode(keys)
                         }).collect();
                         for (&(path, axis, frames, _), payload) in curves.iter().zip(encoded) {
                             let count = frames.len();
@@ -2246,7 +2245,9 @@ impl NativeEngine {
                             keys.extend(frames.iter().zip(*rows).map(|(&frame, (_, row))| KeyData {
                                 interpolation: 1, ..KeyData::new(frame, row.as_ref()[component])
                             }));
-                            let curve = create_fcurve(e, container.namespace_owner, path, component as i32, &keys)?;
+                            let namespace = container.namespace_owner;
+                            let old = e.add_shared_data(namespace, layout.sdna, keys.len(), encode(&keys)?.into())?.old;
+                            let curve = write_new_fcurve(e, namespace, path, path_field, component as i32, keys.len(), old)?;
                             link_curve(e, curve)?;
                         }
                     }
@@ -4407,6 +4408,18 @@ mod tests {
 
     #[test]
     fn parallel_keyframe_batch_has_serial_save_bytes() -> Result<()> {
+        let engine = NativeEngine::new()?;
+        let layout = bez_layout(engine.document())?;
+        let endian = engine.document().header().endian;
+        let keys = [(-0.5, -0.0), (8.5, 4.0), (22.0, 2.0)]
+            .map(|(frame, value)| KeyData { interpolation: 1, ..KeyData::new(frame, value) });
+        let mut template = vec![0; layout.size];
+        write_bezt_metadata(&mut template, layout, &keys[0], endian)?;
+        assert_eq!(
+            write_bezts(layout, endian, &keys, true, false, true, Some(&template))?,
+            encode_bezts(|| Ok(layout), endian, &keys, true, false, true)?.1,
+        );
+
         let write = |threads| {
             rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap().install(|| -> Result<Vec<u8>> {
                 let mut engine = NativeEngine::new()?;

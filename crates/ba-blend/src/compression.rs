@@ -511,9 +511,9 @@ fn seekable(input: &[u8], limit: usize) -> Option<Result<Vec<u8>>> {
     if std::thread::available_parallelism().ok()?.get() < 2 {
         return None;
     }
-    let mut out = Vec::new();
-    out.try_reserve_exact(size).ok()?;
-    out.resize(size, 0);
+    // Let the allocator supply zeroed pages; a separate resize faults in
+    // the whole output serially before any of the decoder workers can run.
+    let mut out = bytemuck::allocation::try_zeroed_vec::<u8>(size).ok()?;
     let mut source = data;
     let mut target = out.as_mut_slice();
     let mut jobs: Vec<_> = entries.iter().map(|record| {

@@ -6,7 +6,11 @@ fn deferred_open_identity_uses_the_original_bytes_after_replacement() -> Result<
     let path = dir.path().join("scene.blend");
     let replacement = dir.path().join("new.blend");
     let original = ResetSpec { factory: true, ..Default::default() }.encode()?;
-    let blend = Blend::parse(&original)?;
+    let mut original = NativeEngine::from_bytes(&original)?;
+    // Armatures rule out the plain-mesh lowering path: this test reads an
+    // authored scene's transforms without publishing a graph.
+    original.create(Kind::Armature, "Rig")?;
+    let blend = original.document();
     let owner = blend.ids("OB").next().unwrap().old();
     let old = blend.max_block_address() + 8;
     // Large enough for the private-map path where the test filesystem supports cloning.
@@ -23,13 +27,22 @@ fn deferred_open_identity_uses_the_original_bytes_after_replacement() -> Result<
     })?;
     std::fs::write(&path, padded.to_bytes(Compression::Raw)?)?;
     std::fs::write(&replacement, ResetSpec { factory: true, width: 424, ..Default::default() }.encode()?)?;
-    let eager = NativeEngine::open(&path)?;
+    let mut eager = NativeEngine::open(&path)?;
     let replacement_id = NativeEngine::open(&replacement)?.doc.file.document_id();
     let mut deferred = NativeEngine::new()?;
     deferred.file_open_with_layout(&path, true, false)?;
     assert!(deferred.doc.file.identity_is_deferred());
     std::fs::rename(&replacement, &path)?;
 
+    let edit = |engine: &mut NativeEngine| -> Result<[f32; 16]> {
+        let _checkpoint = engine.checkpoint();
+        let cube = engine.find(Kind::Object, "Cube")?;
+        let light = engine.find(Kind::Object, "Light")?;
+        engine.set_ptr(cube, "parent", Some(light))?;
+        engine.object_world_matrix(cube)
+    };
+    assert_eq!(edit(&mut deferred)?.map(f32::to_bits), edit(&mut eager)?.map(f32::to_bits));
+    assert!(deferred.doc.file.identity_is_deferred());
     assert_eq!(deferred.doc.file.document_id(), eager.doc.file.document_id());
     assert_eq!(deferred.doc.file.namespace(), eager.doc.file.namespace());
     assert_ne!(deferred.doc.file.document_id(), replacement_id);

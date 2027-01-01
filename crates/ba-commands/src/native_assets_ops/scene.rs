@@ -6,7 +6,7 @@ use super::model::{
 };
 use ba_core::dom::{
     Handle, Kind, MeshPublish, NativeEngine, Result as DomResult, ShimError, StorageField, WrittenMesh,
-    mesh::MeshGeometry,
+    mesh::{ImportGeometry, MeshGeometry},
 };
 use ba_protocol::{CommandError, ErrorCode};
 use glam::{EulerRot, Mat3, Mat4, Quat, Vec3};
@@ -1321,6 +1321,45 @@ fn prepare_material_slots(
     (slots, indices)
 }
 
+fn prepare_import_geometry(
+    mesh: &mut Mesh,
+    shading: Option<(Vec<bool>, Vec<bool>)>,
+    material_indices: Vec<i32>,
+    slots: usize,
+) -> DomResult<ImportGeometry> {
+    let (sharp_face, mut sharp_edge) = mesh.sharp_faces.take()
+        .map_or_else(|| shading.unwrap_or_default(), |sharp| (sharp, Vec::new()));
+    let mut edges: Vec<[i32; 2]> = bytemuck::allocation::cast_vec(std::mem::take(&mut mesh.edges));
+    if !sharp_edge.is_empty() && !edges.is_empty() {
+        let explicit = std::mem::take(&mut edges);
+        let reserved = sharp_edge.len() + explicit.len();
+        let mut seen = rustc_hash::FxHashSet::with_capacity_and_hasher(reserved, Default::default());
+        edges.reserve(reserved);
+        for face in mesh.face_offsets.windows(2) {
+            let ring = &mesh.corners[face[0] as usize..face[1] as usize];
+            for (&a, &b) in ring.iter().zip(ring.iter().cycle().skip(1)) {
+                let edge = [a.min(b) as i32, a.max(b) as i32];
+                if seen.insert(edge) { edges.push(edge); }
+            }
+        }
+        for [a, b] in explicit {
+            let edge = [a.min(b), a.max(b)];
+            if seen.insert(edge) { edges.push(edge); }
+        }
+    }
+    if !edges.is_empty() && !sharp_edge.is_empty() { sharp_edge.resize(edges.len(), false); }
+    ImportGeometry::prepare(MeshGeometry {
+        positions: std::mem::take(&mut mesh.positions),
+        edges,
+        face_offsets: bytemuck::allocation::cast_vec(std::mem::take(&mut mesh.face_offsets)),
+        corner_verts: bytemuck::allocation::cast_vec(std::mem::take(&mut mesh.corners)),
+        uvs: std::mem::take(&mut mesh.uvs),
+        material_indices,
+        sharp_face,
+        sharp_edge,
+    }, slots)
+}
+
 /// A name an ID of this document can carry: no NUL, never empty, and no
 /// longer than the file's own `ID.name` holds after its two-letter code.
 pub(super) fn id_name(engine: &NativeEngine, name: &str, fallback: &str) -> String {
@@ -2146,67 +2185,34 @@ pub fn build(
                 return None;
             }
             let placements: Vec<_> = batch.par_iter_mut().map_init(PrepareScratch::default, |scratch, (_, mesh, point_normals)| {
-                prepare(mesh, options.merge_vertices, point_normals.is_some(), scratch)
-                    .map(|prepared| (prepared, prepare_material_slots(mesh, &materials, options.merge_material_slots)))
+                let (placement, shading) = prepare(mesh, options.merge_vertices, point_normals.is_some(), scratch)?;
+                let (slots, indices) = prepare_material_slots(mesh, &materials, options.merge_material_slots);
+                let blender_normals = mesh.sharp_faces.is_some();
+                let base_positions = (!mesh.morph_targets.is_empty()).then(|| mesh.positions.clone());
+                let corner_count = mesh.corners.len();
+                let geometry = prepare_import_geometry(mesh, shading, indices, slots.len());
+                Ok::<_, String>((placement, slots, blender_normals, base_positions, corner_count, geometry))
             }).collect();
             Some(batch.into_iter().zip(placements))
         }).flatten();
         for ((index, mut mesh, point_normals), prepared) in prepared {
-            let (((location, rotation, scale), shading), (used, material_indices)) = prepared.map_err(ShimError::value)?;
+            let ((location, rotation, scale), used, blender_normals, base_positions, corner_count, geometry) =
+                prepared.map_err(ShimError::value)?;
             let name = id_name(engine, &mesh.name, "Mesh");
             let (data, object) = engine.create_mesh_object(&name)?;
-            let blender_normals = mesh.sharp_faces.is_some();
-            let (sharp_face, sharp_edge) = match mesh.sharp_faces.take() {
-                Some(sharp) => (sharp, Vec::new()),
-                None => shading.unwrap_or_default(),
-            };
             let skin_weights = std::mem::take(&mut mesh.weights);
             let extra_uvs = std::mem::take(&mut mesh.extra_uvs);
             let colors = std::mem::take(&mut mesh.colors);
             let custom_attrs = std::mem::take(&mut mesh.custom_attrs);
             let morph_targets = std::mem::take(&mut mesh.morph_targets);
             let variant_materials = std::mem::take(&mut mesh.variant_materials);
-            let base_positions = (!morph_targets.is_empty()).then(|| mesh.positions.clone());
-            let corner_count = mesh.corners.len();
-            let mut edges: Vec<[i32; 2]> = bytemuck::allocation::cast_vec(mesh.edges);
-            if !sharp_edge.is_empty() && !edges.is_empty() {
-                let explicit = std::mem::take(&mut edges);
-                let reserved = sharp_edge.len() + explicit.len();
-                let mut seen = rustc_hash::FxHashSet::with_capacity_and_hasher(reserved, Default::default());
-                edges.reserve(reserved);
-                for face in mesh.face_offsets.windows(2) {
-                    let ring = &mesh.corners[face[0] as usize..face[1] as usize];
-                    for (&a, &b) in ring.iter().zip(ring.iter().cycle().skip(1)) {
-                        let edge = [a.min(b) as i32, a.max(b) as i32];
-                        if seen.insert(edge) { edges.push(edge); }
-                    }
-                }
-                for [a, b] in explicit {
-                    let edge = [a.min(b), a.max(b)];
-                    if seen.insert(edge) { edges.push(edge); }
-                }
-            }
-            let mut sharp_edge = sharp_edge;
-            if !edges.is_empty() && !sharp_edge.is_empty() { sharp_edge.resize(edges.len(), false); }
-            engine.mesh_install_import(
-                data,
-                object,
-                MeshGeometry {
-                    positions: mesh.positions,
-                    edges,
-                    face_offsets: bytemuck::allocation::cast_vec(mesh.face_offsets),
-                    corner_verts: bytemuck::allocation::cast_vec(mesh.corners),
-                    uvs: mesh.uvs,
-                    material_indices,
-                    sharp_face,
-                    sharp_edge,
-                },
-                &used,
-            )?;
-            if plain {
-                // Float split normals below validate shape and finiteness; they do
+            let typed = engine.mesh_install_import(data, object, geometry?, &used)?
+                && point_normals.is_none() && (!blender_normals || mesh.normals.is_empty())
+                && extra_uvs.is_empty() && colors.is_empty() && custom_attrs.is_empty();
+            if plain || typed {
+                // Float split normals validate shape and finiteness, and do
                 // not change the topology or invalidate the typed cage proof.
-                written.push(WrittenMesh { mesh: data, typed: engine.mesh_write_is_typed(data), new: true });
+                written.push(WrittenMesh { mesh: data, typed, new: true });
             }
             use ba_core::dom::{MeshAttributeDomain, MeshAttributeType};
             // Write secondary UV layers (TEXCOORD_1+)
@@ -2796,6 +2802,12 @@ pub fn build(
     // Retain the writer's column proof across placement and selection so the
     // command boundary doesn't tessellate these static meshes again.
     engine.transaction(|engine| {
-        if plain { engine.publish_meshes(write) } else { write(engine).map(|done| done.value) }
+        if plain {
+            engine.publish_meshes(write)
+        } else {
+            let published = write(engine)?;
+            engine.record_imported_meshes(published.meshes);
+            Ok(published.value)
+        }
     }).map_err(Into::into)
 }
