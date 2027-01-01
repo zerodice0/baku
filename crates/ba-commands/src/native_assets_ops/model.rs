@@ -286,6 +286,10 @@ pub(super) fn transform_normal(transform: DMat3, normal: [f32; 3]) -> [f32; 3] {
     (transform * Vec3::from_array(normal).as_dvec3()).normalize_or_zero().as_vec3().to_array()
 }
 
+pub(super) fn normalize_import_normal(normal: [f32; 3]) -> [f32; 3] {
+    Vec3::from_array(normal).as_dvec3().normalize_or_zero().as_vec3().to_array()
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Mesh {
     pub name: String,
@@ -490,6 +494,10 @@ impl Mesh {
     /// Reject what no format may carry and drop what no mesh may hold: a face
     /// with fewer than three distinct vertices.
     pub fn sanitize(&mut self) -> Result<usize, String> {
+        self.sanitize_mesh(false)
+    }
+
+    fn sanitize_mesh(&mut self, normals_normalized: bool) -> Result<usize, String> {
         if self.positions.iter().flatten().any(|v| !v.is_finite()) {
             return Err(format!("mesh '{}' has a non-finite position", self.name));
         }
@@ -514,13 +522,9 @@ impl Mesh {
         }
         // OBJ installs its file normals with Blender's single f32 normalization.
         // The other readers use the normalized model rows directly.
-        if self.sharp_faces.is_none() {
+        if self.sharp_faces.is_none() && !normals_normalized {
             for n in &mut self.normals {
-                *n = Vec3::from_array(*n)
-                    .as_dvec3()
-                    .normalize_or_zero()
-                    .as_vec3()
-                    .to_array();
+                *n = normalize_import_normal(*n);
             }
         }
         if self.face_offsets.is_empty() && !self.corners.is_empty() {
@@ -996,6 +1000,14 @@ impl Model {
     }
 
     pub fn sanitize(&mut self) -> Result<(), String> {
+        self.sanitize_models(false)
+    }
+
+    pub(super) fn sanitize_with_normalized_normals(&mut self) -> Result<(), String> {
+        self.sanitize_models(true)
+    }
+
+    fn sanitize_models(&mut self, normals_normalized: bool) -> Result<(), String> {
         if let Some(material) = self
             .materials
             .iter()
@@ -1006,7 +1018,8 @@ impl Model {
                 material.name
             ));
         }
-        let dropped: Vec<_> = self.meshes.par_iter_mut().map(Mesh::sanitize).collect();
+        let dropped: Vec<_> = self.meshes.par_iter_mut()
+            .map(|mesh| mesh.sanitize_mesh(normals_normalized)).collect();
         for (mesh, dropped) in self.meshes.iter().zip(dropped) {
             let dropped = dropped?;
             if dropped > 0 {

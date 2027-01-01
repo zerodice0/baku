@@ -189,7 +189,7 @@ fn unique_child_name(base: &str, existing: &[String]) -> String {
     }
 }
 
-fn unique_name_for_code(
+pub(super) fn unique_name_for_code(
     file: &Blend<'_>,
     code: &str,
     name: &str,
@@ -4380,6 +4380,28 @@ impl NativeEngine {
             return Err(ShimError::value("non-finite vector"));
         }
         self.set_json(h, key, json!(value))
+    }
+
+    /// Write an imported object's local placement as one authored edit.
+    pub fn set_object_placement(
+        &mut self, object: Handle, location: [f32; 3], rotation: [f32; 3], scale: [f32; 3],
+    ) -> Result<()> {
+        let record = self.value(object)?;
+        if record.ty() != "Object" || record.ptr("adt") != 0 {
+            self.set_vec(object, "location", &location)?;
+            self.set_vec(object, "rotation_euler", &rotation)?;
+            return self.set_vec(object, "scale", &scale);
+        }
+        if [location, rotation, scale].into_iter().flatten().any(|value| !value.is_finite()) {
+            return Err(ShimError::value("non-finite vector"));
+        }
+        self.writable(object)?;
+        let scale_field = if record.field("scale").is_some() { "scale" } else { "size" };
+        self.edit(|edit| {
+            edit.floats(object.key, "loc", &location)?;
+            edit.floats(object.key, "rot", &rotation)?;
+            edit.floats(object.key, scale_field, &scale)
+        })
     }
 
     fn get_scene_cycles_curves(&self, scene: Handle, key: &str) -> Result<Value> {

@@ -6,7 +6,7 @@ use super::{
         ArmatureMotion, BoneKeys, BoneMotion, Camera, Joint, Light, LightKind, Material, Mesh, Model,
         MorphMotion, MorphTarget, Motion, Projection, Skin, Target, Texture, UvTransform,
         VariantMapping, rows,
-        normal_transform, take_frames, transform_normal, y_up_to_z_up,
+        normal_transform, normalize_import_normal, take_frames, transform_normal, y_up_to_z_up,
     },
 };
 use ba_imaging::texture_cap::{TextureUse, cap_texture};
@@ -1035,6 +1035,16 @@ fn decode(
     let (variant_count, material_count) = (model.variants.len(), model.materials.len());
     // The fixed basis rotation preserves handedness, so there is no winding change.
     let normal_up = normal_transform(DMat3::from_mat4(up.as_dmat4()), false);
+    let normalize = |normal| {
+        // Keep both rounding steps of transform + model sanitization, but do
+        // them once per source row instead of once per referencing corner.
+        let transformed = transform_normal(normal_up, normal);
+        if transformed.into_iter().all(f32::is_finite) {
+            normalize_import_normal(transformed)
+        } else {
+            transformed
+        }
+    };
     let decode_mesh = |node: &gltf::Node<'_>, source: &gltf::Mesh<'_>, bound: Option<&[Mat4]>|
         -> Result<(Mesh, usize), String>
     {
@@ -1134,6 +1144,7 @@ fn decode(
             .unwrap_or_default();
         let mut morph_deltas: Vec<Vec<[f32; 3]>> = vec![Vec::new(); morph_count];
         let mut pending_up = Vec::new();
+        let mut transformed_normals = Vec::new();
         for (prim_idx, primitive) in source.primitives().enumerate() {
             let reader = primitive.reader(|buffer| buffers.get(buffer.index()).map(Cow::as_ref));
             let Some(positions) = primitive.get(&gltf::Semantic::Positions)
@@ -1322,6 +1333,14 @@ fn decode(
                 _ => {}
             }
             let triangles = triangle_count(mode, indices.len());
+            transformed_normals.clear();
+            let normal_rows = normals.as_ref().filter(|rows| triangles > rows.len() / 3);
+            if let Some(rows) = normal_rows {
+                transformed_normals.reserve(rows.len());
+                transformed_normals.extend((0..rows.len())
+                    .filter_map(|i| rows.get(i))
+                    .map(normalize));
+            }
             let slot = mesh.slots.len() as u32;
             mesh.slots.push(primitive.material().index());
             // Keep explicit mappings, including ones that name the default material.
@@ -1356,6 +1375,22 @@ fn decode(
             for column in extra_uv_bufs.iter_mut() { column.reserve(corners); }
             for column in color_bufs.iter_mut() { column.reserve(corners); }
             for (_, width, column) in custom_bufs.iter_mut() { column.reserve(corners * *width); }
+            if mode == Mode::Triangles && normal_rows.is_some()
+                && !has_uvs && extra_uv_bufs.is_empty() && color_bufs.is_empty() && custom_bufs.is_empty()
+            {
+                let start = mesh.corners.len();
+                if mesh.face_offsets.is_empty() && triangles != 0 {
+                    mesh.face_offsets.push(0);
+                }
+                mesh.face_offsets.extend((1..=triangles).map(|face| (start + 3 * face) as u32));
+                mesh.face_slots.extend(std::iter::repeat_n(slot, triangles));
+                for index in 0..corners {
+                    let vertex = indices.at(index);
+                    mesh.corners.push(base + vertex);
+                    mesh.normals.push(transformed_normals.get(vertex as usize).copied().unwrap_or_default());
+                }
+                continue;
+            }
             for i in 0..triangles {
                 let triangle = match mode {
                     Mode::Triangles => [i * 3, i * 3 + 1, i * 3 + 2],
@@ -1371,8 +1406,12 @@ fn decode(
                 mesh.face_slots.push(slot);
                 for i in triangle {
                     if has_normals {
-                        let normal = normals.as_ref().and_then(|normals| normals.get(i as usize));
-                        mesh.normals.push(normal.map_or([0.; 3], |n| transform_normal(normal_up, n)));
+                        let normal = if normal_rows.is_some() {
+                            transformed_normals.get(i as usize).copied()
+                        } else {
+                            normals.as_ref().and_then(|rows| rows.get(i as usize)).map(normalize)
+                        };
+                        mesh.normals.push(normal.unwrap_or([0.; 3]));
                     }
                     if has_uvs {
                         // glTF's v axis points down.
@@ -1453,7 +1492,7 @@ fn decode(
         } else {
             for face in unlit {
                 let corners = face * 3..face * 3 + 3;
-                let normal = transform_normal(normal_up, mesh.face_normal(corners.clone()).to_array());
+                let normal = normalize(mesh.face_normal(corners.clone()).to_array());
                 mesh.normals[corners].fill(normal);
             }
         }
@@ -1488,6 +1527,9 @@ fn decode(
     }
     let mut decoded = if jobs.len() > 1 {
         use rayon::prelude::*;
+        // Dispatch the heavy multi-primitive meshes early. This order is
+        // only for decoding; the node walk still installs every result.
+        jobs.sort_unstable_by_key(|(_, mesh)| std::cmp::Reverse(mesh.primitives().len()));
         jobs.into_par_iter().map(|(node, mesh)| {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| decode_mesh(&node, &mesh, None)))
                 .unwrap_or_else(|_| Err("the glTF file is malformed".into()));
@@ -1710,7 +1752,7 @@ fn decode(
             model.warnings.push(format!("{count} {what}"));
         }
     }
-    model.sanitize()?;
+    model.sanitize_with_normalized_normals()?;
     // COLOR_0 multiplies the base colour only if every mesh using that material
     // has the attribute. Include variant assignments as well as active slots.
     let mut color_usage = vec![[false; 2]; model.materials.len()];
@@ -2529,11 +2571,15 @@ fn bake(
     model.animations.push(label.clone());
     let mut curves = Vec::new();
     let mut morph_curves = Vec::new();
+    let mut first_input = None;
+    let mut shared_input = true;
     for channel in animation.channels() {
         let reader = channel.reader(|buffer| buffers.get(buffer.index()).map(Cow::as_ref));
         let bad = || format!("{label}: channel {} has no readable keys", channel.index());
         let sampler = channel.sampler();
-        let times = AccessorRows::<f32>::read(sampler.input(), buffers)
+        let input = sampler.input();
+        shared_input &= *first_input.get_or_insert(input.index()) == input.index();
+        let times = AccessorRows::<f32>::read(input, buffers)
             .ok_or_else(bad)?.into_column();
         let interpolation = sampler.interpolation();
         let per_key = if interpolation == gltf::animation::Interpolation::CubicSpline {
@@ -2613,8 +2659,9 @@ fn bake(
         model.import_frames.push(Vec::new());
         return Ok(());
     }
-    let times = || curves.iter().flat_map(|t| t.times.iter()).chain(morph_curves.iter().flat_map(|t| t.times.iter()))
-        .copied().map(|time| f64::from(time) * f64::from(fps));
+    let times = || curves.iter().map(|t| t.times.as_ref()).chain(morph_curves.iter().map(|t| t.times.as_ref()))
+        .take(if shared_input { 1 } else { usize::MAX })
+        .flatten().copied().map(|time| f64::from(time) * f64::from(fps));
     let (first, last) = times().fold((f64::INFINITY, f64::NEG_INFINITY), |(min, max), t| (min.min(t), max.max(t)));
     let mut frames = take_frames(first, last, times()).map_err(|e| format!("{label}: {e}"))?;
     let authored_frame = |time: f32| {
@@ -2646,9 +2693,11 @@ fn bake(
             steps.entry(frame.next_down().to_bits()).or_insert(time.next_down());
         }
     }
-    frames.extend(steps.keys().copied().map(f32::from_bits));
-    frames.sort_unstable_by(f32::total_cmp);
-    frames.dedup();
+    if !steps.is_empty() || standalone {
+        frames.extend(steps.keys().copied().map(f32::from_bits));
+        frames.sort_unstable_by(f32::total_cmp);
+        frames.dedup();
+    }
     let time_at = |frame: f32| steps.get(&frame.to_bits()).copied().unwrap_or(frame / fps);
     let first_frame = frames[0].floor() as i32;
     if !curves.is_empty() {
@@ -2738,6 +2787,9 @@ fn bake(
                 animation: index, first_frame, transforms: Vec::with_capacity(frames.len()),
             }))
         }).collect();
+        let joint_bases: Vec<_> = moving_joints.iter().map(|&(_, skin, joint)| {
+            joint_basis(model.skins[skin].joints[joint].parent, up)
+        }).collect();
         let mut bone_motions: Vec<BoneMotion> = moving_joints
             .iter()
             .map(|&(_, skin, joint)| BoneMotion {
@@ -2807,8 +2859,8 @@ fn bake(
             for (node, _, motion) in armature_motions.iter_mut().chain(&mut parent_motions) {
                 motion.transforms.push(rows(up * sampled[*node] * inverse_up));
             }
-            for (motion, &(node, skin, joint)) in bone_motions.iter_mut().zip(&moving_joints) {
-                let local = joint_basis(model.skins[skin].joints[joint].parent, up) * sampled[node];
+            for ((motion, &(node, _, _)), basis) in bone_motions.iter_mut().zip(&moving_joints).zip(&joint_bases) {
+                let local = *basis * sampled[node];
                 if !local.is_finite() {
                     return Err(format!("{label}: joint node {node} has a non-finite transform"));
                 }

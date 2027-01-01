@@ -2296,9 +2296,7 @@ pub fn build(
             }
             mesh_keys.push(targets);
             super::variants::store_mesh(engine, data, &variant_materials, &variant_indices, &used, &materials)?;
-            engine.set_vec(object, "location", &location)?;
-            engine.set_vec(object, "rotation_euler", &rotation)?;
-            engine.set_vec(object, "scale", &scale)?;
+            engine.set_object_placement(object, location, rotation, scale)?;
             if let Some(rig) = mesh.skin.and_then(|skin| rigs.get(skin)) {
                 engine.set_ptr(object, "parent", Some(rig.object))?;
                 bind_skin(engine, object, &skin_weights, rig.object, &rig.names)?;
@@ -2330,9 +2328,7 @@ pub fn build(
             let object = engine.create_object(&name, Some(data))?;
             let (location, rotation, scale) = decompose(src.transform)
                 .ok_or_else(|| ShimError::value("invalid OBJ curve transform"))?;
-            engine.set_vec(object, "location", &location)?;
-            engine.set_vec(object, "rotation_euler", &rotation)?;
-            engine.set_vec(object, "scale", &scale)?;
+            engine.set_object_placement(object, location, rotation, scale)?;
             curves.push(name_of(engine, data)?);
             objects.push(object);
         }
@@ -2354,9 +2350,7 @@ pub fn build(
                 ));
                 (m.w_axis.truncate().to_array(), [0.; 3], [1.; 3])
             });
-            engine.set_vec(object, "location", &location)?;
-            engine.set_vec(object, "rotation_euler", &rotation)?;
-            engine.set_vec(object, "scale", &scale)
+            engine.set_object_placement(object, location, rotation, scale)
         };
         let mut cameras = Vec::new();
         let (mut camera_objects, mut light_objects) = (Vec::new(), Vec::new());
@@ -2509,28 +2503,23 @@ pub fn build(
             if crate::native_script_ops::budget_expired() {
                 return Err(ShimError::invalid("import timed out (timeout_ms budget exceeded)"));
             }
-            engine.keyframes_insert_batch(
+            let label = model
+                .animations
+                .get(motion.animation)
+                .map_or("Animation", String::as_str);
+            let title = id_name(engine, &format!("{label}_{name}"), "Action");
+            engine.keyframes_insert_named_action(
                 object,
                 &[
                     ("location".to_owned(), locations),
                     ("rotation_euler".to_owned(), rotations),
                     ("scale".to_owned(), scales),
                 ],
+                &title,
+                motion.animation != 0,
             )?;
-            let Some((action, slot)) = engine.bound_action(object)? else {
-                continue;
-            };
-            let label = model
-                .animations
-                .get(motion.animation)
-                .map_or("Animation", String::as_str);
-            let title = id_name(engine, &format!("{label}_{name}"), "Action");
-            engine.set_json(action, "name", json!(title))?;
-            if motion.animation == 0 {
-                playing.insert(object, Some((action, slot)));
-            } else {
-                // Nothing plays it: it is kept through a save by its fake user.
-                engine.set_json(action, "use_fake_user", json!(true))?;
+            if motion.animation == 0 && let Some(action) = engine.bound_action(object)? {
+                playing.insert(object, Some(action));
             }
         }
         // One action per armature and take; object motion and pose channels share it.

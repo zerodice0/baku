@@ -114,12 +114,15 @@ fn scene_open_warnings(engine: &NativeEngine) -> Vec<String> {
     let mut warnings = Vec::new();
     engine.mesh_cache_open_warnings(&mut warnings);
     let document = engine.document();
-    let unresolved: BTreeSet<_> = document.linked_ids()
-        .filter(|id| document.get(id.old).is_some_and(|value| value.ty() == "ID"))
-        .map(|id| id.library)
-        .collect();
-    for library in document.libraries().filter(|library| unresolved.contains(&library.old)) {
-        warnings.push(format!("Unresolved linked datablocks in '{}'", library.path));
+    let mut libraries = document.libraries().peekable();
+    if libraries.peek().is_some() {
+        let unresolved: BTreeSet<_> = document.linked_ids()
+            .filter(|id| document.get(id.old).is_some_and(|value| value.ty() == "ID"))
+            .map(|id| id.library)
+            .collect();
+        for library in libraries.filter(|library| unresolved.contains(&library.old)) {
+            warnings.push(format!("Unresolved linked datablocks in '{}'", library.path));
+        }
     }
     for warning in scene_python_script_warnings(engine) {
         if !warnings.iter().any(|seen| seen == &warning) {

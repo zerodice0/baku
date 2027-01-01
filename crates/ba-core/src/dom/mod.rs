@@ -1421,16 +1421,16 @@ impl Document {
                 view_data(Some(&cache), Key::data(scene.old(), layer.old()), layer);
             }
         };
-        if defer_evaluation {
-            blend.index_object_names();
-        } else if blend.mapping().is_some_and(|mapping| mapping.len() >= 4 << 20) {
-            rayon::join(|| blend.index_object_names(), index_view);
-        } else {
-            blend.index_object_names();
-            index_view();
+        if !defer_evaluation {
+            if blend.mapping().is_some_and(|mapping| mapping.len() >= 4 << 20) {
+                rayon::join(|| blend.index_object_names(), index_view);
+            } else {
+                blend.index_object_names();
+                index_view();
+            }
+            driver_state.index_file(blend);
         }
         let lifetimes = Lifetimes::for_blend(blend, next_addr, fresh, previous);
-        driver_state.index_file(blend);
         let mut doc = Self {
             pending_frame: None,
             pending_bind: None,
@@ -2451,7 +2451,7 @@ fn read_blend(path: &Path) -> Result<(Blend<'static>, Option<Arc<Vec<u8>>>)> {
     {
         let len = strip_fluid_trailer(&source).len();
         source.truncate(len);
-        return Ok((Blend::from_mapped(Arc::new(source))?, None));
+        return Ok((source.into_blend()?, None));
     }
     let mut raw = Vec::new();
     std::io::Read::read_to_end(&mut file, &mut raw)?;

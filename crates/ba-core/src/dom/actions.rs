@@ -1,5 +1,5 @@
 //! Which action an ID's animation data plays.
-use super::{Handle, Kind, NativeEngine, Result, ShimError, edit::Key};
+use super::{Handle, NativeEngine, Result, ShimError, edit::Key};
 
 /// An action with the handle of the slot an owner plays in it.
 pub type BoundAction = (Handle, i32);
@@ -20,10 +20,11 @@ impl NativeEngine {
             return Ok(None);
         };
         let address = adt.ptr("action");
-        let action = self
-            .items(Kind::Action)
-            .into_iter()
-            .find(|action| action.old() == address);
+        let file = self.document();
+        let action = file.id_block_meta(address)
+            .filter(|block| block.code == *b"AC\0\0")
+            .and_then(|_| file.get_id(address))
+            .and_then(|_| self.handle(Key::id(address)).ok());
         Ok(action.map(|action| (action, adt.int(slot_field(adt)) as i32)))
     }
 

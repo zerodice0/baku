@@ -687,6 +687,90 @@ fn write_new_fcurve(
     })
 }
 
+// A fresh layered action links a pointer array, so the finished curves and
+// paths do not have to be addressable through Edit's staged record maps.
+struct CurveBatch {
+    sdna: usize,
+    size: usize,
+    path: usize,
+    bezt: usize,
+    count: usize,
+    index: usize,
+    flag: Option<FieldOffset>,
+    smoothing: Option<usize>,
+}
+
+impl CurveBatch {
+    fn layout(file: &Blend<'_>, path: &str) -> Option<Self> {
+        let dna = file.dna();
+        let sdna = dna.find("FCurve")?;
+        let size = dna.structure(sdna)?.size;
+        let field = |name: &str, width, pointer| {
+            let field = dna.field(sdna, name)?;
+            (field.pointer == pointer && field.size == width && field.count == 1
+                && field.offset.checked_add(width)? <= size).then_some(field.offset)
+        };
+        let flag = match dna.field(sdna, "flag") {
+            Some(f) if matches!(f.size, 2 | 4 | 8) => {
+                Some(FieldOffset { offset: field("flag", f.size, false)?, size: f.size })
+            }
+            Some(_) => return None,
+            None => None,
+        };
+        let smoothing = if dna.field(sdna, "auto_smoothing").is_some() {
+            Some(field("auto_smoothing", 1, false)?)
+        } else {
+            None
+        };
+        if file.header().endian != Endian::Little || file.header().pointer_size != 8 {
+            return None;
+        }
+        Some(Self {
+            sdna, size,
+            path: field(path, 8, true)?,
+            bezt: field("bezt", 8, true)?,
+            count: field("totvert", 4, false)?,
+            index: field("array_index", 4, false)?,
+            flag,
+            smoothing,
+        })
+    }
+
+    fn append(
+        &self, edit: &mut Edit<'_>, owner: u64, bez: usize,
+        columns: impl Iterator<Item = Result<(usize, usize, Vec<u8>)>>,
+        paths: impl Iterator<Item = impl AsRef<str>>,
+        addrs: &mut Vec<u64>,
+    ) -> Result<()> {
+        let mut blocks = Vec::new();
+        let mut next = edit.next_address();
+        for (column, path) in columns.zip(paths) {
+            let (component, count, payload) = column?;
+            let path = path.as_ref();
+            let end = next.checked_add(24).ok_or_else(|| ShimError::range("address space exhausted"))?;
+            let mut curve = vec![0; self.size];
+            curve[self.path..][..8].copy_from_slice(&(next + 16).to_le_bytes());
+            curve[self.bezt..][..8].copy_from_slice(&next.to_le_bytes());
+            let count_field = u32::try_from(count).map_err(|_| ShimError::range("integer outside totvert"))?;
+            curve[self.count..][..4].copy_from_slice(&count_field.to_le_bytes());
+            curve[self.index..][..4].copy_from_slice(&(component as u32).to_le_bytes());
+            if let Some(flag) = self.flag {
+                curve[flag.offset..][..flag.size].copy_from_slice(&(7 | render_curve_flags(path)).to_le_bytes()[..flag.size]);
+            }
+            if let Some(smoothing) = self.smoothing {
+                curve[smoothing] = 1;
+            }
+            let mut text = vec![0; (path.len() + 1).next_multiple_of(4)];
+            text[..path.len()].copy_from_slice(path.as_bytes());
+            blocks.extend([(bez, count, payload.into()), (self.sdna, 1, curve.into()), (0, 1, text.into())]);
+            addrs.push(next + 8);
+            next = end;
+        }
+        edit.append_data_columns(owner, blocks.into_iter())?;
+        Ok(())
+    }
+}
+
 fn update_fcurve(e: &mut Edit<'_>, namespace_owner: u64, curve: &mut CurveSpec) -> Result<()> {
     let key = Key::data(namespace_owner, curve.addr);
     // Staged records read as before this edit, which leaves the handle settings alone.
@@ -2093,7 +2177,15 @@ impl NativeEngine {
         h: Handle,
         channels: &[(String, Vec<(f64, K)>)],
     ) -> Result<()> {
-        self.write_keyframes(h, channels, None)
+        self.write_keyframes(h, channels, None, None)
+    }
+
+    /// Set the name and persistence of a new action in the same edit as its keys.
+    pub fn keyframes_insert_named_action<K: AsRef<[f32]> + Sync>(
+        &mut self, h: Handle, channels: &[(String, Vec<(f64, K)>)],
+        name: &str, fake_user: bool,
+    ) -> Result<()> {
+        self.write_keyframes(h, channels, None, Some((name, fake_user)))
     }
 
     /// Like [`Self::keyframes_insert_batch`] for the properties of an ID, but the given keys
@@ -2105,7 +2197,7 @@ impl NativeEngine {
         channels: &[(String, Vec<(f64, Vec<f32>)>)],
         repeat: bool,
     ) -> Result<()> {
-        self.write_keyframes(h, channels, Some(repeat))
+        self.write_keyframes(h, channels, Some(repeat), None)
     }
 
     #[allow(clippy::type_complexity)]
@@ -2114,6 +2206,7 @@ impl NativeEngine {
         h: Handle,
         channels: &[(String, Vec<(f64, K)>)],
         replacement_repeat: Option<bool>,
+        new_action: Option<(&str, bool)>,
     ) -> Result<()> {
         use std::borrow::Cow;
         if channels.is_empty() {
@@ -2215,7 +2308,36 @@ impl NativeEngine {
                 write_bezt_metadata(&mut template, layout, &defaults, endian)?;
                 let encode = |keys: &[KeyData]| write_bezts(layout, endian, keys, true, false, true, Some(&template));
                 let frame_count = prepared.iter().map(|(_, width, frames, _)| width * frames.len()).sum::<usize>();
-                if count > 1 && frame_count >= 4096 && rayon::current_num_threads() > 1 {
+                let parallel = count > 1 && frame_count >= 4096 && rayon::current_num_threads() > 1;
+                let batch = (container.layered && replacement_repeat.is_none())
+                    .then(|| CurveBatch::layout(e.file, path_field)).flatten();
+                if let Some(batch) = batch {
+                    let encode_component = |keys: &mut Vec<KeyData>, axis, frames: &[f32], rows: &[(f64, K)]| {
+                        keys.clear();
+                        keys.extend(frames.iter().zip(rows).map(|(&frame, (_, row))| KeyData {
+                            interpolation: 1, ..KeyData::new(frame, row.as_ref()[axis])
+                        }));
+                        encode(keys).map(|payload| (axis, frames.len(), payload))
+                    };
+                    let components = prepared.iter().flat_map(|(path, width, frames, rows)| {
+                        (0..*width).map(move |axis| (&**path, axis, frames.as_slice(), *rows))
+                    });
+                    if parallel {
+                        let components: Vec<_> = components.collect();
+                        for curves in components.chunks(32) {
+                            let encoded: Vec<_> = curves.par_iter().map_init(Vec::new, |keys, &(_, axis, frames, rows)| {
+                                encode_component(keys, axis, frames, rows)
+                            }).collect();
+                            batch.append(e, container.namespace_owner, layout.sdna, encoded.into_iter(),
+                                curves.iter().map(|&(path, _, _, _)| path), &mut addrs)?;
+                        }
+                    } else {
+                        let mut keys = Vec::new();
+                        batch.append(e, container.namespace_owner, layout.sdna,
+                            components.clone().map(|(_, axis, frames, rows)| encode_component(&mut keys, axis, frames, rows)),
+                            components.map(|(path, _, _, _)| path), &mut addrs)?;
+                    }
+                } else if parallel {
                     let components: Vec<_> = prepared.iter().flat_map(|(path, width, frames, rows)| {
                         (0..*width).map(move |axis| (path, axis, frames.as_slice(), *rows))
                     }).collect();
@@ -2259,6 +2381,14 @@ impl NativeEngine {
                 }
                 if container.layered {
                     write_ptr_array(e, container.namespace_owner, container.owner_key, "fcurve_array", "fcurve_array_num", &addrs)?;
+                }
+                if let Some((requested, fake_user)) = new_action.filter(|_| owner.action_old == 0) {
+                    let action = Key::id(container.namespace_owner);
+                    let name = super::properties::unique_name_for_code(e.file, "AC", requested, 0, 0)?;
+                    e.string(action, "id.name", &format!("AC{name}"))?;
+                    if fake_user {
+                        e.int(action, "id.flag", 512)?;
+                    }
                 }
                 return Ok(());
             }
@@ -4420,19 +4550,36 @@ mod tests {
             encode_bezts(|| Ok(layout), endian, &keys, true, false, true)?.1,
         );
 
-        let write = |threads| {
+        let write = |threads, replace, named: bool| {
             rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap().install(|| -> Result<Vec<u8>> {
                 let mut engine = NativeEngine::new()?;
                 let object = engine.create_object("Probe", None)?;
+                let (location, rotation, scale) = ([1., -0., 0.1], [0.2, -0.3, 0.4], [1., 2., 3.]);
+                if named {
+                    engine.set_object_placement(object, location, rotation, scale)?;
+                } else {
+                    engine.set_vec(object, "location", &location)?;
+                    engine.set_vec(object, "rotation_euler", &rotation)?;
+                    engine.set_vec(object, "scale", &scale)?;
+                }
+                engine.create(Kind::Action, "Take")?;
                 let keys = (1..=1400).map(|frame| {
                     let f = frame as f32;
                     (f64::from(frame), [f * 0.125, -(f % 23.), f % 3.])
                 }).collect();
-                engine.keyframes_insert_batch(object, &[("location".to_owned(), keys)])?;
+                engine.write_keyframes(object, &[("location".to_owned(), keys)], replace,
+                    named.then_some(("Take", true)))?;
+                if !named {
+                    let (action, _) = engine.bound_action(object)?.unwrap();
+                    engine.set_json(action, "name", serde_json::json!("Take"))?;
+                    engine.set_json(action, "use_fake_user", serde_json::json!(true))?;
+                }
                 Ok(engine.exact_save().to_vec())
             })
         };
-        assert_eq!(write(2)?, write(1)?);
+        let staged = write(1, Some(false), false)?;
+        assert_eq!(write(1, None, true)?, staged);
+        assert_eq!(write(2, None, true)?, staged);
         Ok(())
     }
 
