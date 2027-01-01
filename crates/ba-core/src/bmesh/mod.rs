@@ -744,7 +744,11 @@ mod tests {
             .apply(&[json!({"op":"inset","thickness":0.25})])
             .unwrap();
         assert_eq!(inset.faces.len(), 6);
-        assert_eq!(inset.positions[4], Vec3::new(0.25, 0.25, 0.));
+        // Blender 5.3.1's even-offset shell correction rounds one ULP below 0.25.
+        assert_eq!(
+            inset.positions[4].to_array().map(f32::to_bits),
+            [0x3e7f_ffff, 0x3e7f_ffff, 0]
+        );
         let raised = mesh
             .apply(&[json!({"op":"extrude","offset":[0,0,1]})])
             .unwrap();
