@@ -405,7 +405,7 @@ pub(in crate::blend_bridge) fn has_object_records(data: &[u8]) -> bool {
 
 fn insert_light_settings(scene: &mut Scene, data: Vec<u8>) {
     let hash = wire::slab_hash(13, 1, 1, data.len() as u64, &data);
-    scene.assets.0.insert(hash[..16].try_into().unwrap(), data);
+    scene.assets.0.insert(hash[..16].try_into().unwrap(), data.into());
 }
 
 pub(in crate::blend_bridge) fn apply(file: &Blend<'_>, scene: &mut Scene) {

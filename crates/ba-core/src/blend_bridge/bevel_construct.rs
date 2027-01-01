@@ -553,7 +553,7 @@ impl Bevel {
             out.float2_attributes.push(ba_blend::mesh::Float2Attribute {
                 name: attribute.name.clone(),
                 domain: attribute.domain,
-                values: map.iter().map(|&i| attribute.values.get(i).copied().unwrap_or_default()).collect(),
+                values: map.iter().map(|&i| attribute.values.get(i).copied().unwrap_or_default()).collect::<Vec<_>>().into(),
             });
         }
         let data = layers.map(|attrs| self.bm.custom_data(out, source, attrs));
@@ -1666,7 +1666,7 @@ pub(super) fn apply_kernel(
     if layers.len() != mesh.uv_maps.len() {
         return None;
     }
-    let mut values: Vec<&[[f32; 2]]> = layers.iter().map(|&i| &*mesh.uv_maps[i].values).collect();
+    let mut values: Vec<&[[f32; 2]]> = layers.iter().map(|&i| mesh.uv_maps[i].values.as_slice()).collect();
     // A generated cage carries the active map alone, without a named layer.
     if values.is_empty() && !mesh.uvs.is_empty() {
         if mesh.uvs.len() != mesh.corner_verts.len() {

@@ -101,6 +101,6 @@ pub(super) fn asset(
         .assets
         .0
         .entry(h[..16].try_into().unwrap())
-        .or_insert(bytes);
+        .or_insert(bytes.into());
     Some(texture_definition(true, h, "Linear", None, None))
 }

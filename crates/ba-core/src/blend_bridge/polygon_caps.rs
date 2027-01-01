@@ -132,7 +132,7 @@ mod tests {
                 .collect(),
             corner_verts: (0..8).collect(),
             face_offsets: vec![0, 8].into(),
-            uvs: (0..8).map(|i| [i as f32, 1.]).collect(),
+            uvs: (0..8).map(|i| [i as f32, 1.]).collect::<Vec<_>>().into(),
             material_indices: vec![3].into(),
             sharp_face: vec![true].into(),
             ..Default::default()

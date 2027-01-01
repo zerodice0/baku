@@ -376,7 +376,7 @@ fn emit_uv_attribute(
     }
     let hash = wire::slab_hash(13, 1, 1, data.len() as u64, &data);
     let id: [u8; 16] = hash[..16].try_into().unwrap();
-    scene.assets.0.entry(id).or_insert(data);
+    scene.assets.0.entry(id).or_insert(data.into());
     Ok(())
 }
 

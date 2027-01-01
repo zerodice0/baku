@@ -1408,7 +1408,7 @@ impl EvalCache {
             return None;
         }
         let mut remaining: usize = 8 << 20;
-        for bytes in last.base_scene.assets.0.values().map(Vec::len).chain(
+        for bytes in last.base_scene.assets.0.values().map(|asset| asset.len()).chain(
             last.meshes.values().map(|mesh| eval::evaluated_geometry_cache::render_bytes(&mesh.mesh)),
         ) {
             remaining = remaining.checked_sub(bytes)?;
@@ -2799,7 +2799,7 @@ impl EvalCache {
                 plan.static_asset_ids.remove(&old);
             }
             if let Some((id, bytes)) = replacement {
-                last.base_scene.assets.0.insert(id, bytes);
+                last.base_scene.assets.0.insert(id, bytes.into());
                 plan.static_asset_ids.insert(id);
                 plain.render_order = Some(id);
             }
@@ -6270,7 +6270,7 @@ fn lower_impl(
                     // renderers, and CPU picking. Cycles renders this cage.
                     let mut cage_budget = remaining;
                     subdivision = eval::adaptive_subdivision_cage(
-                        blend, mesh, owner_object, &slots, skins.get(&owner_object.old).map(|points| points.to_vec()),
+                        blend, mesh, owner_object, &slots, skins.get(&owner_object.old).cloned(),
                         &mut cage_budget, &nodes_context,
                     ).with_context(|| format!("Object '{}': adaptive subdivision cage", owner_object.name))?;
                 }
@@ -6287,7 +6287,7 @@ fn lower_impl(
                         mesh,
                         owner_object,
                         &slots,
-                        skins.get(&owner_object.old).map(|points| points.to_vec()),
+                        skins.get(&owner_object.old).cloned(),
                         &mut remaining,
                         &nodes_context,
                         Some(&mut eval_cage),
@@ -6618,7 +6618,7 @@ fn lower_impl(
             }
         }
         if let Some((id, bytes)) = render_order_asset(&ordered_ids) {
-            scene.assets.0.entry(id).or_insert(bytes);
+            scene.assets.0.entry(id).or_insert(bytes.into());
         }
     }
     polygons.retain(|id, _| used_meshes.contains(id));
@@ -8599,7 +8599,7 @@ impl PolygonInputs {
             let initial = remaining;
             let warnings_before = warnings.len();
             let (cage, conversion) = eval::polygon_cage(
-                blend, mesh, owner, &slots, skin.map(graph::MeshArray::into_vec), &mut remaining, &nodes, warnings,
+                blend, mesh, owner, &slots, skin, &mut remaining, &nodes, warnings,
             ).with_context(modifier_error)?;
             if let Some((cache, revision)) = cache_key && warnings.len() == warnings_before {
                 let prepared = conversion.filter(|_| eval::evaluated_geometry_cache::mode_independent(blend, owner));
@@ -8612,7 +8612,7 @@ impl PolygonInputs {
         let mut mesh = Arc::unwrap_or_clone(mesh);
         let mut cage = None;
         eval::lower_in_with_cage_warnings(
-            blend, &mut mesh, owner, &slots, skin.map(graph::MeshArray::into_vec), &mut remaining, &nodes, Some(&mut cage), warnings,
+            blend, &mut mesh, owner, &slots, skin, &mut remaining, &nodes, Some(&mut cage), warnings,
         )
         .with_context(modifier_error)?;
         if let Some((cache, key)) = cache_key

@@ -311,7 +311,7 @@ pub(super) fn stage(file: &Blend<'_>, scene: &mut Scene, dir: &Path) -> anyhow::
             data.extend(id);
         }
         let hash = wire::slab_hash(13, 1, 1, data.len() as u64, &data);
-        scene.assets.0.insert(hash[..16].try_into().unwrap(), data);
+        scene.assets.0.insert(hash[..16].try_into().unwrap(), data.into());
     }
     Ok(())
 }
@@ -357,6 +357,6 @@ fn stage_uv((file, old): (&Blend<'_>, u64), name: &str, scene: &mut Scene) -> Op
             .flat_map(super::super::geometry::color_bytes),
     );
     let hash = wire::slab_hash(13, 1, 1, data.len() as u64, &data);
-    scene.assets.0.insert(hash[..16].try_into().unwrap(), data);
+    scene.assets.0.insert(hash[..16].try_into().unwrap(), data.into());
     Some(())
 }

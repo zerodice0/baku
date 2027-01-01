@@ -1433,7 +1433,7 @@ impl Geo {
                 && attr.domain == Domain::Corner
                 && let Data::Vector(v) = &attr.data
             {
-                let arc: std::sync::Arc<[[f32; 2]]> =
+                let arc: std::sync::Arc<Vec<[f32; 2]>> =
                     v.iter().map(|&[x, y, _]| [x, y]).collect::<Vec<_>>().into();
                 uv_maps.push(ba_blend::mesh::Float2Attribute {
                     name: name.to_owned(),
@@ -1448,7 +1448,7 @@ impl Geo {
             } else if let Some(name) = attr.name.strip_prefix(".ba_f2.")
                 && let Data::Vector(v) = &attr.data
             {
-                let arc: std::sync::Arc<[[f32; 2]]> =
+                let arc: std::sync::Arc<Vec<[f32; 2]>> =
                     v.iter().map(|&[x, y, _]| [x, y]).collect::<Vec<_>>().into();
                 float2_attributes.push(ba_blend::mesh::Float2Attribute {
                     name: name.to_owned(),

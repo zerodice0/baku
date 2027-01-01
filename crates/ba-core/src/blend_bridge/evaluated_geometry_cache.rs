@@ -702,12 +702,12 @@ pub(in crate::blend_bridge) fn render_bytes(mesh: &RenderMesh) -> usize {
 
 pub(in crate::blend_bridge) fn cage_bytes(mesh: &Mesh) -> usize {
     let uv = |layers: &Vec<ba_blend::mesh::Float2Attribute>| {
-        allocation(layers) + layers.iter().map(|layer| layer.name.capacity() + size_of_val(layer.values.as_ref())).sum::<usize>()
+        allocation(layers) + layers.iter().map(|layer| layer.name.capacity() + allocation(&layer.values)).sum::<usize>()
     };
     fn column<T>(items: &ba_blend::mesh::MeshColumn<T>) -> usize { items.capacity() * size_of::<T>() }
     mesh.name.capacity() + column(&mesh.positions) + column(&mesh.edges)
         + column(&mesh.corner_verts) + column(&mesh.corner_edges) + column(&mesh.face_offsets)
-        + size_of_val(mesh.uvs.as_ref()) + uv(&mesh.uv_maps) + uv(&mesh.float2_attributes)
+        + allocation(&mesh.uvs) + uv(&mesh.uv_maps) + uv(&mesh.float2_attributes)
         + column(&mesh.material_indices) + column(&mesh.sharp_face) + column(&mesh.sharp_edge)
         + column(&mesh.crease_edges) + column(&mesh.crease_vertices)
         + allocation(&mesh.vertex_groups) + mesh.vertex_groups.iter().map(String::capacity).sum::<usize>()

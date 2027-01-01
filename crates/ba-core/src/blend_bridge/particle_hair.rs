@@ -265,7 +265,7 @@ pub(super) fn stage_curves_asset(
         .assets
         .0
         .entry(hash[..16].try_into().unwrap())
-        .or_insert(data);
+        .or_insert(data.into());
 }
 
 type Cages = std::collections::HashMap<u64, (u64, std::sync::Arc<ba_blend::mesh::Mesh>)>;

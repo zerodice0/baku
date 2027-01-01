@@ -186,6 +186,11 @@ impl<T> MeshArray<T> {
         self.0.as_deref().map_or(0, Vec::capacity)
     }
 
+    /// Hand the existing allocation to another immutable stream owner.
+    pub fn into_shared_vec(self) -> Option<Arc<Vec<T>>> {
+        self.0
+    }
+
     pub fn is_shared_with(&self, other: &Self) -> bool {
         match (&self.0, &other.0) {
             (Some(a), Some(b)) => Arc::ptr_eq(a, b),
@@ -285,7 +290,7 @@ pub struct Mesh {
 }
 
 #[derive(Default, Clone, Debug)]
-pub struct AssetIndex(pub BTreeMap<Id, Vec<u8>>);
+pub struct AssetIndex(pub BTreeMap<Id, MeshArray<u8>>);
 
 impl AssetIndex {
     /// Hash the encoded container before joining borrowed tiles. The asset ID
@@ -317,13 +322,13 @@ impl AssetIndex {
             }
             std::collections::btree_map::Entry::Vacant(entry) => {
                 if parts.len() == 1 {
-                    entry.insert(parts.pop().unwrap().into_owned());
+                    entry.insert(parts.pop().unwrap().into_owned().into());
                 } else {
                     let mut bytes = Vec::with_capacity(len);
                     for part in parts {
                         bytes.extend_from_slice(&part);
                     }
-                    entry.insert(bytes);
+                    entry.insert(bytes.into());
                 }
             }
         }

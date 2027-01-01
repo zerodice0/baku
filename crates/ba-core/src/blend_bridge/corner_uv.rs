@@ -80,11 +80,11 @@ struct UvKey {
     settings: Option<(u8, u32)>,
 }
 
-static UV_VALUES: SharedPlans<UvKey, Option<Arc<[Uv]>>> = SharedPlans::new(8 << 20, 16);
+static UV_VALUES: SharedPlans<UvKey, Option<Arc<Vec<Uv>>>> = SharedPlans::new(8 << 20, 16);
 
 pub(super) fn remap_uv(
     op: &Modifier, before: &Mesh, after: &Mesh, uv: &[Uv], settings: Option<SubsurfUv<'_>>,
-) -> Result<Arc<[Uv]>> {
+) -> Result<Arc<Vec<Uv>>> {
     let Modifier::Subsurf(s) = op else {
         return remap_corner_attributes(op, before, after, uv, settings).map(Arc::from);
     };

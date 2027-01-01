@@ -109,17 +109,17 @@ fn append_cap(out: &mut Mesh, cap: &Mesh, offset: Mat4, budget: &mut usize) -> R
         }
     }
 
-    let merge_uv = |values: &Arc<[[f32; 2]]>, domain, src: Option<&[[f32; 2]]>| {
+    let merge_uv = |values: &[[f32; 2]], domain, src: Option<&[[f32; 2]]>| {
         let n = extra(domain);
         values.iter().copied().chain(
             src.filter(|src| src.len() == n).into_iter().flatten().copied()
                 .chain(std::iter::repeat([0.; 2])).take(n),
-        ).collect::<Arc<[[f32; 2]]>>()
+        ).collect::<Vec<_>>().into()
     };
     let active = out.uv_maps.iter().position(|layer| Arc::ptr_eq(&layer.values, &out.uvs));
     for layer in &mut out.uv_maps {
         let src = cap.uv_maps.iter().find(|src| src.name == layer.name);
-        layer.values = merge_uv(&layer.values, layer.domain, src.map(|src| src.values.as_ref()));
+        layer.values = merge_uv(&layer.values, layer.domain, src.map(|src| src.values.as_slice()));
     }
     if let Some(index) = active {
         out.uvs = out.uv_maps[index].values.clone();
@@ -131,7 +131,7 @@ fn append_cap(out: &mut Mesh, cap: &Mesh, offset: Mat4, budget: &mut usize) -> R
             attr.values = layer.values.clone();
         } else {
             let src = cap.float2_attributes.iter().find(|src| src.name == attr.name && src.domain == attr.domain);
-            attr.values = merge_uv(&attr.values, attr.domain, src.map(|src| src.values.as_ref()));
+            attr.values = merge_uv(&attr.values, attr.domain, src.map(|src| src.values.as_slice()));
         }
     }
     for attr in &mut out.colors {

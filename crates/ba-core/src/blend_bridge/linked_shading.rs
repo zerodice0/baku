@@ -163,6 +163,6 @@ pub(super) fn stage(file: &Blend<'_>, dir: &Path, scene: &mut Scene) -> Option<(
     }
     data[pos..pos + 4].copy_from_slice(&count.to_le_bytes());
     let hash = wire::slab_hash(13, 1, 1, data.len() as u64, &data);
-    scene.assets.0.insert(hash[..16].try_into().unwrap(), data);
+    scene.assets.0.insert(hash[..16].try_into().unwrap(), data.into());
     Some(())
 }

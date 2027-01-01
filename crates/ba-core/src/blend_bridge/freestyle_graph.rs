@@ -45,7 +45,7 @@ pub(crate) fn vertex_data(scene: &mut Scene, entity: ba_scene_graph::Id, mesh: &
     let indices = raw(9,12,mesh.indices.len() as u64,indices);
     for &(name, corners, values) in channels {
         let (id,payload) = shader_attributes::encode_baattr02(positions,indices,entity,name,corners,&bytes(values));
-        scene.assets.0.insert(id,payload);
+        scene.assets.0.insert(id,payload.into());
     }
 }
 

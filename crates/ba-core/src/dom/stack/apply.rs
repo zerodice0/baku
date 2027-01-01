@@ -119,10 +119,10 @@ impl NativeEngine {
     pub fn merge_polygon_uvs(mesh: &mut Mesh) {
         let points = mesh.positions.len();
         let corners = &mesh.corner_verts;
-        let merged = |values: &std::sync::Arc<[[f32; 2]]>| {
+        let merged = |values: &[[f32; 2]]| {
             let mut copy = values.to_vec();
             merge_uvs(corners, &mut copy, &mut [], points);
-            std::sync::Arc::<[[f32; 2]]>::from(copy)
+            std::sync::Arc::new(copy)
         };
         if mesh.uvs.len() == corners.len() { mesh.uvs = merged(&mesh.uvs); }
         for attr in mesh.uv_maps.iter_mut().chain(&mut mesh.float2_attributes) {

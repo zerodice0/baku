@@ -1136,7 +1136,7 @@ pub(super) fn lower(m: &BlendMesh, slots: Vec<Id>) -> Result<SceneMesh> {
 }
 
 /// Lower a mesh as if `uvs` were its render UV layer.
-pub(super) fn lower_with_uvs(m: &BlendMesh, uvs: &[[f32; 2]], slots: Vec<Id>) -> Result<SceneMesh> {
+pub(super) fn lower_with_uvs(m: &BlendMesh, uvs: &std::sync::Arc<Vec<[f32; 2]>>, slots: Vec<Id>) -> Result<SceneMesh> {
     let mut output = lower_attributes(m, uvs, slots, MeshColumn::default(), None)?;
     output.positions = m.positions.shared_vec().map(Into::into).unwrap_or_default();
     Ok(output)
@@ -1332,7 +1332,8 @@ impl TopologyEntry {
             + size_of_val(output.tri_material.as_slice()) + size_of_val(output.tri_flags.as_slice())
             + size_of_val(m.corner_verts.as_slice()) + size_of_val(m.face_offsets.as_slice())
             + size_of_val(m.material_indices.as_slice()) + size_of_val(m.sharp_face.as_slice())
-            + size_of_val(m.uvs.as_ref()) + quad_count * size_of::<(u32, u32)>()
+            + if std::ptr::eq(output.uv.as_slice(), m.uvs.as_slice()) { 0 } else { size_of_val(m.uvs.as_slice()) }
+            + quad_count * size_of::<(u32, u32)>()
             // Reserve room for the ordered normal incidence if later needed.
             + (m.positions.len() + 1) * size_of::<u32>()
             + m.corner_verts.len() * size_of::<(u32, u32, u32)>();
@@ -1402,7 +1403,7 @@ impl TopologyCache {
 }
 
 fn lower_attributes(
-    m: &BlendMesh, source_uvs: &[[f32; 2]], slots: Vec<Id>, owned_normals: MeshColumn<[f32; 3]>,
+    m: &BlendMesh, source_uvs: &std::sync::Arc<Vec<[f32; 2]>>, slots: Vec<Id>, owned_normals: MeshColumn<[f32; 3]>,
     cached: Option<&TopologyEntry>,
 ) -> Result<SceneMesh> {
     let validation = crate::dom::modal_phase("mesh-validate-columns");
@@ -1571,11 +1572,8 @@ fn lower_attributes(
         use rayon::prelude::*;
         let triangles = m.corner_verts.as_chunks::<3>().0;
         if triangles.par_iter().all(|&[a, b, c]| a != b && b != c && a != c) {
-            let ((indices, uv), (tri_material, tri_flags)) = rayon::join(
-                || rayon::join(
-                    || triangles.par_iter().map(|triangle| triangle.map(|v| v as u32)).collect::<Vec<_>>(),
-                    || source_uvs.to_vec(),
-                ),
+            let (indices, (tri_material, tri_flags)) = rayon::join(
+                || triangles.par_iter().map(|triangle| triangle.map(|v| v as u32)).collect::<Vec<_>>(),
                 || rayon::join(
                     || (0..face_count).into_par_iter().map(face_material).collect::<Vec<_>>(),
                     || (0..face_count).into_par_iter().map(|f| u8::from(is_smooth(m, f))).collect::<Vec<_>>(),
@@ -1605,7 +1603,7 @@ fn lower_attributes(
                 indices: indices.into(),
                 normals: normals.into(),
                 corner_normals,
-                uv: uv.into(),
+                uv: if has_uvs { std::sync::Arc::clone(source_uvs).into() } else { Default::default() },
                 tri_material: tri_material.into(),
                 tri_flags: tri_flags.into(),
                 slots,
@@ -2351,6 +2349,7 @@ mod tests {
         assert!(dense.corner_normals);
         assert_eq!(dense.indices.as_slice(), reference.indices.repeat(count));
         assert_eq!(dense.uv.as_slice(), reference.uv.repeat(count));
+        assert!(std::ptr::eq(dense.uv.as_slice(), mesh.uvs.as_slice()));
         assert_eq!(dense.tri_flags.as_slice(), reference.tri_flags.repeat(count));
         assert_eq!(dense.tri_material.as_slice(), reference.tri_material.repeat(count));
         assert_eq!(dense.normals.as_slice(), reference.normals.repeat(count));

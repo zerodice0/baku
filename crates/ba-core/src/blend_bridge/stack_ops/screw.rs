@@ -221,7 +221,7 @@ pub(super) fn apply(
         }
     }
     if uv {
-        let shift = |value: &mut std::sync::Arc<[[f32; 2]]>| {
+        let shift = |value: &mut std::sync::Arc<Vec<[f32; 2]>>| {
             for (uv, delta) in std::sync::Arc::make_mut(value).iter_mut().zip(&uv_offset) {
                 uv[0] += delta[0];
                 uv[1] += delta[1];

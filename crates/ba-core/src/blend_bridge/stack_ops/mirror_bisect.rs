@@ -150,8 +150,8 @@ pub(in crate::blend_bridge::eval) fn half(
     out.uvs = if let Some(active) = active {
         out.uv_maps[active].values.clone()
     } else if !mesh.uvs.is_empty() {
-        cage.faces.iter().flat_map(|f| f.corners.iter().map(|c| c.uv.to_array())).collect()
-    } else { Arc::from([]) };
+        cage.faces.iter().flat_map(|f| f.corners.iter().map(|c| c.uv.to_array())).collect::<Vec<_>>().into()
+    } else { Default::default() };
     out.float2_attributes = mesh.float2_attributes.iter().map(|attr| {
         out.uv_maps.iter().find(|l| l.name == attr.name).cloned().unwrap_or_else(|| layer(attr))
     }).collect();

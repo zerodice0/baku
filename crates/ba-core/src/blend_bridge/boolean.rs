@@ -2186,7 +2186,7 @@ mod tests {
             corner_verts.extend(face.map(|v| v as i32));
             face_offsets.push(corner_verts.len() as i32);
         }
-        let uvs: Option<Arc<[[f32; 2]]>> =
+        let uvs: Option<Arc<Vec<[f32; 2]>>> =
             uv.map(|value| Arc::from(vec![value; corner_verts.len()]));
         BlendMesh {
             positions: cube_vertices(half).into(),

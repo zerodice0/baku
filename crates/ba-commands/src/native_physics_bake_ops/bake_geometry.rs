@@ -71,7 +71,7 @@ struct Authored {
 struct UvLayer {
     name: String,
     /// One value per authored face corner.
-    values: std::sync::Arc<[[f32; 2]]>,
+    values: std::sync::Arc<Vec<[f32; 2]>>,
     /// Whether this is the map the evaluated mesh carries through its modifiers.
     carried: bool,
 }

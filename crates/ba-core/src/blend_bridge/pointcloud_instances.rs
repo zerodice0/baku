@@ -1031,7 +1031,7 @@ fn stage_asset(scene: &mut Scene, data: Vec<u8>) {
         .assets
         .0
         .entry(hash[..16].try_into().expect("16-byte hash"))
-        .or_insert(data);
+        .or_insert(data.into());
 }
 
 fn fill_bainst_transforms(

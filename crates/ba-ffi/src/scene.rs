@@ -592,7 +592,7 @@ fn stage_uv_attributes(
         data.extend(values);
         let hash = ba_scene_graph::wire::slab_hash(13, 1, 1, data.len() as u64, &data);
         let id = <[u8; 16]>::try_from(&hash[..16]).unwrap();
-        assets.0.entry(id).or_insert(data);
+        assets.0.entry(id).or_insert(data.into());
     }
 }
 

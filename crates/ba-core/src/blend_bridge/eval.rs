@@ -498,7 +498,7 @@ impl ExtraLayers {
         let corners = result.corner_verts.len();
         let nverts = result.positions.len();
         for (name, active, vals) in self.uv_maps {
-            let arc: std::sync::Arc<[[f32; 2]]> = if active {
+            let arc: std::sync::Arc<Vec<[f32; 2]>> = if active {
                 if result.uvs.len() != corners {
                     continue;
                 }
@@ -693,7 +693,7 @@ fn reflect(
 }
 
 enum CornerUvs {
-    Shared(Arc<[[f32; 2]]>),
+    Shared(Arc<Vec<[f32; 2]>>),
     Owned(Vec<[f32; 2]>),
 }
 
@@ -708,7 +708,7 @@ impl CornerUvs {
         }
     }
 
-    fn into_shared(self) -> Arc<[[f32; 2]]> {
+    fn into_shared(self) -> Arc<Vec<[f32; 2]>> {
         match self {
             Self::Shared(values) => values,
             Self::Owned(values) => values.into(),
@@ -1179,7 +1179,7 @@ pub(super) fn lower(
     mesh: &mut Mesh,
     object: &Object,
     slots: &[Id],
-    skin: Option<Vec<[f32; 3]>>,
+    skin: Option<ba_scene_graph::MeshArray<[f32; 3]>>,
     remaining: &mut usize,
 ) -> Result<RenderMesh> {
     if !(object.hide_viewport && object.hide_render) {
@@ -1205,7 +1205,7 @@ pub(super) fn lower_with_cage(
     mesh: &mut Mesh,
     object: &Object,
     slots: &[Id],
-    skin: Option<Vec<[f32; 3]>>,
+    skin: Option<ba_scene_graph::MeshArray<[f32; 3]>>,
     remaining: &mut usize,
     evaluated_cage: Option<&mut Option<Mesh>>,
 ) -> Result<RenderMesh> {
@@ -1231,7 +1231,7 @@ pub(super) fn lower_in(
     mesh: &mut Mesh,
     object: &Object,
     slots: &[Id],
-    skin: Option<Vec<[f32; 3]>>,
+    skin: Option<ba_scene_graph::MeshArray<[f32; 3]>>,
     remaining: &mut usize,
     nodes: &nodes_mesh::NodesContext,
 ) -> Result<RenderMesh> {
@@ -1244,7 +1244,7 @@ pub(super) fn lower_in_with_cage(
     mesh: &mut Mesh,
     object: &Object,
     slots: &[Id],
-    skin: Option<Vec<[f32; 3]>>,
+    skin: Option<ba_scene_graph::MeshArray<[f32; 3]>>,
     remaining: &mut usize,
     nodes: &nodes_mesh::NodesContext,
     mut evaluated_cage: Option<&mut Option<Mesh>>,
@@ -1267,7 +1267,7 @@ pub(super) fn lower_in_with_cage_warnings(
     mesh: &mut Mesh,
     object: &Object,
     slots: &[Id],
-    skin: Option<Vec<[f32; 3]>>,
+    skin: Option<ba_scene_graph::MeshArray<[f32; 3]>>,
     remaining: &mut usize,
     nodes: &NodesContext<'_>,
     evaluated_cage: Option<&mut Option<std::sync::Arc<Mesh>>>,
@@ -1379,7 +1379,7 @@ pub(super) fn adaptive_subdivision_modifier(file: &Blend<'_>, object: &Object) -
 #[allow(clippy::too_many_arguments)]
 pub(super) fn adaptive_subdivision_cage(
     file: &Blend<'_>, mesh: &mut Mesh, object: &Object, slots: &[Id],
-    skin: Option<Vec<[f32; 3]>>, remaining: &mut usize, nodes: &NodesContext<'_>,
+    skin: Option<ba_scene_graph::MeshArray<[f32; 3]>>, remaining: &mut usize, nodes: &NodesContext<'_>,
 ) -> Result<Option<(Mesh, u64)>> {
     let Some(last) = adaptive_subdivision_modifier(file, object) else { return Ok(None); };
     let result = lower_stack(
@@ -1400,7 +1400,7 @@ pub(super) fn adaptive_subdivision_cage(
 
 pub(super) fn polygon_cage(
     file: &Blend<'_>, mesh: Arc<Mesh>, object: &Object, slots: &[Id],
-    skin: Option<Vec<[f32; 3]>>, remaining: &mut usize, nodes: &NodesContext<'_>,
+    skin: Option<ba_scene_graph::MeshArray<[f32; 3]>>, remaining: &mut usize, nodes: &NodesContext<'_>,
     warnings: &mut Vec<String>,
 ) -> Result<(Arc<Mesh>, Option<CageRender>)> {
     let StackResult::Mesh(mut mesh, conversion) = lower_stack(
@@ -1506,7 +1506,7 @@ fn lower_stack(
     mesh: CageInput<'_>,
     object: &Object,
     slots: &[Id],
-    skin: Option<Vec<[f32; 3]>>,
+    skin: Option<ba_scene_graph::MeshArray<[f32; 3]>>,
     remaining: &mut usize,
     nodes: &nodes_mesh::NodesContext,
     end: StackEnd,
@@ -1662,9 +1662,11 @@ fn lower_stack(
         let preserve_normals = armature || position_cache
             || matches!(mesh.custom_normals, Some(CustomNormals::Encoded(MeshDomain::Corner, _)))
                 && mesh.corner_edges.len() == mesh.corner_verts.len();
+        let positions: ba_blend::mesh::MeshColumn<_> =
+            positions.into_shared_vec().map(Into::into).unwrap_or_default();
         match mesh {
             CageInput::Mutable(mesh) => {
-                let old_positions = std::mem::replace(&mut mesh.positions, positions.into());
+                let old_positions = std::mem::replace(&mut mesh.positions, positions);
                 let normals = std::mem::take(&mut mesh.normals);
                 let custom = if let Some(encoded) = packed {
                     Some(mesh.custom_normals.replace(encoded))
@@ -2233,7 +2235,7 @@ pub(in crate::blend_bridge) fn hair_emitter_pair(
     if prefix.is_empty() {
         return Ok((source.clone(), true));
     }
-    let skin = nodes.skins.get(&object.old).map(|points| points.to_vec());
+    let skin = nodes.skins.get(&object.old).cloned();
     let mut working = source.clone();
     let first_arm = skin.is_some() && prefix.first().is_some_and(|m| m.kind == "ARMATURE");
     let first_cache = skin.is_some()
@@ -2244,7 +2246,7 @@ pub(in crate::blend_bridge) fn hair_emitter_pair(
     if first_arm || first_cache {
         let pts = skin.context("missing emitter skin")?;
         ensure!(pts.len() == working.positions.len(), "emitter skin count");
-        working.positions = pts.into();
+        working.positions = pts.into_shared_vec().map(Into::into).unwrap_or_default();
         working.normals.clear();
         working.custom_normals = None;
         start_idx = 1;
@@ -2358,7 +2360,7 @@ pub(super) fn target_mesh(
             "unsupported object info target type"
         );
         let mut mesh = file.mesh(object.data)?;
-        let skin = nodes.skins.get(&object_old).map(|points| points.to_vec());
+        let skin = nodes.skins.get(&object_old).cloned();
         if skin.is_none() && file.get(mesh.old).is_some_and(|v| v.ptr("key") != 0) {
             mesh.positions = super::shapes::positions_for_object(file, object_old, &mesh, nodes_mesh::saved_frame(file)?)?.into();
             mesh.normals.clear();
@@ -2484,7 +2486,7 @@ pub(super) fn target_geometry(
         "unsupported object info target type"
     );
     let mut mesh = file.mesh(object.data)?;
-    let skin = nodes.skins.get(&object_old).map(|points| points.to_vec());
+    let skin = nodes.skins.get(&object_old).cloned();
     if skin.is_none() && file.get(mesh.old).is_some_and(|v| v.ptr("key") != 0) {
         mesh.positions = super::shapes::positions_for_object(file, object_old, &mesh, nodes_mesh::saved_frame(file)?)?.into();
         mesh.normals.clear();
@@ -4438,7 +4440,7 @@ mod tests {
         use super::*;
         use ba_blend::mesh::{Float2Attribute, MeshDomain};
         use ba_geonodes_gpu::{Array, Direction, Displace, Texture};
-        let uv: std::sync::Arc<[[f32; 2]]> = (0..7)
+        let uv: std::sync::Arc<Vec<[f32; 2]>> = (0..7)
             .map(|i| [i as f32 / 8., i as f32 / 16.])
             .collect::<Vec<_>>()
             .into();
