@@ -1503,7 +1503,7 @@ mod cases {
                 let corners = cage.corner_verts.len();
                 cage.uvs = (0..corners)
                     .map(|_| [unit(&mut next), unit(&mut next)])
-                    .collect();
+                    .collect::<Vec<_>>().into();
                 let (limit, weights) = if next().is_multiple_of(2) {
                     (Limit::Angle(80f32.to_radians()), None)
                 } else {
@@ -1986,7 +1986,7 @@ mod cases {
                             }
                         })
                     })
-                    .collect();
+                    .collect::<Vec<_>>().into();
                 let joined = [[1, 2], [1, 3], [0, 3], [2, 5], [2, 4]];
                 let out = bm_bevel::apply(
                     &cage,

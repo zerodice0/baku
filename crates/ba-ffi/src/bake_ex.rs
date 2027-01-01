@@ -1598,7 +1598,7 @@ fn emit_uv_attribute(
     }
     let hash = wire::slab_hash(13, 1, 1, data.len() as u64, &data);
     let id: [u8; 16] = hash[..16].try_into().unwrap();
-    scene.assets.0.entry(id).or_insert(data);
+    scene.assets.0.entry(id).or_insert(data.into());
     Ok(())
 }
 
@@ -1809,7 +1809,7 @@ mod tests {
             scene.entities.insert(entity, miniature);
             if let Some(owner) = owner {
                 let asset = [&b"BAATTR02"[..], &[0; 64], &owner].concat();
-                scene.assets.0.insert([9; 16], asset);
+                scene.assets.0.insert([9; 16], asset.into());
             }
             project(&mut scene, geometry);
             assert_eq!(scene.meshes[&geometry].positions[0][0], x, "{owner:?}");

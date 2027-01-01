@@ -316,6 +316,6 @@ def Mesh "Moving" {
         .unwrap();
         assert_eq!(got.mesh.positions[2], [0., 2., 1.]);
         assert_eq!(got.mesh.corner_verts, [2, 1, 0]);
-        assert_eq!(got.mesh.uvs.as_ref(), [[0., 1.], [1., 0.], [0., 0.]]);
+        assert_eq!(got.mesh.uvs.as_slice(), [[0., 1.], [1., 0.], [0., 0.]]);
     }
 }

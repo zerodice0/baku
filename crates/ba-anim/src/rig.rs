@@ -272,6 +272,17 @@ impl WeightSources {
 pub const MULT_VG_ENV: i32 = 1 << 11;
 pub use crate::bendy::BBone;
 
+fn finish_group_weights(weights: DeformWeights) -> Result<DeformWeights> {
+    weights.try_filter(|entries| -> Result<bool> {
+        let mut sum = 0f32;
+        for &(_, weight) in entries {
+            if weight != 0. { sum += weight; }
+        }
+        ensure!(sum.is_finite(), "vertex weight sum overflow");
+        Ok(sum > 1e-4)
+    }, |(_, weight)| weight != 0.)
+}
+
 /// The rest of `armature_vert_task_with_dvert`: envelope multipliers, the
 /// envelope fallback for vertices no group reached, and the contribution
 /// threshold below which a vertex stays where it is.
@@ -1033,10 +1044,16 @@ impl Rig {
         }
         let multiplies = pose.armature().bones.iter().any(|b| b.flag & MULT_VG_ENV != 0);
         for skin in &mut skins {
-            if !skin.deltas.is_empty() && (skin.sources.envelope || multiplies) {
-                skin.unshaped = Some(skin.weights.clone());
+            if skin.sources.envelope || multiplies {
+                if !skin.deltas.is_empty() {
+                    skin.unshaped = Some(skin.weights.clone());
+                }
+                skin.weights = finish_weights(
+                    pose.armature(), skin.bind, &skin.basis, skin.sources.envelope, &skin.weights,
+                )?;
+            } else {
+                skin.weights = finish_group_weights(std::mem::take(&mut skin.weights))?;
             }
-            skin.weights = finish_weights(pose.armature(), skin.bind, &skin.basis, skin.sources.envelope, &skin.weights)?;
             if segments.enabled() {
                 skin.weights = segments.split(pose.armature(), skin.bind, &skin.basis, &skin.weights);
             }
@@ -1196,7 +1213,12 @@ impl Rig {
         ensure!(weights.len() <= positions.len(), "vertex weight count");
         let weights = if sources.groups { weights } else { &DeformWeights::default() };
         let mapped = bone_weights(&self.pose, groups, weights, positions.len())?;
-        let mut out = finish_weights(self.pose.armature(), to_armature, positions, sources.envelope, &mapped)?;
+        let armature = self.pose.armature();
+        let mut out = if sources.envelope || armature.bones.iter().any(|bone| bone.flag & MULT_VG_ENV != 0) {
+            finish_weights(armature, to_armature, positions, sources.envelope, &mapped)?
+        } else {
+            finish_group_weights(mapped)?
+        };
         if self.segments.enabled() {
             out = self.segments.split(self.pose.armature(), to_armature, positions, &out);
         }
@@ -1389,6 +1411,20 @@ impl Rig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sparse_group_weights_keep_order_and_diagnostics() {
+        let weights = DeformWeights::from(vec![
+            vec![(3, 0.), (2, 0.4), (1, 0.6)],
+            vec![(2, 1e-4)],
+            vec![(4, 0.7)],
+        ]);
+        assert_eq!(finish_group_weights(weights).unwrap().to_rows(), [
+            vec![(2, 0.4), (1, 0.6)], vec![], vec![(4, 0.7)],
+        ]);
+        let overflow = DeformWeights::from(vec![vec![(0, f32::MAX), (1, f32::MAX)]]);
+        assert_eq!(finish_group_weights(overflow).unwrap_err().to_string(), "vertex weight sum overflow");
+    }
 
     #[test]
     fn envelope_weights_keep_group_precedence_and_bone_order() {

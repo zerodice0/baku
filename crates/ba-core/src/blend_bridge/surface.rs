@@ -1454,7 +1454,7 @@ pub(super) fn graph_with_context(
                 .assets
                 .0
                 .entry(hash[..16].try_into().unwrap())
-                .or_insert(bytes);
+                .or_insert(bytes.into());
         }
     }
     Ok(Some(result))
@@ -1704,7 +1704,7 @@ pub fn add_smoke_ex(
 ) -> Result<()> {
     let key = generated_volume_material(scene,id,color,density,anisotropy,emission_strength,
         emission_color,blackbody_intensity,blackbody_tint,temperature)?;
-    scene.assets.0.insert(id,volume_grid::generated(bytes,name,key)?);
+    scene.assets.0.insert(id,volume_grid::generated(bytes,name,key)?.into());
     Ok(())
 }
 

@@ -95,7 +95,7 @@ pub struct GenericAttribute {
 pub struct Float2Attribute {
     pub name: String,
     pub domain: MeshDomain,
-    pub values: std::sync::Arc<[[f32; 2]]>,
+    pub values: std::sync::Arc<Vec<[f32; 2]>>,
 }
 
 /// A named color attribute, converted to linear RGBA floats.
@@ -357,6 +357,33 @@ impl DeformWeights {
         })
     }
 
+    /// Filter rows and their entries without building another sparse table.
+    /// The input is consumed so an error can never expose a partial rewrite.
+    pub fn try_filter<E>(
+        mut self,
+        mut keep_row: impl FnMut(&[(u32, f32)]) -> std::result::Result<bool, E>,
+        mut keep_entry: impl FnMut((u32, f32)) -> bool,
+    ) -> std::result::Result<Self, E> {
+        let Some(rows) = &mut self.0 else { return Ok(self) };
+        let WeightRows { ends, entries } = Arc::make_mut(rows);
+        let (mut start, mut next) = (0, 0);
+        for end in ends {
+            if keep_row(&entries[start..*end])? {
+                for read in start..*end {
+                    let entry = entries[read];
+                    if keep_entry(entry) {
+                        entries[next] = entry;
+                        next += 1;
+                    }
+                }
+            }
+            start = *end;
+            *end = next;
+        }
+        entries.truncate(next);
+        Ok(self)
+    }
+
     pub fn allocated_bytes(&self) -> usize {
         self.0.as_ref().map_or(0, |data| {
             data.ends.capacity() * size_of::<usize>() + data.entries.capacity() * size_of::<(u32, f32)>()
@@ -486,7 +513,7 @@ pub struct Mesh {
     pub corner_edges: MeshColumn<i32>,
     pub face_offsets: MeshColumn<i32>,
     /// Coordinates of the active/default UV map, one per face corner.
-    pub uvs: std::sync::Arc<[[f32; 2]]>,
+    pub uvs: std::sync::Arc<Vec<[f32; 2]>>,
     /// Corner-domain `float2` layers, including UV maps.
     pub uv_maps: Vec<Float2Attribute>,
     /// Every `float2` attribute on any domain.
@@ -522,7 +549,7 @@ impl Mesh {
     /// coordinate and normal buffers.
     /// Position caches replace coordinates, not the authored normal attribute.
     pub fn with_replaced_positions(
-        self: std::sync::Arc<Self>, positions: Vec<[f32; 3]>, preserve_normals: bool,
+        self: std::sync::Arc<Self>, positions: impl Into<MeshColumn<[f32; 3]>>, preserve_normals: bool,
     ) -> Self {
         let mut mesh = Arc::unwrap_or_clone(self);
         mesh.positions = positions.into();
@@ -2481,6 +2508,15 @@ fn all_words(bytes: &[u8], valid: impl Fn(u32) -> bool) -> bool {
     })
 }
 
+fn index_words_in_bounds(bytes: &[u8], bound: usize) -> bool {
+    // Use a 32-bit reduction so the compiler can compare whole vectors of
+    // encoded indices without widening each of them to usize.
+    let Ok(bound) = u32::try_from(bound) else { return true };
+    bytes.as_chunks::<4>().0.chunks(1024).all(|chunk| {
+        chunk.iter().fold(0, |max, &word| max.max(u32::from_le_bytes(word))) < bound
+    })
+}
+
 /// Whether some face has pairwise distinct corner vertices, so that
 /// triangulation keeps at least one triangle of it. `column` holds the stored
 /// corner vertex rows, only one of them when the attribute is single-valued.
@@ -2580,7 +2616,7 @@ fn validate_mesh_columns(
                     corner_vertices = words();
                 }
                 let bound = if flag == CORNER_EDGE { edges } else { verts };
-                all_words(words(), |index| (index as usize) < bound)
+                index_words_in_bounds(words(), bound)
             }
             SHARP_FACE if render => {
                 let data = &attr.bytes[..attr.count];
@@ -2624,13 +2660,17 @@ fn validate_mesh_columns(
     if offsets[0] != [0; 4] || i32::from_le_bytes(offsets[faces]) as usize != corners {
         return Ok(None);
     }
-    let mut prior = 0;
-    for offset in &offsets[1..] {
-        let next = i32::from_le_bytes(*offset) as i64;
-        if next - prior < 3 {
-            return Ok(None);
-        }
-        prior = next;
+    // The first offset is zero and the last is `corners`. A valid increasing
+    // sequence is therefore nonnegative, and each pair can be checked
+    // independently using the same-width lanes.
+    let Ok(limit) = u32::try_from(corners) else { return Ok(None) };
+    if !offsets[..faces].chunks(1024).zip(offsets[1..].chunks(1024)).all(|(left, right)| {
+        left.iter().zip(right).fold(true, |ok, (&start, &end)| {
+            let (start, end) = (u32::from_le_bytes(start), u32::from_le_bytes(end));
+            ok & (end <= limit) & (end >= 3) & (start <= end.wrapping_sub(3))
+        })
+    }) {
+        return Ok(None);
     }
     // In the split-normal reader each paired edge links next(a) -> b and
     // next(b) -> a. Each corner can occur on only one paired edge, and next

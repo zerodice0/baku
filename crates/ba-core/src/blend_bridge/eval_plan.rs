@@ -1202,7 +1202,7 @@ impl DependencyPlan {
         let mut last_bacyc_asset = None;
         for (&aid, bytes) in &scene.assets.0 {
             if bytes.starts_with(b"BACYC001") {
-                last_bacyc_asset = Some((aid, bytes.clone()));
+                last_bacyc_asset = Some((aid, bytes.to_vec()));
                 continue;
             }
             if bytes.starts_with(b"BAATTR02") && bytes.len() >= 8 + 32 + 32 + 16 {
@@ -1453,7 +1453,7 @@ fn material_frame_digest(
 }
 
 fn find_baattr02_values(
-    assets: &BTreeMap<Id, Vec<u8>>,
+    assets: &BTreeMap<Id, ba_scene_graph::MeshArray<u8>>,
     entity_id: Id,
     label: &str,
 ) -> Option<Vec<u8>> {
@@ -1483,7 +1483,8 @@ fn current_cycles(blend: &Blend<'_>) -> Result<(u32, Option<(Id, Vec<u8>)>)> {
     Ok((s.render.seed,s.assets
         .0
         .into_iter()
-        .find(|(_, data)| data.starts_with(b"BACYC001"))))
+        .find(|(_, data)| data.starts_with(b"BACYC001"))
+        .map(|(id, data)| (id, data.into_vec()))))
 }
 
 fn current_active_camera_id(
@@ -2091,7 +2092,7 @@ pub(super) fn lower_frame_incremental(
         if new_asset_set.insert(aid) {
             new_dyn_asset_ids.push(aid);
         }
-        patch.assets_put.push((aid, bytes));
+        patch.assets_put.push((aid, bytes.into_vec()));
     }
     for &old_aid in &plan.dyn_asset_ids {
         if !new_asset_set.contains(&old_aid) && !plan.static_asset_ids.contains(&old_aid) {
@@ -2309,7 +2310,7 @@ pub(super) fn lower_frame_incremental(
                         mesh,
                         owner_object,
                         &slots,
-                        skins.get(&owner_object.old).map(|points| points.to_vec()),
+                        skins.get(&owner_object.old).cloned(),
                         &mut remaining,
                         &nodes_context,
                         Some(&mut eval_cage),

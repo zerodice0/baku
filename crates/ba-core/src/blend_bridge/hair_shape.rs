@@ -59,6 +59,6 @@ pub(super) fn stage(file: &Blend<'_>, scene: &mut Scene) {
         scene
             .assets
             .0
-            .insert(hash[..16].try_into().unwrap(), record);
+            .insert(hash[..16].try_into().unwrap(), record.into());
     }
 }

@@ -154,7 +154,7 @@ fn connect(graph: &mut MaterialGraph, scene: &mut Scene, ramp: u32) -> Result<()
         .assets
         .0
         .entry(hash[..16].try_into().unwrap())
-        .or_insert(bytes);
+        .or_insert(bytes.into());
     let id = graph.nodes.keys().next_back().unwrap() + 1;
     graph.nodes.insert(
         id,

@@ -503,11 +503,11 @@ pub(super) fn restore(coarse: &Mesh, levels: u32, mesh: &mut Mesh) -> Option<()>
     for attr in &mut mesh.float2_attributes {
         match attr.domain {
             ba_blend::mesh::MeshDomain::Face if face_layers => {
-                attr.values = face_order.iter().map(|&f| attr.values[f]).collect();
+                attr.values = face_order.iter().map(|&f| attr.values[f]).collect::<Vec<_>>().into();
             }
             ba_blend::mesh::MeshDomain::Edge => {
                 if let Some(source) = coarse.float2_attributes.iter().find(|a| a.name == attr.name) {
-                    attr.values = sources.iter().map(|&e| source.values.get(e).copied().unwrap_or_default()).collect();
+                    attr.values = sources.iter().map(|&e| source.values.get(e).copied().unwrap_or_default()).collect::<Vec<_>>().into();
                 }
             }
             _ => {}
@@ -548,7 +548,7 @@ pub(super) fn restore(coarse: &Mesh, levels: u32, mesh: &mut Mesh) -> Option<()>
         if Some(idx) == active_idx {
             layer.values = mesh.uvs.clone();
         } else {
-            layer.values = order.iter().map(|&c| layer.values[c]).collect();
+            layer.values = order.iter().map(|&c| layer.values[c]).collect::<Vec<_>>().into();
         }
     }
     for attr in &mut mesh.float2_attributes {
@@ -556,7 +556,7 @@ pub(super) fn restore(coarse: &Mesh, levels: u32, mesh: &mut Mesh) -> Option<()>
             if let Some(m) = mesh.uv_maps.iter().find(|l| l.name == attr.name) {
                 attr.values = m.values.clone();
             } else {
-                attr.values = order.iter().map(|&c| attr.values[c]).collect();
+                attr.values = order.iter().map(|&c| attr.values[c]).collect::<Vec<_>>().into();
             }
         }
     }

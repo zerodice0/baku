@@ -794,7 +794,7 @@ mod tests {
             positions: vec![[0., 0., 0.], [2., 0., 0.], [2., 1., 0.], [0., 1., 0.]].into(),
             corner_verts: vec![0, 1, 2, 3].into(),
             face_offsets: vec![0, 4].into(),
-            uvs: Arc::from([[0.1, 0.1], [0.6, 0.1], [0.6, 0.7], [0.1, 0.7]]),
+            uvs: Arc::new(vec![[0.1, 0.1], [0.6, 0.1], [0.6, 0.7], [0.1, 0.7]]),
             ..Default::default()
         };
         let placement = ImportPlacement {
@@ -944,7 +944,7 @@ mod tests {
         );
         let mesh = file.mesh(obj.data)?;
         assert_eq!(mesh.material_indices, [0, 1]);
-        assert_eq!(&*mesh.uvs, uv);
+        assert_eq!(mesh.uvs.as_slice(), uv);
         let images = file.images().collect::<Vec<_>>();
         assert_eq!(images.len(), 1);
         assert_eq!(images[0].packed_bytes(&file), Some(png.as_slice()));

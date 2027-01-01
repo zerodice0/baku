@@ -442,7 +442,7 @@ impl Resources {
 
     fn index_assets(&mut self, assets: AssetIndex) -> Result<(), Error> {
         for (id, data) in assets.0 {
-            let hash = self.raw(1, data)?;
+            let hash = self.intern(Self::contiguous(13, 1, 1, Payload::MeshBytes(data), wire::update_bytes))?;
             self.index_asset(id, hash)?;
         }
         Ok(())
@@ -1043,6 +1043,16 @@ impl Snapshot {
     /// Pin an immutable slab for transport, without retaining the graph.
     pub fn shared_slab(&self, hash: H) -> Option<Arc<Slab>> {
         self.slabs.slabs.get(&hash).map(SlabRef::pin)
+    }
+
+    /// Own asset bytes alongside a snapshot, sharing existing in-memory slabs.
+    pub fn asset_array(&self, id: Id) -> Option<MeshArray<u8>> {
+        let hash = lookup(self.bytes(self.root_record().assets)?, id)?;
+        let slab = self.slab(hash)?;
+        Some(match &slab.bytes {
+            Payload::MeshBytes(bytes) => bytes.clone(),
+            _ => slab.bytes().to_vec().into(),
+        })
     }
 
     pub fn slab(&self, hash: H) -> Option<&Slab> {
@@ -2185,6 +2195,25 @@ mod incremental_tests {
     }
 
     #[test]
+    fn encoded_asset_shares_the_bytes_with_same_snapshot_root() {
+        let data = b"encoded asset";
+        let expected_hash = wire::slab_hash(13, 1, 1, data.len() as u64, data);
+        let id = expected_hash[..16].try_into().unwrap();
+        let mut legacy = Scene::default();
+        let hash = legacy.resources.raw(1, data.to_vec()).unwrap();
+        legacy.resources.index_asset(id, hash).unwrap();
+
+        let mut shared = Scene::default();
+        assert_eq!(
+            shared.assets.intern_encoded(vec![std::borrow::Cow::Borrowed(data)]).unwrap(),
+            expected_hash,
+        );
+        let snapshot = shared.clone().build().unwrap();
+        assert_eq!(snapshot.root(), legacy.build().unwrap().root());
+        assert!(snapshot.asset_array(id).unwrap().is_shared_with(&shared.assets.0[&id]));
+    }
+
+    #[test]
     fn large_build_reports_the_first_serial_error() {
         let mut scene = Scene::default();
         for i in 1..=1024 {
@@ -2374,14 +2403,14 @@ mod incremental_tests {
             &[(new.clone(), "shared".into())], &[],
             Some(OrderSwap { remove: None, put: Some(([7; 16], order(&[a, b, c]))) }),
         ).unwrap().unwrap();
-        scene.assets.0.insert([7; 16], order(&[a, b, c]));
+        scene.assets.0.insert([7; 16], order(&[a, b, c]).into());
         new.name = name;
         scene.entities.insert(c, new.clone());
         assert_eq!(added.descriptor(), scene.clone().build().unwrap().descriptor());
 
         scene.entities.remove(&c);
         scene.assets.0.remove(&[7; 16]);
-        scene.assets.0.insert([8; 16], order(&[a, b]));
+        scene.assets.0.insert([8; 16], order(&[a, b]).into());
         let removed = added.patch_plain_entities(
             &[], &[c], Some(OrderSwap { remove: Some([7; 16]), put: Some(([8; 16], order(&[a, b]))) }),
         ).unwrap().unwrap();
@@ -2531,7 +2560,7 @@ mod incremental_tests {
             assets_put: vec![(order, order_bytes.clone())],
             ..Default::default()
         }).unwrap();
-        scene.assets.0.insert(order, order_bytes);
+        scene.assets.0.insert(order, order_bytes.into());
         scene.meshes.remove(&a);
         scene.entities.insert(owner, entity);
         assert_eq!(edited.descriptor(), scene.clone().build().unwrap().descriptor());
@@ -2620,8 +2649,8 @@ mod incremental_tests {
                 options: NULL,
             },
         );
-        base_scene.assets.0.insert(asset_static, b"STATIC".to_vec());
-        base_scene.assets.0.insert(asset_dyn, b"OLD_DYN".to_vec());
+        base_scene.assets.0.insert(asset_static, b"STATIC".to_vec().into());
+        base_scene.assets.0.insert(asset_dyn, b"OLD_DYN".to_vec().into());
 
         let base_snap = base_scene.clone().build().expect("base build");
 
@@ -2660,7 +2689,7 @@ mod incremental_tests {
         full_scene.materials.insert(mat_dyn, mat_dyn_2.clone());
         full_scene.lights.insert(light_id, light_2.clone());
         full_scene.assets.0.remove(&asset_dyn);
-        full_scene.assets.0.insert(asset_dyn, b"NEW_DYN".to_vec());
+        full_scene.assets.0.insert(asset_dyn, b"NEW_DYN".to_vec().into());
         let expected = full_scene.build().expect("full frame 2 build");
 
         let patch = SnapshotPatch {
@@ -2698,7 +2727,7 @@ mod incremental_tests {
             wire::slab_hash(13, 1, 1, prehashed_bytes.len() as u64, &prehashed_bytes);
         full_deform.frame = 3;
         full_deform.meshes.insert(mesh_dyn, deform_mesh.clone());
-        full_deform.assets.0.insert(asset_dyn, prehashed_bytes.clone());
+        full_deform.assets.0.insert(asset_dyn, prehashed_bytes.clone().into());
         let expected_deform = full_deform.build().expect("expected deform build");
         let p_bytes: Vec<u8> = deform_mesh
             .positions

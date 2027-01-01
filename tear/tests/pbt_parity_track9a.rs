@@ -437,7 +437,7 @@ mod cases {
             mesh.sharp_face = (0..w * h).map(|_| next().is_multiple_of(2)).collect();
             mesh.uvs = (0..4 * w * h)
                 .map(|_| [unit(&mut next), unit(&mut next)])
-                .collect();
+                .collect::<Vec<_>>().into();
             let settings = solidify_extrude::Settings {
                 flag: solidify_extrude::RIM_FLAG,
                 offset: 0.05 + 0.2 * unit(&mut next),

@@ -1220,7 +1220,7 @@ mod tests {
         image::RgbaImage::new(1, 1).write_to(&mut data, image::ImageFormat::Png)?;
         let png = data.into_inner();
         let hash = ba_scene_graph::wire::slab_hash(13, 1, 1, png.len() as u64, &png);
-        scene.assets.0.insert([73; 16], png.clone());
+        scene.assets.0.insert([73; 16], png.clone().into());
         let mut mat = MaterialGraph::principled([0.5; 3]);
         mat.nodes.insert(
             2,

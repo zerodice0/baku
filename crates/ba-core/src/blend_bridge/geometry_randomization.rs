@@ -122,8 +122,10 @@ pub(super) fn mesh(mesh: &mut Mesh, face_strength: Option<&mut Vec<i32>>) {
     }
     for color in &mut mesh.colors { gather(&mut color.values,domain(color.domain)); }
     for layer in &mut mesh.layers { *layer = layer.gather(domain(layer.domain)); }
-    let gather_uv = |uv: &mut std::sync::Arc<[[f32;2]]>, order: &[usize]| {
-        if !uv.is_empty() && uv.len() == order.len() { *uv = order.iter().map(|&i| uv[i]).collect(); }
+    let gather_uv = |uv: &mut std::sync::Arc<Vec<[f32; 2]>>, order: &[usize]| {
+        if !uv.is_empty() && uv.len() == order.len() {
+            *uv = order.iter().map(|&i| uv[i]).collect::<Vec<_>>().into();
+        }
     };
     for attr in mesh.uv_maps.iter_mut().chain(&mut mesh.float2_attributes) { gather_uv(&mut attr.values,domain(attr.domain)); }
     gather_uv(&mut mesh.uvs,&p.corner);

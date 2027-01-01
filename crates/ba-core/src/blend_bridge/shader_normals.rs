@@ -43,6 +43,6 @@ pub(super) fn stage(file: &Blend<'_>, scene: &mut Scene) {
     }
     if data.len() > 8 {
         let hash = wire::slab_hash(13, 1, 1, data.len() as u64, &data);
-        scene.assets.0.insert(hash[..16].try_into().unwrap(), data);
+        scene.assets.0.insert(hash[..16].try_into().unwrap(), data.into());
     }
 }

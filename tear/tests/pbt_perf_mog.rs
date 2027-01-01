@@ -267,7 +267,7 @@ mod cases {
         for n in 1..=24 {
             {
                 let mut scene = fixture();
-                scene.assets.0.insert(id(3), vec![n; 16 << 20]);
+                scene.assets.0.insert(id(3), vec![n; 16 << 20].into());
                 let snap = scene.build().unwrap();
                 let guard = epoch.lease(&snap, Alignment::Cpu).unwrap();
                 let view = guard.map().unwrap();

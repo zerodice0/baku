@@ -100,7 +100,8 @@ pub(crate) fn snapshot(
     if patch.materials_put.is_empty() && patch.world.is_none() && patch.lights_put.is_empty() {
         return Ok(None);
     }
-    patch.assets_put = scene.assets.0.into_iter().filter(|(id, _)| base.asset(*id).is_none()).collect();
+    patch.assets_put = scene.assets.0.into_iter().filter(|(id, _)| base.asset(*id).is_none())
+        .map(|(id, asset)| (id, asset.into_vec())).collect();
     patch.resources = scene.resources;
     Ok(Some(base.patch_incremental(patch)?))
 }

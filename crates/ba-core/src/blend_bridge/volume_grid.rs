@@ -426,7 +426,7 @@ fn bind_evaluated_material(scene: &mut Scene, material: ba_scene_graph::Id, bind
         bound[..8].copy_from_slice(b"BACL0002");
         bound.extend(binding);
         *hash = wire::slab_hash(13,1,1,bound.len() as u64,&bound);
-        scene.assets.0.entry(hash[..16].try_into().unwrap()).or_insert(bound);
+        scene.assets.0.entry(hash[..16].try_into().unwrap()).or_insert(bound.into());
     }
 }
 
@@ -465,7 +465,7 @@ pub(in crate::blend_bridge) fn stage_evaluated(
         let pose = std::array::from_fn(|i|transform[i%4][i/4]);
         let bytes = encode(&data,&volume.payload,&object.name,pose,visibility,material)
             .ok_or_else(||anyhow::anyhow!("invalid geometry-nodes volume asset"))?;
-        scene.assets.0.insert(id,bytes);
+        scene.assets.0.insert(id,bytes.into());
     }
     Ok(())
 }
@@ -515,7 +515,7 @@ pub(super) fn import(
         // Directory keys identify actors, not payloads. The arena still
         // hashes and verifies the complete bytes independently.
         let id = super::super::key(scene.scene_id, b"VDB", object.old);
-        scene.assets.0.insert(id, bytes);
+        scene.assets.0.insert(id, bytes.into());
     }
     Ok(())
 }

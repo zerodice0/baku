@@ -1049,7 +1049,7 @@ fn build_mesh(
         .find(|m| m.name == "st" || m.name == "UVMap" || m.name == "uv")
         .or_else(|| uv_maps.first())
         .map(|m| Arc::clone(&m.values))
-        .unwrap_or_else(|| Arc::from([]));
+        .unwrap_or_default();
 
     let name = prim
         .path

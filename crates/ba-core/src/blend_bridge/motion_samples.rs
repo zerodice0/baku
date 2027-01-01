@@ -244,7 +244,7 @@ fn sample_frame(
                 let slots = vec![GEOMETRY; object.material_slots.len().max(1)];
                 let mut budget = usize::MAX;
                 if let Some((cage, _)) = crate::blend_bridge::eval::adaptive_subdivision_cage(
-                    file, &mut mesh, object, &slots, skin.map(|points| points.to_vec()), &mut budget, &nodes,
+                    file, &mut mesh, object, &slots, skin.cloned(), &mut budget, &nodes,
                 )? {
                     cages.insert(object.old, cage);
                     continue;
@@ -980,7 +980,7 @@ pub(super) fn import(
     }
     let hash = wire::slab_hash(13, 1, 1, payload.len() as u64, &payload);
     let id: Id = hash[..16].try_into().unwrap();
-    scene.assets.0.insert(id, payload);
+    scene.assets.0.insert(id, payload.into());
     Ok(())
 }
 

@@ -719,7 +719,7 @@ pub(super) fn stage(file: &Blend<'_>, m: &Material, graph: &mut MaterialGraph, s
                 .assets
                 .0
                 .entry(h[..16].try_into().unwrap())
-                .or_insert(data);
+                .or_insert(data.into());
         }
     }
     for node in graph.nodes.values_mut() {
@@ -953,7 +953,7 @@ fn evaluate_attribute_mesh(
     let mut cage = None;
     let has_stack = object.modifiers.iter().any(|m| m.show_render);
     let lowered = if has_stack {
-        let skin = skins.get(&object.old).map(|points| points.to_vec());
+        let skin = skins.get(&object.old).cloned();
         match super::super::eval::lower_in_with_cage_warnings(
             file,
             &mut mesh,
@@ -1373,7 +1373,7 @@ pub(in crate::blend_bridge) fn stage_evaluated(
                     corners,
                     &raw_vals,
                 );
-                scene.assets.0.entry(asset_id).or_insert(data);
+                scene.assets.0.entry(asset_id).or_insert(data.into());
                 staged.insert(stage_key);
                 if is_generic {
                     plan.staged_generic.insert(name.clone());

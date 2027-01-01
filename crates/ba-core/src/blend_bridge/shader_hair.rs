@@ -286,7 +286,7 @@ pub(in crate::blend_bridge) fn stage_attributes(
         if evaluated.is_none() && authored.is_none() { continue; }
         if let Some(hair) = evaluated {
             let h = wire::slab_hash(13,1,1,hair.keys.len() as u64,&hair.keys);
-            scene.assets.0.entry(h[..16].try_into().unwrap()).or_insert_with(||hair.keys.clone());
+            scene.assets.0.entry(h[..16].try_into().unwrap()).or_insert_with(||hair.keys.clone().into());
         }
         let mut wanted = HashSet::new();
         let mut uses_uv = false;
@@ -388,7 +388,7 @@ pub(in crate::blend_bridge) fn stage_attributes(
             }
         }
         let h = wire::slab_hash(13, 1, 1, data.len() as u64, &data);
-        scene.assets.0.insert(h[..16].try_into().unwrap(), data);
+        scene.assets.0.insert(h[..16].try_into().unwrap(), data.into());
     }
     Ok(())
 }
@@ -407,7 +407,7 @@ pub(in crate::blend_bridge) fn stage_with_proxies(
                 .assets
                 .0
                 .entry(h[..16].try_into().unwrap())
-                .or_insert(bytes);
+                .or_insert(bytes.into());
         }
     }
     Ok(())

@@ -2576,7 +2576,7 @@ impl AlembicArchive {
             .find(|m| m.name == "UVMap" || m.name == "st" || m.name == "uv")
             .or_else(|| uv_maps.first())
             .map(|m| Arc::clone(&m.values))
-            .unwrap_or_else(|| Arc::from([]));
+            .unwrap_or_default();
 
         let name = h.path.rsplit('/').next().unwrap_or("AbcMesh").to_owned();
         let mesh = Mesh {

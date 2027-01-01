@@ -50,7 +50,7 @@ fn instance_motion_attributes_assets_and_remap() {
     let cube = s.entities.get_mut(&id(1)).unwrap();
     cube.attrs = attrs;
     cube.motion = motion;
-    s.assets.0.insert(id(123), vec![1, 2, 3, 4]);
+    s.assets.0.insert(id(123), vec![1, 2, 3, 4].into());
     let scene = s.build().unwrap();
     let epoch = Epoch::default();
     for align in [Alignment::Cpu, Alignment::Metal, Alignment::Windows] {

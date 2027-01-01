@@ -1264,13 +1264,13 @@ fn apply_loop_order(output: &mut Mesh, order: &[usize], faces: &[usize]) {
         .iter()
         .position(|l| std::sync::Arc::ptr_eq(&output.uvs, &l.values));
     if !output.uvs.is_empty() {
-        output.uvs = order.iter().map(|&c| output.uvs[c]).collect();
+        output.uvs = order.iter().map(|&c| output.uvs[c]).collect::<Vec<_>>().into();
     }
     for (idx, layer) in output.uv_maps.iter_mut().enumerate() {
         if Some(idx) == active_idx {
             layer.values = output.uvs.clone();
         } else {
-            layer.values = order.iter().map(|&c| layer.values[c]).collect();
+            layer.values = order.iter().map(|&c| layer.values[c]).collect::<Vec<_>>().into();
         }
     }
     for attr in &mut output.float2_attributes {
@@ -1279,11 +1279,11 @@ fn apply_loop_order(output: &mut Mesh, order: &[usize], faces: &[usize]) {
                 if let Some(m) = output.uv_maps.iter().find(|l| l.name == attr.name) {
                     attr.values = m.values.clone();
                 } else {
-                    attr.values = order.iter().map(|&c| attr.values[c]).collect();
+                    attr.values = order.iter().map(|&c| attr.values[c]).collect::<Vec<_>>().into();
                 }
             }
             ba_blend::mesh::MeshDomain::Face => {
-                attr.values = faces.iter().map(|&f| attr.values[f]).collect();
+                attr.values = faces.iter().map(|&f| attr.values[f]).collect::<Vec<_>>().into();
             }
             _ => {}
         }

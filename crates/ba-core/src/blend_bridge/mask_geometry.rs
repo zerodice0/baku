@@ -113,7 +113,7 @@ mod tests {
             corner_verts: vec![0, 1, 2, 0, 2, 3].into(),
             corner_edges: vec![0, 1, 2, 2, 3, 4].into(),
             sharp_edge: vec![false, false, true, false, false].into(),
-            uvs: (0..6).map(|i| [i as f32, 0.]).collect(),
+            uvs: (0..6).map(|i| [i as f32, 0.]).collect::<Vec<_>>().into(),
             material_indices: vec![1, 2].into(),
             ..Default::default()
         };

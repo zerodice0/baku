@@ -3246,8 +3246,8 @@ fn build_entity_notes(
                 && bsg_mesh.uv.len() == bsg_mesh.indices.len() * 3
                 && {
                     let source = match authored.uv_maps.as_slice() {
-                        [] => Some(authored.uvs.as_ref()),
-                        [layer] if layer.domain == ba_blend::mesh::MeshDomain::Corner => Some(layer.values.as_ref()),
+                        [] => Some(authored.uvs.as_slice()),
+                        [layer] if layer.domain == ba_blend::mesh::MeshDomain::Corner => Some(layer.values.as_slice()),
                         _ => None,
                     };
                     source.filter(|uv| uv.len() == authored.corner_verts.len()).is_some_and(|uv| {

@@ -102,7 +102,7 @@ pub(in crate::blend_bridge) fn stage_cloud(
         bytes.extend(velocity.flatten().flat_map(super::geometry::color_bytes));
     }
     let digest = wire::slab_hash(13, 1, 1, bytes.len() as u64, &bytes);
-    scene.assets.0.entry(digest[..16].try_into().unwrap()).or_insert(bytes);
+    scene.assets.0.entry(digest[..16].try_into().unwrap()).or_insert(bytes.into());
     Ok(())
 }
 

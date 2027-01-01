@@ -763,7 +763,7 @@ pub(crate) fn compose(pieces: &[&Piece]) -> Option<Mesh> {
 
     let mut positions = vec![[0.0f32; 3]; total.verts];
     let mut normals = vec![[0.0f32; 3]; total.verts];
-    let mut uvs: Arc<[[f32; 2]]> = std::iter::repeat_n([0.0f32; 2], total.corners).collect();
+    let mut uvs = Arc::new(vec![[0.0f32; 2]; total.corners]);
     let mut corner_verts = vec![0i32; total.corners];
     let mut corner_edges = vec![0i32; total.corners];
     let mut face_offsets = vec![0i32; total.faces + 1];
@@ -773,7 +773,7 @@ pub(crate) fn compose(pieces: &[&Piece]) -> Option<Mesh> {
     {
         let mut positions = positions.as_mut_slice();
         let mut normals = normals.as_mut_slice();
-        let mut uvs = Arc::get_mut(&mut uvs)?;
+        let mut uvs = Arc::get_mut(&mut uvs)?.as_mut_slice();
         let mut corner_verts = corner_verts.as_mut_slice();
         let mut corner_edges = corner_edges.as_mut_slice();
         let mut face_offsets = &mut face_offsets[1..];

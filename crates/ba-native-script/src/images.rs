@@ -272,7 +272,7 @@ pub(crate) fn texture(image: &Value, scene: &mut Scene) -> Result<H> {
     validate_png(&bytes)?;
     let hash = wire::slab_hash(13, 1, 1, bytes.len() as u64, &bytes);
     let id = hash[..16].try_into().context("image asset id")?;
-    scene.assets.0.entry(id).or_insert(bytes);
+    scene.assets.0.entry(id).or_insert(bytes.into());
     Ok(hash)
 }
 
@@ -440,7 +440,7 @@ mod tests {
         let hash = texture(&record, &mut scene).unwrap();
         assert_eq!(hash, wire::slab_hash(13, 1, 1, PNG.len() as u64, PNG));
         let id: [u8; 16] = hash[..16].try_into().unwrap();
-        assert_eq!(scene.assets.0.get(&id).map(Vec::as_slice), Some(PNG));
+        assert_eq!(scene.assets.0.get(&id).map(|asset| asset.as_slice()), Some(PNG));
         scene.build().unwrap();
 
         // Even if the original file changes or disappears, the record no

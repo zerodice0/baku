@@ -2590,7 +2590,7 @@ impl NativeEngine {
         {
             return false;
         }
-        Self::validate_mesh_scene_metadata(blend, path, (namespace, document_id), false)
+        Self::validate_mesh_scene_metadata(blend, path, identity, false)
     }
 
     /// Keep camera, materials, transforms and scene settings on the original
@@ -2599,7 +2599,7 @@ impl NativeEngine {
     fn validate_mesh_scene_metadata(
         blend: &Blend<'static>,
         path: &Path,
-        (namespace, document_id): (ba_scene_graph::Id, ba_scene_graph::Id),
+        identity: impl FnOnce() -> (ba_scene_graph::Id, ba_scene_graph::Id),
         remove_validated_skins: bool,
     ) -> bool {
         let validate = || -> Result<()> {
@@ -3491,7 +3491,7 @@ impl NativeEngine {
                             sampled, &doc.path, doc.plan_rev, &doc.eval_cache,
                         ) && crate::blend_bridge::with_denoise_use_gpu_override(doc.denoise_use_gpu_override, || {
                             Self::validate_mesh_scene_metadata(
-                                sampled, &doc.path, (doc.file.namespace(), doc.file.document_id()), true,
+                                sampled, &doc.path, || (doc.file.namespace(), doc.file.document_id()), true,
                             )
                         }) && crate::blend_bridge::eval::external_touches() == external
                     })))

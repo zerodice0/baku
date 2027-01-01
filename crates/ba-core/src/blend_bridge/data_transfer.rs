@@ -2587,7 +2587,7 @@ fn transfer_uvs(
     out.uv_maps.clear();
     out.float2_attributes = non_corner_f2;
     for layer in dst_layers {
-        let arc: Arc<[[f32; 2]]> = layer.values.into();
+        let arc: Arc<Vec<[f32; 2]>> = layer.values.into();
         let attr = Float2Attribute {
             name: layer.name,
             domain: MeshDomain::Corner,

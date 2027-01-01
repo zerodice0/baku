@@ -331,7 +331,7 @@ impl ViewCurves {
 pub fn set_view_curves(scene: &mut Scene, baked: Vec<u8>) {
     scene.assets.0.retain(|_, asset| !asset.starts_with(b"BAVIEW01"));
     let hash = wire::slab_hash(13, 1, 1, baked.len() as u64, &baked);
-    scene.assets.0.insert(hash[..16].try_into().unwrap(), baked);
+    scene.assets.0.insert(hash[..16].try_into().unwrap(), baked.into());
 }
 
 pub(super) fn stage(file: &Blend<'_>, scene: &mut Scene) -> Option<()> {

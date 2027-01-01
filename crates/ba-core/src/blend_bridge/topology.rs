@@ -769,7 +769,7 @@ mod tests {
         assert_eq!(mesh.corner_verts, [0, 1, 2, 0, 2, 3, 0, 3, 4]);
         assert_eq!(mesh.material_indices, [1, 0, 1]);
         assert_eq!(
-            mesh.uvs.as_ref(),
+            mesh.uvs.as_slice(),
             vec![
                 [0., 0.],
                 [1., 0.],

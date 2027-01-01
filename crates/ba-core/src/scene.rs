@@ -285,8 +285,8 @@ pub fn rebuild(s: &Snapshot) -> Result<Scene> {
 
     let mut assets = BTreeMap::new();
     for id in ids(s, root.assets) {
-        let data = s.asset(id).ok_or_else(|| anyhow!("missing asset {id:?}"))?;
-        assets.insert(id, data.to_vec());
+        let data = s.asset_array(id).ok_or_else(|| anyhow!("missing asset {id:?}"))?;
+        assets.insert(id, data);
     }
 
     let provenance = decode_provenance(slab_of(s, root.provenance, 15, "provenance")?.bytes())?;
@@ -460,7 +460,7 @@ mod tests {
         let mut s = Scene::default();
         let asset_data = vec![1u8, 2, 3, 4];
         let asset_hash = s.resources.raw(1, asset_data.clone()).unwrap();
-        s.assets.0.insert(id(50), asset_data);
+        s.assets.0.insert(id(50), asset_data.into());
         s.world.environment = asset_hash;
 
         let mut ramp_bytes = Vec::with_capacity(257 * 16);
@@ -776,7 +776,7 @@ mod tests {
         let rebuilt = rebuild(&snap).expect("snapshot rebuilds");
         assert_eq!(rebuilt.provenance, provenance);
         assert_eq!(
-            rebuilt.assets.0.get(&id(50)).map(Vec::as_slice),
+            rebuilt.assets.0.get(&id(50)).map(|asset| asset.as_slice()),
             Some(&[1u8, 2, 3, 4][..])
         );
         let again = rebuilt.build().expect("rebuilt scene builds");

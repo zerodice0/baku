@@ -841,7 +841,7 @@ impl<'a> Compiler<'a> {
                     .assets
                     .0
                     .entry(h[..16].try_into().unwrap())
-                    .or_insert(bytes);
+                    .or_insert(bytes.into());
                 let mut params = Params::new();
                 params.insert("filename", Value::Asset(h));
                 params.insert("colorspace", Value::Str("Linear".to_owned()));

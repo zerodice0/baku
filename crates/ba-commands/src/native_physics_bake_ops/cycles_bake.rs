@@ -1120,7 +1120,7 @@ fn emit_uv_attribute(
     }
     let hash = wire::slab_hash(13, 1, 1, data.len() as u64, &data);
     let id: [u8; 16] = hash[..16].try_into().unwrap();
-    scene.assets.0.entry(id).or_insert(data);
+    scene.assets.0.entry(id).or_insert(data.into());
     Ok(())
 }
 
@@ -2933,7 +2933,7 @@ mod tests {
             miniature.transform = [1e-5, 0., 0., 0., 0., 1e-5, 0., 0., 0., 0., 1e-5, 0.];
             scene.entities.insert(entity, miniature);
             if let Some(asset) = asset {
-                scene.assets.0.insert([9; 16], asset.to_vec());
+                scene.assets.0.insert([9; 16], asset.to_vec().into());
             }
             project(&mut scene, geometry);
             let x = scene.meshes[&geometry].positions[0][0];

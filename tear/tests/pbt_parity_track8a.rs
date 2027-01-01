@@ -80,7 +80,7 @@ mod cases {
                 let [x, y, z] = prism.positions[v as usize];
                 [0.25 * x + 0.1 * z, 0.25 * y + 0.1 * z]
             })
-            .collect();
+            .collect::<Vec<_>>().into();
         let mut plain = Mesh {
             positions: prism.positions.clone().into(),
             face_offsets: vec![0, 6, 12].into(),
@@ -99,7 +99,7 @@ mod cases {
                 let [x, y, z] = plain.positions[v as usize];
                 [0.25 * x + 0.1 * z, 0.25 * y + 0.1 * z]
             })
-            .collect();
+            .collect::<Vec<_>>().into();
         for i in 0..TRIALS {
             let side = 1. + i as f32 / 512.;
             let offset = i as f32 / 2048.;
@@ -114,7 +114,7 @@ mod cases {
                     let [x, y, _] = cube.positions[v as usize];
                     [offset + side * (x + 1.) / 4., offset + side * (y + 1.) / 4.]
                 })
-                .collect();
+                .collect::<Vec<_>>().into();
             let width = 0.005 + i as f32 / 4096.;
             let fan = arc_geometry::apply(
                 if i % 2 == 0 { &prism } else { &plain },

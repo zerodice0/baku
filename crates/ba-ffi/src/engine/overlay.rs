@@ -1068,7 +1068,7 @@ fn stage_overlay_cling(
     })?;
     let hash = ba_scene_graph::wire::slab_hash(13, 1, 1, bytes.len() as u64, &bytes);
     let id: ba_scene_graph::Id = hash[..16].try_into().expect("16-byte hash");
-    scene.assets.0.entry(id).or_insert(bytes);
+    scene.assets.0.entry(id).or_insert(bytes.into());
     Ok(true)
 }
 
@@ -1166,7 +1166,7 @@ fn stage_overlay_powder(
     })?;
     let hash = ba_scene_graph::wire::slab_hash(13, 1, 1, bytes.len() as u64, &bytes);
     let id: ba_scene_graph::Id = hash[..16].try_into().expect("16-byte hash");
-    scene.assets.0.entry(id).or_insert(bytes);
+    scene.assets.0.entry(id).or_insert(bytes.into());
     Ok(true)
 }
 

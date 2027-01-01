@@ -450,12 +450,12 @@ struct MappedEmitter {
     paths:Vec<Vec<usize>>,
     faces:Vec<TessFace>,
     base_faces:Vec<TessFace>,
-    base_space:std::sync::Arc<[[f32;2]]>,
-    corner_space:std::sync::Arc<[[f32;2]]>,
+    base_space:std::sync::Arc<Vec<[f32;2]>>,
+    corner_space:std::sync::Arc<Vec<[f32;2]>>,
 }
 
 impl MappedEmitter {
-    fn new(mesh:Mesh,base_faces:Vec<TessFace>,base_space:std::sync::Arc<[[f32;2]]>,count:usize)->Option<Self>{
+    fn new(mesh:Mesh,base_faces:Vec<TessFace>,base_space:std::sync::Arc<Vec<[f32;2]>>,count:usize)->Option<Self>{
         use ba_blend::hair::particle_cloth_rest::emitter_face_corners;
         let ids=&mesh.float2_attributes.iter().find(|a|a.name==ORIGINAL_FACE)?.values;
         let faces=emitter_face_corners(&mesh)?;
