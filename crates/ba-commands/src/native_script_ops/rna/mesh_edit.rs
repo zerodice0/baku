@@ -346,7 +346,7 @@ fn vertex_co<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'a
         let component = args.get(2).as_f64().map(|n| n as usize).filter(|&n| n < 3);
         let input = (args.len() > 3).then(|| float_input(&args, 3)).transpose()?;
         run.bind_mesh_float_column(key)?;
-        if let Some(column) = run.mesh_float_column.as_mut().and_then(|cached| cached.column.as_mut()) {
+        if let Some(column) = run.mesh_column.as_mut().and_then(BoundMeshColumn::float_mut) {
             match (component, input) {
                 (Some(component), Some(value)) if run.background => {
                     column.write(run.engine, ("vertices", "co"), index, component, value)?;
@@ -361,7 +361,7 @@ fn vertex_co<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'a
         let mut row = [0.; 3];
         run.engine.mesh_float_row(mesh, "vertices", "co", index, &mut row)?;
         if let Some(value) = input {
-            run.mesh_float_column = None;
+            run.mesh_column = None;
             let component = component.ok_or_else(|| ShimError::range("coordinate component out of range"))?;
             row[component] = value;
             run.engine.mesh_set_float_row(mesh, "vertices", "co", index, &row)?;
@@ -394,43 +394,76 @@ impl FloatColumnKey {
     }
 }
 
-pub(in crate::native_script_ops) struct BoundFloatColumn {
-    key: FloatColumnKey,
+pub(in crate::native_script_ops) struct BoundMeshColumn {
     document: usize,
     revision: u64,
-    column: Option<ba_core::dom::MeshFloatColumn>,
+    kind: BoundMeshColumnKind,
+}
+
+enum BoundMeshColumnKind {
+    Float(FloatColumnKey, Option<ba_core::dom::MeshFloatColumn>),
+    Faces(Handle, ba_core::dom::MeshFaceVertices),
+}
+
+impl BoundMeshColumn {
+    fn float_mut(&mut self) -> Option<&mut ba_core::dom::MeshFloatColumn> {
+        match &mut self.kind {
+            BoundMeshColumnKind::Float(_, column) => column.as_mut(),
+            BoundMeshColumnKind::Faces(..) => None,
+        }
+    }
 }
 
 impl Run<'_> {
     fn bind_mesh_float_column(&mut self, key: FloatColumnKey) -> Rna<()> {
         let document = |run: &Run<'_>| std::ptr::from_ref(run.engine.document()) as usize;
-        if self.mesh_float_column.as_ref().is_some_and(|cached| {
-            cached.key == key && cached.revision == self.engine.doc_generation()
-                && cached.document == document(self)
+        if self.mesh_column.as_ref().is_some_and(|cached| {
+            matches!(&cached.kind, BoundMeshColumnKind::Float(bound, _) if *bound == key)
+                && cached.revision == self.engine.doc_generation() && cached.document == document(self)
         }) {
             return Ok(());
         }
         self.flush_rna_scalars()?;
         self.flush_keyframes()?;
         let (mesh, path, field, width) = key.target(&self.refs)?;
-        self.mesh_float_column = Some(BoundFloatColumn {
-            key,
+        self.mesh_column = Some(BoundMeshColumn {
             document: document(self),
             revision: self.engine.doc_generation(),
-            column: self.engine.resolve_mesh_float_column(mesh, path, field, width)?,
+            kind: BoundMeshColumnKind::Float(key, self.engine.resolve_mesh_float_column(mesh, path, field, width)?),
         });
         Ok(())
     }
 
     pub(in crate::native_script_ops) fn flush_mesh_float_column(&mut self) -> Rna<()> {
         // A host call may replace the payload without replacing the document.
-        if let Some(column) = self.mesh_float_column.take().and_then(|cached| cached.column)
+        if let Some(cached) = self.mesh_column.take_if(|cached| matches!(&cached.kind, BoundMeshColumnKind::Float(..)))
+            && let BoundMeshColumnKind::Float(_, Some(column)) = cached.kind
             && column.changed()
         {
             column.publish(self.engine)?;
             self.touched = true;
         }
         Ok(())
+    }
+
+    fn mesh_face_vertices(&mut self, mesh: Handle, face: usize) -> Rna<Vec<i32>> {
+        let document = std::ptr::from_ref(self.engine.document()) as usize;
+        let revision = self.engine.doc_generation();
+        if let Some(cached) = &self.mesh_column
+            && let BoundMeshColumnKind::Faces(bound, column) = &cached.kind
+            && *bound == mesh && cached.revision == revision && cached.document == document
+        {
+            return self.engine.mesh_face_vertices(mesh, face, column);
+        }
+        let column = self.engine.resolve_mesh_face_vertices(mesh)?;
+        let vertices = self.engine.mesh_face_vertices(mesh, face, &column)?;
+        // Reading topology must not publish or discard staged float edits.
+        if !self.mesh_column.as_ref().is_some_and(|cached| matches!(&cached.kind,
+            BoundMeshColumnKind::Float(_, Some(column)) if column.changed()))
+        {
+            self.mesh_column = Some(BoundMeshColumn { document, revision, kind: BoundMeshColumnKind::Faces(mesh, column) });
+        }
+        Ok(vertices)
     }
 }
 
@@ -459,7 +492,7 @@ fn mesh_float_value<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>,
         let row = vm_number(&args, 1)? as usize;
         let input = (args.len() > 2).then(|| float_input(&args, 2)).transpose()?;
         run.bind_mesh_float_column(FloatColumnKey::Attribute(slot))?;
-        if let Some(column) = run.mesh_float_column.as_mut().and_then(|cached| cached.column.as_mut()) {
+        if let Some(column) = run.mesh_column.as_mut().and_then(BoundMeshColumn::float_mut) {
             if let Some(value) = input {
                 if run.background {
                     column.write(run.engine, (&run.refs.mesh_float_columns[slot].1, "value"), row, 0, value)?;
@@ -471,7 +504,7 @@ fn mesh_float_value<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>,
         }
         let (mesh, path) = &run.refs.mesh_float_columns[slot];
         if let Some(value) = input {
-            run.mesh_float_column = None;
+            run.mesh_column = None;
             run.engine.mesh_set_float_row(*mesh, path, "value", row, &[value])?;
             run.touched = true;
             return Ok(Val::undefined());
@@ -530,9 +563,8 @@ fn mesh_elem_get(args: Vec<HostValue>) -> Host {
             | ("edges", "use_seam" | "use_edge_sharp")
             | ("edges" | "polygons", "use_freestyle_mark") => ints(1, true),
             ("edges", "vertices") => ints(2, false),
-            ("polygons", "vertices") => Ok(HostValue::from_json(&json!(
-                run.engine.mesh_face_vertices(handle, index)?
-            ))),
+            ("polygons", "vertices") => Ok(HostValue::array(run.mesh_face_vertices(handle, index)?
+                .into_iter().map(|vertex| HostValue::Number(f64::from(vertex))))),
             _ => Err(ShimError::unsupported(format!(
                 "unsupported mesh element property '{collection}.{attr}'"
             ))),

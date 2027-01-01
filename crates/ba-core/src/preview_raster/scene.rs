@@ -1,6 +1,7 @@
 //! Contiguous, cached, instanceable preview geometry.
 use crate::bmesh::{Face, Mesh};
 use anyhow::{Result, bail, ensure};
+use ba_scene_graph::MeshArray;
 use glam::{DVec3, Mat4, Vec3};
 use rayon::prelude::*;
 use std::collections::HashSet;
@@ -48,7 +49,7 @@ const PAR_NORMAL_THRESHOLD: usize = 8_192;
 #[derive(Debug)]
 pub struct PreparedMesh {
     pub key: MeshKey,
-    pub positions: Vec<[f32; 3]>,
+    pub positions: MeshArray<[f32; 3]>,
     pub indices: Vec<[u32; 3]>,
     pub tri_flags: Vec<u8>,
     pub has_smooth: bool,
@@ -171,7 +172,7 @@ pub fn unit_octahedron_mesh() -> Arc<PreparedMesh> {
         let key = MeshKey(*hasher.finalize().as_bytes());
         Arc::new(PreparedMesh {
             key,
-            positions,
+            positions: positions.into(),
             indices,
             tri_flags,
             has_smooth: false,
@@ -692,7 +693,7 @@ impl PreparedMesh {
 
         Ok(Self {
             key: MeshKey::fresh_bmesh(),
-            positions,
+            positions: positions.into(),
             indices,
             tri_flags,
             has_smooth,
@@ -708,7 +709,7 @@ impl PreparedMesh {
     /// without constructing an intermediate `bmesh::Mesh`.
     pub fn from_raw_triangles(
         key: MeshKey,
-        positions: Vec<[f32; 3]>,
+        positions: MeshArray<[f32; 3]>,
         indices: Vec<[u32; 3]>,
         tri_flags: Vec<u8>,
     ) -> Result<Self> {
@@ -767,7 +768,7 @@ impl PreparedMesh {
     #[allow(clippy::too_many_arguments)]
     pub fn from_polygons(
         key: MeshKey,
-        positions: Vec<[f32; 3]>,
+        positions: MeshArray<[f32; 3]>,
         face_offsets: &[i32],
         corner_verts: &[i32],
         sharp_face: &[bool],

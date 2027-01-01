@@ -1048,6 +1048,13 @@ impl Snapshot {
     pub fn slab(&self, hash: H) -> Option<&Slab> {
         self.slabs.slabs.get(&hash).map(|slab| &**slab)
     }
+    /// Share a typed XYZ slab when its stored bytes are already in host order.
+    pub fn shared_float3(&self, hash: H) -> Option<MeshArray<[f32; 3]>> {
+        if cfg!(target_endian = "little") && let Payload::Float3(values) = &self.slab(hash)?.bytes {
+            return Some(values.clone());
+        }
+        None
+    }
     pub fn dicing_settings(&self) -> Option<DicingSettings> {
         self.bytes(self.render_settings().options)
             .and_then(|bytes| DicingSettings::read(bytes).ok())

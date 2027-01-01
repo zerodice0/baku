@@ -237,7 +237,7 @@ pub(super) struct Run<'a> {
     pub(super) refs: Refs,
     pub(super) apidata_mains: super::rna::apidata::TempMains,
     pub(super) apidata_graphs: super::rna::apidata::ApiGraphs,
-    pub(super) mesh_float_column: Option<super::rna::mesh_edit::BoundFloatColumn>,
+    pub(super) mesh_column: Option<super::rna::mesh_edit::BoundMeshColumn>,
     pub(super) scalar_property: Option<super::rna::BoundScalarProperty>,
     pub(super) bmeshes: Vec<Option<super::rna::mesh_edit::ScriptBMesh>>,
     pub(super) shapes: ba_native_script::ShapeArena,

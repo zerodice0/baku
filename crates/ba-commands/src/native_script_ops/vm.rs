@@ -1784,7 +1784,7 @@ pub(super) fn run(
         refs: Refs::default(),
         apidata_mains: Default::default(),
         apidata_graphs: Default::default(),
-        mesh_float_column: None,
+        mesh_column: None,
         scalar_property: None,
         bmeshes: Vec::new(),
         shapes: Default::default(),

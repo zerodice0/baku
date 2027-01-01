@@ -238,19 +238,67 @@ fn descriptor<'a>(r:&mut Bytes<'a>,max:usize)->io::Result<Vec<Attribute<'a>>> {
     Ok(attrs)
 }
 
-struct WriteLeaf<'a> {origin:[i32;3],keys:&'a [([i32;3],usize)]}
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct PointKey(u128);
+
+impl PointKey {
+    const INDEX_BITS: u32 = 31;
+    const SLOT_BITS: u32 = 9;
+
+    fn new(cell: [i32; 3], index: usize) -> Self {
+        // Preserve signed root order, then lexicographic child and leaf order,
+        // then voxel slot and original particle order. Every field fits even
+        // for coordinates saturated to the endpoints of i32.
+        let [x,y,z] = cell.map(|v| (v as u32 ^ 0x8000_0000) as u128);
+        let pack = |shift: u32, bits: u32| {
+           let mask = (1u128 << bits) - 1u128;
+            (((x >> shift) & mask) << (2 * bits))
+                | (((y >> shift) & mask) << bits)
+                | ((z >> shift) & mask)
+        };
+        let voxel = (pack(12,20) << 36) | (pack(7,5) << 21) | (pack(3,4) << 9) | pack(0,3);
+        Self((voxel << Self::INDEX_BITS) | index as u128)
+    }
+
+    fn index(self) -> usize { (self.0 & ((1 << Self::INDEX_BITS) - 1)) as usize }
+    fn slot(self) -> usize { ((self.0 >> Self::INDEX_BITS) & ((1 << Self::SLOT_BITS) - 1)) as usize }
+    fn leaf(self) -> u128 { self.0 >> (Self::INDEX_BITS + Self::SLOT_BITS) }
+}
+
+fn particle_cell(p: &Particle) -> [i32; 3] {
+    p.position.map(|v| (v+0.5).floor() as i32)
+}
+
+struct WriteLeaf<'a> {origin:[i32;3],keys:&'a [PointKey]}
 impl WriteLeaf<'_> {
     fn mask(&self)->[u8;64] {
         let mut mask=[0;64];
-        for &(p,_) in self.keys {let slot=point_slot(p);mask[slot/8]|=1<<(slot%8);}
+        for &key in self.keys {let slot=key.slot();mask[slot/8]|=1<<(slot%8);}
         mask
     }
 }
-fn align(p:[i32;3],width:i32)->[i32;3] {p.map(|n|n.div_euclid(width)*width)}
-fn point_slot([x,y,z]:[i32;3])->usize {(((x&7)<<6)|((y&7)<<3)|(z&7)) as usize}
+fn align(p:[i32;3],width:i32)->[i32;3] {p.map(|n|n & -width)}
 fn string(out:&mut Vec<u8>,s:&str) {out.extend_from_slice(&(s.len() as u32).to_le_bytes());out.extend_from_slice(s.as_bytes());}
 fn coord(out:&mut Vec<u8>,p:[i32;3]) {for n in p{out.extend_from_slice(&n.to_le_bytes());}}
 fn string_meta(out:&mut Vec<u8>,name:&str,value:&str) {string(out,name);string(out,"string");string(out,value);}
+
+#[test]
+fn packed_keys_preserve_signed_tree_and_particle_order() {
+    let coordinates = [i32::MIN,-4097,-4096,-129,-128,-9,-8,-1,0,7,8,127,128,4095,4096,i32::MAX];
+    let mut rows: Vec<_> = coordinates.into_iter().flat_map(|x| coordinates.into_iter()
+        .flat_map(move |y| coordinates.into_iter().map(move |z| [x,y,z])))
+        .chain([[0;3],[-1;3],[i32::MAX;3]]).enumerate().collect();
+    let expected = |&(i, p): &(usize, [i32;3])| {
+        let align = |width| p.map(|n|n.div_euclid(width)*width);
+        let [x,y,z] = p.map(|n|n.rem_euclid(8));
+        (align(4096),align(128),align(8),x*64+y*8+z,i)
+    };
+    let mut packed: Vec<_> = rows.iter().map(|&(i,p)|PointKey::new(p,i)).collect();
+    packed.sort_unstable();
+    rows.sort_unstable_by_key(expected);
+    assert!(packed.into_iter().map(|key|(key.index(),key.slot()))
+        .eq(rows.iter().map(|row|(row.0,expected(row).3 as usize))));
+}
 
 #[derive(Clone,Copy,PartialEq,Eq)]
 pub enum PointPrecision {Full,Half,Mini}
@@ -262,10 +310,11 @@ pub fn append_particles(out:&mut Vec<u8>,grid:PointCache,parts:&[Particle],dims:
     if parts.len()>i32::MAX as usize {return Err(invalid("Mantaflow point count exceeds i32"));}
     for (i,p) in parts.iter().enumerate() {
         if p.position.iter().any(|p|!p.is_finite()) {return Err(invalid("Nonfinite Mantaflow particle position"));}
-        keys.push((p.position.map(|v|(v+0.5).floor() as i32),i));
+        keys.push(PointKey::new(particle_cell(p),i));
     }
-    keys.sort_unstable_by_key(|&(p,i)|(align(p,4096),align(p,128),align(p,8),point_slot(p),i));
-    let leaves:Vec<_>=keys.chunk_by(|a,b|align(a.0,8)==align(b.0,8)).map(|keys|WriteLeaf{origin:align(keys[0].0,8),keys}).collect();
+    keys.sort_unstable();
+    let leaves:Vec<_>=keys.chunk_by(|a,b|a.leaf()==b.leaf())
+        .map(|keys|WriteLeaf{origin:align(particle_cell(&parts[keys[0].index()]),8),keys}).collect();
     let root_count=leaves.chunk_by(|a,b|align(a.origin,4096)==align(b.origin,4096)).count() as u32;
     let original=out.len();
     string(out,grid.name());
@@ -336,16 +385,17 @@ pub fn append_particles(out:&mut Vec<u8>,grid:PointCache,parts:&[Particle],dims:
             out.extend_from_slice(&u16::MAX.to_le_bytes());
             let mut used=0;
             for slot in 0..512 {
-                while used<leaf.keys.len() && point_slot(leaf.keys[used].0)==slot {used+=1;}
+                while used<leaf.keys.len() && leaf.keys[used].slot()==slot {used+=1;}
                 out.extend_from_slice(&(used as u32).to_le_bytes());
             }
         }
         for col in 0..cols {for leaf in &leaves {
             out.push(0); // Attribute is not Blosc-compressed.
-            for &(cell,i) in leaf.keys {
+            for &key in leaf.keys {
+                let i=key.index();
                 let p=&parts[i];
                 match col {
-                    0=>for (p,c) in p.position.into_iter().zip(cell) {
+                    0=>for (p,c) in p.position.into_iter().zip(particle_cell(p)) {
                         let x=p-c as f32;
                         if precision==PointPrecision::Mini {out.push(((x+0.5).clamp(0.,1.)*255.) as u8);}
                         else{real(out,x);}
