@@ -3172,10 +3172,20 @@ fn snapshot_data<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Va
     step_vm_publish(cx, Some(super::host::Boundary::Document), |_, _| Ok(value))
 }
 
-fn snapshot_iterator_next<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'a>> {
-    step_vm_publish(cx, Some(super::host::Boundary::Document), |cx, _| {
-        Ok(cx.step_numeric_iterator(args.get(0)).unwrap_or_else(Val::undefined))
-    })
+fn snapshot_iterator_result<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'a>> {
+    let state = args.this();
+    if with_run(|run| !run.apidata_graphs.is_active()).unwrap_or(false) {
+        let iterator = cx.get_index(state, 0)?;
+        let value = step_vm_publish(cx, Some(super::host::Boundary::Document), |cx, _| {
+            Ok(cx.step_numeric_iterator(iterator).unwrap_or_else(Val::undefined))
+        })?;
+        if !value.is_undefined() {
+            return Ok(if value.is_null() { cx.iterator_result(Val::undefined(), true) }
+                else { cx.iterator_result(value, false) });
+        }
+    }
+    let fallback = cx.get_index(state, 1)?;
+    cx.call(fallback, Val::undefined(), &[])
 }
 
 fn default_node_name(idname: &str) -> String {
@@ -3700,7 +3710,7 @@ pub(super) fn functions() -> HostValue {
         ("gset", global_set),
         ("Vector", vector),
         ("snapshotData", snapshot_data),
-        ("snapshotIteratorNext", snapshot_iterator_next),
+        ("snapshotIteratorResult", snapshot_iterator_result),
         ("obname", object_name),
         ("obtype", object_type),
         ("obdata", object_data),

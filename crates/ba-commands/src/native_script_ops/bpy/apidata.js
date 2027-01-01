@@ -329,12 +329,13 @@ function __adInGraph(graph, fn) {
   }
 }
 function __adEvalValue(value,graph){
-  if(value!=null&&typeof value==="object"&&Object.hasOwn(value,"__temporary_mesh"))return value;
+  if(value!=null&&typeof value==="object"&&(Object.hasOwn(value,"__temporary_mesh")||__PARTICLE_EVALUATED_ITEMS.has(value)))return value;
   return value && value.__h!==undefined && __AD_ID_TYPES.has(value.__type)
     ? __adEvaluated(value,graph) : __adEvalView(value,graph);
 }
 function __adEvalView(value, graph, original, lease, frame) {
   if(value===null || typeof value!=="object" || value===graph) return value;
+  if(graph && __PARTICLE_EVALUATED_ARRAYS.get(value)===graph)return value;
   const cache=graph.__views;
   if(original===undefined&&cache.has(value))return cache.get(value);
   if(Array.isArray(value) && typeof value.get!=="function"){
@@ -348,17 +349,15 @@ function __adEvalView(value, graph, original, lease, frame) {
   const proto={};
   if(typeof value[Symbol.iterator]==="function")__method(proto,Symbol.iterator,function(){
     const iter=__adInGraph(graph,()=>value[Symbol.iterator]());
-    return {next(){
-      if (math && !__adInGraph.active) {
-        const v=__host.snapshotIteratorNext(iter);
-        if (v!==undefined) return v===null ? {value:undefined,done:true} : {value:v,done:false};
-      }
+    function next() {
       const n=__adInGraph(graph,()=>iter.next());return n.done?n:{done:false,value:__adEvalValue(n.value,graph)};
-    }};
+    }
+    return {next: math ? __host.snapshotIteratorResult.bind([iter,next]) : next};
   });
   const isID=original!==undefined && __AD_ID_TYPES.has(original.__type);
   const math=!isID && typeof value.toArray==="function" && value.__type===undefined;
-  const view = {value, graph, original, isID, math, lease, frame, isObject:false};
+  const view = {value, graph, original, isID, math, lease, frame, isObject:false,
+    packedEmitter: __PARTICLE_PACKED_EMITTERS.has(value)};
   const proxy=__host.cloneTemplate(__adEvalTemplate(),view,proto);
   if(original===undefined){cache.set(value,proxy);cache.set(proxy,proxy);}
   return proxy;
@@ -381,6 +380,10 @@ function __adEvalRead(proxy,view,k,computed) {
       if(k==="material_slot"&&original.__type==="ParticleSettings")return "Default Material";
     }
     const target=view.isObject ? view.target() : view.value;
+    if (view.packedEmitter &&
+        (k==="length" || (Number.isSafeInteger(+k) && String(+k)===k))) {
+      return target[k];
+    }
     const access=fn=>__adInGraph(graph,fn);
     const socketFlag = __adEvaluatedSocketFlag(target, k, access);
     if (socketFlag !== undefined) return socketFlag;

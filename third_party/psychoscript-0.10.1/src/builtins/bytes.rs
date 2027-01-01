@@ -2156,6 +2156,13 @@ fn u_values(vm: &mut Vm, this: Value, _args: &[Value], _: Id) -> Res {
     u_iter(vm, &this, "values", IterKind::Values)
 }
 
+#[cfg(feature = "jit")]
+pub(crate) fn has_builtin_values(vm: &mut Vm, id: Id) -> bool {
+    let Value::Obj(method) = vm.peek(id, SYM_ITERATOR) else { return false; };
+    matches!(vm.heap[method as usize].kind, Kind::Native { f, .. }
+        if std::ptr::fn_addr_eq(f, u_values as crate::vm::NativeFn))
+}
+
 fn u_entries(vm: &mut Vm, this: Value, _args: &[Value], _: Id) -> Res {
     u_iter(vm, &this, "entries", IterKind::Entries)
 }

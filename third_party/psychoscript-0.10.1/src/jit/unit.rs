@@ -758,7 +758,8 @@ pub(super) fn pure_native(vm: &Vm, id: Id) -> bool {
             })
         })
     };
-    on(std.map_proto, &["get", "has", "set", "delete"])
+    crate::builtins::typed::scalar_view_call(vm, id)
+        || on(std.map_proto, &["get", "has", "set", "delete"])
         || on(std.set_proto, &["has", "add", "delete"])
         || on(std.array_proto, &["pop"])
         || on(

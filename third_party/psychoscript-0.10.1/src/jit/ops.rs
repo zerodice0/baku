@@ -758,7 +758,7 @@ impl Comp<'_> {
                 let v = self.st.s[self.top(0)];
                 let is_array = v.sample().is_none_or(|s| {
                     s.obj()
-                        .is_some_and(|id| matches!(self.vm.heap[id as usize].kind, Kind::Array(_)))
+                        .is_some_and(|id| matches!(self.vm.heap[id as usize].kind, Kind::Array(_) | Kind::Bytes(_)))
                 });
                 if !is_array {
                     return self.leave();
