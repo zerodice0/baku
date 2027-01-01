@@ -108,6 +108,21 @@ impl Source {
         Ok(None)
     }
 
+    pub(crate) fn into_blend(self) -> ba_blend::Result<Blend<'static>> {
+        let source = Arc::new(self);
+        #[cfg(target_os = "linux")]
+        if source.len >= 64 << 20 {
+            return Blend::from_mapped_releasing(source.clone(), |offset, len| {
+                // SAFETY: Linux drops page table entries, not file bytes.
+                // The unlinked, immutable backing remains readable.
+                let _ = unsafe {
+                    source.map.unchecked_advise_range(memmap2::UncheckedAdvice::DontNeed, offset, len)
+                };
+            });
+        }
+        Blend::from_mapped(source)
+    }
+
     /// Transfer ownership of the immutable mapping to another file decoder.
     /// The view's length can be shorter than the mapping after `truncate`.
     pub fn into_mapping(self) -> (memmap2::Mmap, usize) {

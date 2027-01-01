@@ -2444,11 +2444,23 @@ impl<'a> Blend<'a> {
     #[allow(clippy::too_many_arguments)]
     fn from_indexed(
         backing: BlendBytes<'a>,
+        pre_dna: Option<Arc<Dna>>,
+        names: Option<Arc<NameIndex>>,
+        ids: Option<Arc<IdIndex>>,
+        trusted: bool,
+        reserve_hint: usize,
+    ) -> Result<Self> {
+        Self::index_stream(backing, pre_dna, names, ids, trusted, reserve_hint, |_, _| {})
+    }
+
+    fn index_stream(
+        backing: BlendBytes<'a>,
         mut pre_dna: Option<Arc<Dna>>,
         names: Option<Arc<NameIndex>>,
         ids: Option<Arc<IdIndex>>,
         trusted: bool,
         reserve_hint: usize,
+        mut consumed: impl FnMut(usize, usize),
     ) -> Result<Self> {
         let bytes = backing.as_slice();
         let header = Header::parse(bytes)?;
@@ -2463,7 +2475,14 @@ impl<'a> Blend<'a> {
         let mut ordered_data = FxHashMap::default();
         let (mut group_start, mut run_start, mut previous_old) = (0, 0, 0);
         let mut longest = 0..0;
+        let mut released = 0;
+        const SCAN_WINDOW: usize = 4 << 20;
         loop {
+            if offset - released >= SCAN_WINDOW {
+                let through = offset / SCAN_WINDOW * SCAN_WINDOW;
+                consumed(released, through - released);
+                released = through;
+            }
             let Some(block) = Block::scan(bytes, offset) else {
                 return Err(Block::scan_error(bytes, offset, header));
             };
@@ -4636,6 +4655,14 @@ impl Blend<'static> {
     /// Index an uncompressed stream held outside the heap, without copying it.
     pub fn from_mapped(bytes: Arc<dyn Mapped>) -> Result<Self> {
         Self::from_indexed(BlendBytes::Shared(Backing::Mapped(bytes)), None, None, None, false, 16)
+    }
+
+    /// Report completed chunks of a mapped scan so the mapping's owner can
+    /// release their resident pages without invalidating the indexed bytes.
+    pub fn from_mapped_releasing(
+        bytes: Arc<dyn Mapped>, release: impl FnMut(usize, usize),
+    ) -> Result<Self> {
+        Self::index_stream(BlendBytes::Shared(Backing::Mapped(bytes)), None, None, None, false, 16, release)
     }
 
     /// Decode a compressed stream. When it has a seek table its frames are kept, so that

@@ -617,7 +617,14 @@ impl NativeEngine {
     /// saved mesh caches. Other diagnostics belong to their first consumer.
     pub fn mesh_cache_open_warnings(&self, warnings: &mut Vec<String>) {
         let doc = &self.doc;
-        let objects = doc.blend().objects_with_any_pointer(["modifiers.first"]).filter(|o| {
+        let file = doc.blend();
+        if !file.dna().structures().iter().enumerate().any(|(sdna, ty)| {
+            matches!(ty.name.as_str(), "MeshCacheModifierData" | "MeshSeqCacheModifierData")
+                && file.has_block_sdna(sdna)
+        }) {
+            return;
+        }
+        let objects = file.objects_with_any_pointer(["modifiers.first"]).filter(|o| {
             o.list("modifiers").any(|m| matches!(
                 m.ty(), "MeshCacheModifierData" | "MeshSeqCacheModifierData"
             ))
