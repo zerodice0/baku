@@ -59,7 +59,7 @@ mod ids;
 pub use ids::{GpSelectionEdit, SingleUserOptions};
 mod inspect;
 mod library;
-pub use library::LibraryRead;
+pub use library::{LibraryChange, LibraryRead};
 mod outliner_collections;
 mod outliner_previews;
 pub mod outliner_tree;

@@ -2932,9 +2932,10 @@ pub fn reload_libraries_with(
         Ok(next_addr)
     };
 
-    let mut replaced_target_owners: HashSet<usize> = HashSet::new();
-    let mut override_blocks_out: Vec<u8> = Vec::new();
-    let mut linked_blocks_out: Vec<u8> = Vec::new();
+    let mut replacements = HashMap::new();
+    let mut replacement_blocks = Vec::new();
+    let mut new_overrides = Vec::new();
+    let mut new_links = Vec::new();
     let mut target_layouts: HashMap<usize, Vec<Pointer>> = HashMap::new();
     let mut any_reloaded = false;
 
@@ -3006,7 +3007,6 @@ pub fn reload_libraries_with(
             let full = plan.name(src_owner)?;
             let key = (full[..2].to_owned(), full[2..].to_owned());
             let owner_addr = if let Some(&t_idx) = existing_linked.get(&key) {
-                replaced_target_owners.insert(t_idx);
                 target.blocks()[t_idx].old
             } else {
                 alloc()?
@@ -3019,6 +3019,9 @@ pub fn reload_libraries_with(
 
         // Emit fresh linked reference blocks.
         for &src_owner in plan.owners.keys() {
+            let prior = linked_owner_by_addr.get(&linked_map[&src_owner]).map(|&(_, index)| index);
+            let out = if prior.is_some() { &mut replacement_blocks } else { &mut new_links };
+            let start = out.len();
             for i in plan.group(src_owner) {
                 let b = &source.blocks()[i];
                 let mut payload = source.payload(b).to_vec();
@@ -3054,14 +3057,12 @@ pub fn reload_libraries_with(
                         write_int_field(dna, sdna, &mut payload, "id.us", id.int("us") as u64, h.endian)?;
                     }
                 }
-                emit_block(
-                    &mut linked_blocks_out,
-                    b.code,
-                    linked_map[&i],
-                    sdna,
-                    b.count,
-                    &payload,
-                )?;
+                emit_block(out, b.code, linked_map[&i], sdna, b.count, &payload)?;
+            }
+            if let Some(index) = prior
+                && replacements.insert(index, start..out.len()).is_some()
+            {
+                return Err(Error::Invalid("duplicate ID address"));
             }
         }
 
@@ -3175,10 +3176,6 @@ pub fn reload_libraries_with(
                     )
                 {
                     continue;
-                }
-
-                if let Some((t_ov_idx, _)) = existing {
-                    replaced_target_owners.insert(t_ov_idx);
                 }
 
                 // Prepare fresh source owner block + fresh DATA blocks relocated via `local_map`.
@@ -3527,8 +3524,10 @@ pub fn reload_libraries_with(
 
                 // Emit the refreshed local override ID block, its fresh source DATA blocks,
                 // and any preserved local DATA subgraphs (adt, properties, override_library).
+                let out = if existing.is_some() { &mut replacement_blocks } else { &mut new_overrides };
+                let start = out.len();
                 emit_block(
-                    &mut override_blocks_out,
+                    out,
                     owner_block.code,
                     local_map[&src_owner],
                     owner_sdna,
@@ -3560,7 +3559,7 @@ pub fn reload_libraries_with(
                         }
                     }
                     emit_block(
-                        &mut override_blocks_out,
+                        out,
                         b.code,
                         local_map[&d],
                         sdna,
@@ -3569,14 +3568,12 @@ pub fn reload_libraries_with(
                     )?;
                 }
                 for (addr, sdna, count, payload) in extra_data {
-                    emit_block(
-                        &mut override_blocks_out,
-                        *b"DATA",
-                        addr,
-                        sdna,
-                        count,
-                        &payload,
-                    )?;
+                    emit_block(out, *b"DATA", addr, sdna, count, &payload)?;
+                }
+                if let Some((index, _)) = existing
+                    && replacements.insert(index, start..out.len()).is_some()
+                {
+                    return Err(Error::Invalid("duplicate ID address"));
                 }
             }
         }
@@ -3587,8 +3584,8 @@ pub fn reload_libraries_with(
         return Ok(None);
     }
 
-    // Reassemble the target `.blend` stream: keep all non-replaced block groups verbatim,
-    // emit refreshed local overrides before refreshed linked references, then append DNA1..ENDB.
+    // Keep existing IDs in their original order. Reloading a library without
+    // any content change must not reorder the scene's datablock groups.
     let blocks = target.blocks();
     let Some(dna_idx) = blocks.iter().position(|b| b.code == *b"DNA1") else {
         return Err(Error::Invalid("missing DNA1 block"));
@@ -3598,15 +3595,16 @@ pub fn reload_libraries_with(
         .map_or(0, |b| b.start.saturating_sub(h.block_size()));
     let dna_start = blocks[dna_idx].start - h.block_size();
     let raw = target.as_bytes();
-    let mut result =
-        Vec::with_capacity(raw.len() + override_blocks_out.len() + linked_blocks_out.len());
+    let mut result = Vec::with_capacity(raw.len() + replacement_blocks.len() + new_overrides.len() + new_links.len());
     result.extend_from_slice(&raw[..header_len]);
 
     let mut idx = 0;
     while idx < dna_idx {
         let group = block_group(target, idx);
         let group_end = group.end.min(dna_idx);
-        if !replaced_target_owners.contains(&idx) {
+        if let Some(range) = replacements.get(&idx) {
+            result.extend_from_slice(&replacement_blocks[range.clone()]);
+        } else {
             let start_byte = blocks[idx].start - h.block_size();
             let last = &blocks[group_end - 1];
             let end_byte = last.start + last.len;
@@ -3614,8 +3612,8 @@ pub fn reload_libraries_with(
         }
         idx = group_end;
     }
-    result.extend_from_slice(&override_blocks_out);
-    result.extend_from_slice(&linked_blocks_out);
+    result.extend_from_slice(&new_overrides);
+    result.extend_from_slice(&new_links);
     result.extend_from_slice(&raw[dna_start..]);
     Ok(Some(result))
 }

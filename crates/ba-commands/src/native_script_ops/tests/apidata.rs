@@ -737,13 +737,19 @@ const op = () => [...bpy.ops.mesh.extrude_region_move({TRANSFORM_OT_translate:{v
 op();
 const status = op();
 const m = D.meshes.get("Cage");
-return [status, m.vertices.length, m.polygons.length, Array.from(m.vertices[m.vertices.length-1].co)];
+const cap = Array.from(m.vertices).slice(-4).map(v => Array.from(v.co));
+return [status, m.vertices.length, m.polygons.length, cap];
 "#;
-    assert_eq!(b.result(extrude), json!([["FINISHED"], 14, 10, [1,1,0.25]]));
+    assert_eq!(b.result(extrude), json!([["FINISHED"], 14, 10, [
+        [0,0,0.25], [0,1,0.25], [1,0,0.25], [1,1,0.25]
+    ]]));
     let object = b.engine.find(Kind::Object, "Cage").unwrap();
     assert!(b.engine.mesh_has_live_edit(object));
     let after_one = b.engine.checkpoint();
     let twice = b.result(extrude);
+    assert_eq!(twice, json!([["FINISHED"], 22, 18, [
+        [0,0,0.5], [0,1,0.5], [1,0,0.5], [1,1,0.5]
+    ]]));
     assert!(b.engine.mesh_has_live_edit(object));
     b.engine.restore(&after_one).unwrap();
     assert!(!b.engine.mesh_has_live_edit(object));

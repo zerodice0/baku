@@ -78,23 +78,33 @@ struct Frame {
 
 impl Frame {
     fn read(path: &Path) -> Option<Self> {
-        // Keep the authored name as the inventory key. A link's receipt belongs
-        // to the canonical target actually read, not to the link's own metadata.
-        let (target, identity) = if let Some(identity) = file_rollback::file_identity(path) {
-            (None, identity)
-        } else if std::fs::symlink_metadata(path).ok()?.is_symlink() {
-            let target = path.canonicalize().ok()?;
-            let identity = file_rollback::file_identity(&target)?;
-            (Some(target), identity)
-        } else {
+        if let Some(identity) = file_rollback::file_identity(path) {
+            return Self::stamp(path, identity);
+        }
+        // Explicitly named assets can be symlinks. Retain the canonical target
+        // with its identity and content, but keep the authored path as the key.
+        if !std::fs::symlink_metadata(path).ok()?.is_symlink() {
             return None;
-        };
-        let source = target.as_deref().unwrap_or(path);
-        let stamp = file_rollback::stamp(source).ok()?;
+        }
+        let target = path.canonicalize().ok()?;
+        let mut frame = Self::read_regular(&target)?;
+        if path.canonicalize().ok()? != target {
+            return None;
+        }
+        frame.target = Some(target);
+        Some(frame)
+    }
+
+    // Discovering a sequence or cache member is not an explicit asset load.
+    fn read_regular(path: &Path) -> Option<Self> {
+        Self::stamp(path, file_rollback::file_identity(path)?)
+    }
+
+    fn stamp(path: &Path, identity: (u64, u64, u64)) -> Option<Self> {
+        let stamp = file_rollback::stamp(path).ok()?;
         (matches!(stamp, file_rollback::Stamp::File { .. })
-            && file_rollback::file_identity(source)? == identity
-            && target.as_ref().is_none_or(|target| path.canonicalize().ok().as_ref() == Some(target)))
-            .then_some(Self { target, identity, stamp })
+            && file_rollback::file_identity(path)? == identity)
+            .then_some(Self { target: None, identity, stamp })
     }
 }
 
@@ -113,7 +123,7 @@ impl Sequence {
         let frames = expand_path(&anchor, duration.max(1))?
             .into_iter()
             .map(|path| {
-                let receipt = (!script_wrote(&path)).then(|| Frame::read(&path)).flatten();
+                let receipt = (!script_wrote(&path)).then(|| Frame::read_regular(&path)).flatten();
                 (path, receipt)
             })
             .collect();
@@ -148,7 +158,7 @@ impl Sequence {
         // Walk the original list, not only today's directory entries: a
         // deleted or renamed sibling must not disappear from verification.
         for (path, before) in self.frames.iter() {
-            if before.is_none() || Frame::read(path) != *before {
+            if before.is_none() || Frame::read_regular(path) != *before {
                 return Err(input_error(
                     label,
                     path,
@@ -275,7 +285,7 @@ fn dir_stamp(path: &Path) -> State {
                 out.push((name, None));
                 walk(base, &file, out, depth + 1)?;
             } else {
-                out.push((name, Some(Frame::read(&file)?)));
+                out.push((name, Some(Frame::read_regular(&file)?)));
             }
         }
         Some(())
@@ -304,7 +314,7 @@ impl Inputs {
             if sequence.frames.contains_key(&path)
                 && let Some(frame) = std::sync::Arc::make_mut(&mut sequence.frames).get_mut(&path)
             {
-                *frame = Frame::read(&path);
+                *frame = Frame::read_regular(&path);
                 member = true;
             }
         }

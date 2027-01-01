@@ -1,7 +1,7 @@
 //! Regression tests for SF1 (separator-neutral `blend_digest` with stock Blender `clean_paths()`)
 //! and scene health FIFO inspection. GPU-free; requires the `script` feature for the JS RNA scene builder.
 
-use ba_commands::blend_digest::{diff_id_digests, digest_blend, digest_blend_ids};
+use ba_commands::blend_digest::{diff_id_digests, digest_blend, digest_blend_ids, worker_digest};
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;
 use ba_spec::SpecRegistry;
@@ -421,6 +421,11 @@ fn sf1_clean_paths_round_trips_preserve_every_id_digest() {
         assert_eq!(
             before_scene.global, after_scene.global,
             "file_save_exact -> file_open_copy: scene global digest diverged"
+        );
+        assert_eq!(
+            worker_digest(&before_bytes).expect("worker digest before open_copy"),
+            worker_digest(&after_bytes).expect("worker digest after open_copy"),
+            "file_save_exact -> file_open_copy: farm worker digest diverged"
         );
 
         // -----------------------------------------------------------------

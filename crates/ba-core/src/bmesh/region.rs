@@ -387,19 +387,13 @@ impl Mesh {
                     incident.entry(key(a.vertex, b.vertex)).or_default().push(i);
                 }
             }
-            // A native face selection includes its edges, and Blender
-            // duplicates those in mesh edge order before copying the faces.
-            let order = (op["op"] == "extrude" && stock_keep_originals.is_none()).then(|| {
-                let mut order = FxHashMap::default();
-                for &[a, b] in &self.edges {
-                    if incident.contains_key(&key(a, b)) {
-                        for v in [a, b] {
-                            let slot = order.len();
-                            order.entry(v).or_insert(slot);
-                        }
-                    }
-                }
-                order
+            // A native face selection includes its edges. Blender copies
+            // them in mesh edge order before creating the side walls.
+            let input_edges = (op["op"] == "extrude" && stock_keep_originals.is_none()).then(|| {
+                self.edges.iter().copied().enumerate().filter_map(|(i, edge @ [a, b])| {
+                    let pair = key(a, b);
+                    incident.contains_key(&pair).then_some((pair, (i, edge)))
+                }).collect::<FxHashMap<_, _>>()
             });
             let mut remaining = ids.clone();
             while let Some(root) = remaining.pop_first() {
@@ -415,7 +409,7 @@ impl Mesh {
                     }
                     j += 1;
                 }
-                self.offset_region(op, &island, |edge| all.get(&edge).copied().unwrap_or(1), tops.as_deref_mut(), stock_keep_originals, order.as_ref())?;
+                self.offset_region(op, &island, |edge| all.get(&edge).copied().unwrap_or(1), tops.as_deref_mut(), stock_keep_originals, input_edges.as_ref())?;
             }
         }
         if outset&&depth!=0. {
@@ -1016,7 +1010,7 @@ impl Mesh {
         face_uses: impl Fn(Edge) -> usize,
         mut output_tops: Option<&mut Vec<usize>>,
         stock_keep_originals: Option<bool>,
-        order: Option<&FxHashMap<usize, usize>>,
+        input_edges: Option<&FxHashMap<Edge, (usize, Edge)>>,
     ) -> Result<()> {
         let extrude = op["op"] == "extrude";
         let mut delta = vector(op, "offset", Vec3::ZERO)?;
@@ -1085,9 +1079,20 @@ impl Mesh {
                 }
             }
         }
-        let ordered = order.map(|order| {
-            let mut vertices: Vec<_> = std::mem::take(&mut normals).into_iter().collect();
-            vertices.sort_unstable_by_key(|&(v, _)| (order.get(&v).copied().unwrap_or(usize::MAX), v));
+        let ordered_edges = input_edges.map(|edges| {
+            let mut ordered: Vec<_> = uses.keys().filter_map(|edge| edges.get(edge).copied()).collect();
+            ordered.sort_unstable_by_key(|&(i, _)| i);
+            ordered
+        });
+        let ordered = ordered_edges.as_ref().map(|edges| {
+            let mut vertices = Vec::with_capacity(normals.len());
+            for &(_, edge) in edges {
+                for v in edge {
+                    if let Some(normal) = normals.remove(&v) {
+                        vertices.push((v, normal));
+                    }
+                }
+            }
             vertices
         });
         let scale = number(op, "scale", 1.);
@@ -1123,6 +1128,16 @@ impl Mesh {
                 v
             };
             copy.insert(v, next);
+        }
+        if let Some(edges) = ordered_edges {
+            // Keep the duplicated cap edges in their input order and
+            // orientation; a subsequent extrusion uses these as input.
+            for (_, edge @ [a, b]) in edges {
+                let next = [copy[&a], copy[&b]];
+                if next != edge {
+                    self.edges.push(next);
+                }
+            }
         }
         if !self.attrs.edge_attrs.is_empty() {
             for &i in ids {

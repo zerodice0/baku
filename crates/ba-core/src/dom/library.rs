@@ -97,8 +97,13 @@ fn parse_library<'a>(bytes: &'a [u8], path: &str) -> Result<Blend<'a>> {
 /// the contents at open time; it can hash the same revision when a caller needs it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LibraryRead {
-    Bytes(blake3::Hash),
+    Bytes { hash: blake3::Hash, length: Option<u64> },
     File(LibraryFileStamp),
+}
+
+pub enum LibraryChange {
+    Size,
+    ChangedOrMissing,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -134,9 +139,13 @@ impl LibraryFileStamp {
 }
 
 impl LibraryRead {
+    pub fn from_parked_hash(hash: blake3::Hash) -> Self {
+        Self::Bytes { hash, length: None }
+    }
+
     pub fn content_hash(&self, path: &Path) -> Option<blake3::Hash> {
         match self {
-            Self::Bytes(hash) => Some(*hash),
+            Self::Bytes { hash, .. } => Some(*hash),
             Self::File(before) => {
                 if !before.matches(std::fs::metadata(path)) {
                     return None;
@@ -153,18 +162,32 @@ impl LibraryRead {
         }
     }
 
-    pub fn is_current(&self, path: &Path) -> bool {
+    pub fn check_current(&self, path: &Path) -> std::result::Result<(), LibraryChange> {
+        use LibraryChange::{ChangedOrMissing, Size};
+        let meta = std::fs::metadata(path).ok().filter(|meta| meta.is_file())
+            .ok_or(ChangedOrMissing)?;
+        let length = match self {
+            Self::File(before) => Some(before.len),
+            Self::Bytes { length, .. } => *length,
+        };
+        if length.is_some_and(|length| length != meta.len()) {
+            return Err(Size);
+        }
         match self {
-            Self::File(before) => before.matches(std::fs::metadata(path)),
-            Self::Bytes(hash) => std::fs::metadata(path).is_ok_and(|meta| meta.is_file())
-                && File::open(path).is_ok_and(|mut file| {
-                    let Ok(before) = file.metadata().and_then(LibraryFileStamp::capture) else {
-                        return false;
-                    };
-                    let mut hasher = blake3::Hasher::new();
-                    hasher.update_reader(&mut file).is_ok() && *hash == hasher.finalize()
-                        && before.matches(file.metadata()) && before.matches(std::fs::metadata(path))
-                }),
+            Self::File(before) => before.matches(Ok(meta)).then_some(()).ok_or(ChangedOrMissing),
+            Self::Bytes { hash, .. } => {
+                let mut file = File::open(path).map_err(|_| ChangedOrMissing)?;
+                let before = file.metadata().and_then(LibraryFileStamp::capture)
+                    .map_err(|_| ChangedOrMissing)?;
+                let mut hasher = blake3::Hasher::new();
+                if hasher.update_reader(&mut file).is_ok() && *hash == hasher.finalize()
+                    && before.matches(file.metadata()) && before.matches(std::fs::metadata(path))
+                {
+                    Ok(())
+                } else {
+                    Err(ChangedOrMissing)
+                }
+            }
         }
     }
 }
@@ -174,7 +197,8 @@ pub(super) struct LibraryReads(BTreeMap<PathBuf, LibraryRead>);
 
 impl LibraryReads {
     fn record_bytes(&mut self, path: &str, bytes: &[u8]) {
-        self.0.insert(PathBuf::from(absolute_path("", path)), LibraryRead::Bytes(blake3::hash(bytes)));
+        let proof = LibraryRead::Bytes { hash: blake3::hash(bytes), length: Some(bytes.len() as u64) };
+        self.0.insert(PathBuf::from(absolute_path("", path)), proof);
     }
 
     fn record_file(&mut self, path: &str, file: &File, before: LibraryFileStamp) -> std::io::Result<()> {
@@ -1957,7 +1981,7 @@ impl NativeEngine {
     /// Restore content receipts authenticated by a parked session's exact scene.
     pub fn restore_library_receipts(&mut self, mut get: impl FnMut(&Path) -> Option<blake3::Hash>) {
         self.doc.library_reads = bind_library_reads(self.document(), &self.doc.path, |_| true, |path| {
-            get(path).map(LibraryRead::Bytes)
+            get(path).map(LibraryRead::from_parked_hash)
         });
     }
 

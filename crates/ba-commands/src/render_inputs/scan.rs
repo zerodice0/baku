@@ -6,7 +6,7 @@
 //! never loaded.
 use super::*;
 use ba_blend::{Blend, Value as Record};
-use ba_core::dom::{Checkpoint, LibraryRead, NativeEngine};
+use ba_core::dom::{Checkpoint, LibraryChange, LibraryRead, NativeEngine};
 
 const LIBRARIES_MAGIC: &[u8; 4] = b"BLRC";
 const LIBRARIES_VERSION: u32 = 1;
@@ -514,7 +514,7 @@ impl Inputs {
             let hash = text(&mut rest)?;
             let hash = (!hash.is_empty()).then(|| blake3::Hash::from_hex(&hash)).transpose()
                 .map_err(|e| format!("invalid library receipt: {e}"))?;
-            inputs.libraries.insert(path, hash.map(LibraryRead::Bytes));
+            inputs.libraries.insert(path, hash.map(LibraryRead::from_parked_hash));
         }
         if !rest.is_empty() {
             return Err("trailing bytes in library receipts".into());
@@ -623,12 +623,12 @@ impl Inputs {
                     "missing or unverified linked library",
                 ));
             };
-            if !receipt.is_current(path) {
-                return Err(input_error(
-                    label,
-                    path,
-                    "linked library changed or missing; reopen the shot",
-                ));
+            if let Err(change) = receipt.check_current(path) {
+                let reason = match change {
+                    LibraryChange::Size => "linked library changed size; reopen the shot",
+                    LibraryChange::ChangedOrMissing => "linked library changed or missing; reopen the shot",
+                };
+                return Err(input_error(label, path, reason));
             }
         }
         Ok(())
