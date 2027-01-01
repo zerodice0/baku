@@ -1033,7 +1033,6 @@ pub(crate) fn members(scene: ba_blend::Value<'_>) -> Option<HashSet<u64>> {
     } else {
         let _ = visit_scene_collections(scene, |object| {
             out.insert(object);
-            std::ops::ControlFlow::Continue(())
         })?;
     }
     (!out.contains(&0)).then_some(out)
