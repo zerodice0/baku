@@ -360,7 +360,7 @@ impl NativeEngine {
             if let Some(siblings) = siblings {
                 for &object in siblings {
                     if existing_objects.contains(&object.old()) { continue; }
-                    if let Some((key, link)) = self.doc.cache.object_collection_links(self.document(), object.old())
+                    if let Some((key, link)) = self.doc.cache.object_collection_links(self.document(), object.old(), true)
                         .into_iter().find_map(|(collection, old)| {
                             let key = Key::data(collection.owner, old);
                             key.value(self.document()).ok().map(|link| (key, link))

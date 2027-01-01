@@ -2105,17 +2105,20 @@ impl NativeEngine {
         if !self.has_unevaluated_edits_only() {
             return Ok(None);
         }
-        let scene = self.active_scene()?;
-        let master = self.ptr(scene, "master_collection")?;
-        let source = self.value(scene)?;
         Ok(crate::blend_bridge::standalone_world_matrix(self.document(), object.old(), || {
-            crate::blend_bridge::scene_contains_object(source, |collection| {
-                let old = collection.old();
-                let key = master.filter(|master| master.old() == old)
-                    .map_or_else(|| Key::id(old), |master| master.key);
-                !self.doc.collection_data(key, collection).object_links(object.old()).is_empty()
-            })
+            self.active_scene_shows(object.old())
         }))
+    }
+
+    /// Positive membership of `old` in the active scene through the collection indexes.
+    fn active_scene_shows(&self, old: u64) -> bool {
+        let Ok(scene) = self.active_scene() else { return false };
+        let (Ok(master), Ok(source)) = (self.ptr(scene, "master_collection"), self.value(scene)) else { return false };
+        crate::blend_bridge::scene_contains_object(source, |collection| {
+            let key = master.filter(|master| master.old() == collection.old())
+                .map_or_else(|| Key::id(collection.old()), |master| master.key);
+            !self.doc.collection_data(key, collection).object_links(old).is_empty()
+        })
     }
 
     /// Edited objects are in the view layer. A standalone edit or active
@@ -2191,6 +2194,18 @@ impl NativeEngine {
         {
             if let Some(columns) = self.standalone_world_matrix(object)? {
                 return Ok(columns);
+            }
+            let file = self.document();
+            if self.doc.cold_edit_basis && self.value(object)?.ptr("parent") != 0
+                && self.has_unevaluated_edits_only() && !self.doc.has_frame_bindings()
+                && !super::rig_constraints::tracking_has_pending(file)
+                && let Some(scene) = crate::blend_bridge::source_scene(file)
+                && scene.ptr("rigidbody_world") == 0
+                && let Some(world) = file.object_world(object.old()).map(|world| Mat4::from_cols_array_2d(&world))
+                && world.is_finite() && { let determinant = world.determinant(); determinant.is_finite() && determinant != 0. }
+                && self.active_scene_shows(object.old())
+            {
+                return Ok(world.to_cols_array().map(|value| if value == 0. { 0. } else { value }));
             }
             let frame = self.doc.transform_frame(object.old())?;
             let Some(mut matrix) = frame.world(object.old()) else {

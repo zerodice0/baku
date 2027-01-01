@@ -444,14 +444,19 @@ impl DomCache {
         *self.ray_meshes.lock().unwrap_or_else(|e| e.into_inner()) = Default::default();
     }
 
-    fn object_collection_links(&self, file: &Blend<'_>, old: u64) -> Vec<(Key, u64)> {
+    fn object_collection_links(&self, file: &Blend<'_>, old: u64, batch: bool) -> Vec<(Key, u64)> {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if !inner.object_collections_complete && !inner.object_collections.contains_key(&old) {
             let mut links = HashMap::<u64, Vec<(Key, u64)>>::new();
+            let mut scoped = Vec::new();
             let mut collect = |key, collection: Value<'_>| {
                 for link in collection.list("gobject") {
                     let object = link.ptr("ob");
-                    if object != 0 { links.entry(object).or_default().push((key, link.old())); }
+                    if batch && object != 0 {
+                        links.entry(object).or_default().push((key, link.old()));
+                    } else if !batch && object == old {
+                        scoped.push((key, link.old()));
+                    }
                 }
             };
             for scene in file.ids("SC") {
@@ -462,8 +467,12 @@ impl DomCache {
             for collection in file.ids("GR") {
                 collect(Key::id(collection.old()), collection);
             }
-            inner.object_collections = links;
-            inner.object_collections_complete = true;
+            if batch {
+                inner.object_collections = links;
+                inner.object_collections_complete = true;
+            } else {
+                inner.object_collections.insert(old, scoped);
+            }
         }
         inner.object_collections.get(&old).cloned().unwrap_or_default()
     }
@@ -1142,6 +1151,9 @@ struct Document {
     mesh_rows: Option<MeshRowEdits>,
     mesh_topology: Option<MeshTopologyEdits>,
     plain_mesh_validated: bool,
+    // The original has not been lowered, and every non-metadata change is
+    // still accounted for by the authored journals.
+    cold_edit_basis: bool,
     denoise_use_gpu_override: Option<bool>,
     cache: Arc<DomCache>,
     editor_undo: Option<Arc<undo::History>>,
@@ -1474,6 +1486,7 @@ impl Document {
             mesh_rows: None,
             mesh_topology: None,
             plain_mesh_validated: false,
+            cold_edit_basis: defer_evaluation,
             denoise_use_gpu_override: None,
             next_addr,
             cache,
@@ -1602,7 +1615,7 @@ impl Document {
 
         let metadata_only = finished.metadata_only;
         let plain_structure = finished.plain_objects.is_some();
-        if !self.plain_mesh_validated && self.dirty && self.local_edits.is_none()
+        if !self.cold_edit_basis && !self.plain_mesh_validated && self.dirty && self.local_edits.is_none()
             && self.lazy.flushed.get().is_none()
             && self.file.original().root() == empty_snapshot().root()
             && (finished.object_transforms_only || finished.local_modifier_only
@@ -1644,7 +1657,9 @@ impl Document {
             self.transform_original_matrices = None;
         }
         let evaluated_basis = !self.dirty || self.lazy.flushed.get().is_some();
-        let base = (evaluated_basis || frame_only || (self.plain_mesh_validated && self.mesh_rows.is_none()))
+        self.cold_edit_basis &= !evaluated_basis;
+        let base = (evaluated_basis || self.cold_edit_basis || frame_only
+                || (self.plain_mesh_validated && self.mesh_rows.is_none()))
             .then_some(self.plan_rev);
         let keys = || finished.added.iter().chain(&finished.deleted).chain(&finished.changed_keys);
         let kind = if base.is_none() && self.local_edits.is_none() {
@@ -1821,6 +1836,7 @@ impl Document {
                 edits.kind = edits.kind.merge(kind)?;
                 Some(edits)
             });
+            self.cold_edit_basis &= self.local_edits.is_some();
             if let Some(edits) = &mut self.local_edits {
                 if kind == LocalEditKind::Frame {
                     edits.frame_changed = true;
@@ -1855,12 +1871,15 @@ impl Document {
                     }
                 }
             }
-        } else if !metadata_only {
+        } else if !metadata_only && !(self.cold_edit_basis
+            && (!finished.mesh_rows.is_empty() || finished.mesh_topology.is_some() || finished.topology_neutral))
+        {
             self.local_edits = None;
+            self.cold_edit_basis = false;
         }
 
         if !preserve_plan_rev && !finished.mesh_rows.is_empty() {
-            if let Some(base) = base {
+            if let Some(base) = base.filter(|_| !self.cold_edit_basis || self.mesh_rows.is_none()) {
                 self.mesh_rows = Some(MeshRowEdits { base, ranges: Default::default() });
             }
             if let Some(edits) = &mut self.mesh_rows {
@@ -1871,7 +1890,7 @@ impl Document {
                     }
                 }
             }
-        } else if !metadata_only && !validated_translation && !finished.topology_neutral {
+        } else if !metadata_only && !validated_translation && !finished.topology_neutral && !self.cold_edit_basis {
             self.mesh_rows = None;
             self.plain_mesh_validated = false;
         }
@@ -1971,6 +1990,7 @@ impl Document {
             mesh_rows: None,
             mesh_topology: None,
             plain_mesh_validated: false,
+            cold_edit_basis: false,
             denoise_use_gpu_override: previous.denoise_use_gpu_override,
             cache: Arc::new(DomCache::default()),
             editor_undo: previous.editor_undo.clone(),
@@ -2079,6 +2099,7 @@ impl Document {
         doc.validate_library_geometry = false;
         doc.evaluated = None;
         doc.local_edits = None;
+        doc.cold_edit_basis = false;
         // Building a render snapshot does not change an already validated
         // authored cage. Preserve its proof only when nothing touched its rows.
         doc.plain_mesh_validated &= !tracking_pending && !stretch_pending && doc.stacks.is_empty()
@@ -2204,7 +2225,7 @@ impl Document {
     }
     fn lower_local_journal(&self, confined: bool) -> Result<eval::LocalLowering> {
         let Some(edits) = &self.local_edits else { return Ok(eval::LocalLowering::Unavailable); };
-        if !self.stacks.is_empty() || confined && (edits.frame_changed || self.external_reads || !matches!(edits.kind,
+        if self.cold_edit_basis || !self.stacks.is_empty() || confined && (edits.frame_changed || self.external_reads || !matches!(edits.kind,
             LocalEditKind::Transform | LocalEditKind::Pose | LocalEditKind::LocalAnimation | LocalEditKind::ObjectName))
         {
             return Ok(eval::LocalLowering::Unavailable);
@@ -2921,6 +2942,7 @@ impl NativeEngine {
             self.doc.original = None;
         }
         self.doc.local_edits = None;
+        self.doc.cold_edit_basis = false;
         self.doc.mesh_rows = None;
         self.doc.mesh_topology = None;
         self.doc.plain_mesh_validated = false;
@@ -3203,6 +3225,7 @@ impl NativeEngine {
 
     fn topology_rewrite_basis(&self) -> Option<MeshTopologyEdits> {
         if !self.doc.dirty || self.doc.lazy.flushed.get().is_some()
+            || (self.doc.cold_edit_basis && self.doc.mesh_topology.is_none())
             || (self.doc.plain_mesh_validated && self.doc.mesh_rows.is_none())
         {
             Some(MeshTopologyEdits::new(self.doc.plan_rev, self.doc.plain_mesh_validated))
@@ -3368,31 +3391,41 @@ impl NativeEngine {
             }))
     }
 
-    fn transform_keyframe_basis(&self, object: Handle, path: &str) -> Option<LocalEdits> {
+    fn transform_keyframe_basis(&self, object: Handle, path: &str) -> Option<(LocalEdits, bool)> {
         if self.transaction_pending_link.is_some() || object.key.is_data() || !eval::is_transform_animation_path(path)
             || self.value(object).ok()?.ty() != "Object"
         {
             return None;
         }
+        let cold = self.doc.cold_edit_basis && self.doc.lazy.flushed.get().is_none();
         let mut edits = if !self.doc.dirty || self.doc.lazy.flushed.get().is_some() {
             LocalEdits::new(LocalEditKind::LocalAnimation, self.doc.plan_rev, false)
+        } else if let Some(edits) = &self.doc.local_edits {
+            edits.clone()
+        } else if cold {
+            LocalEdits::new(LocalEditKind::LocalAnimation, self.doc.plan_rev, false)
         } else {
-            self.doc.local_edits.as_ref()?.clone()
+            return None;
         };
         edits.kind = edits.kind.merge(LocalEditKind::LocalAnimation)?;
         edits.owners.insert(object.old());
         edits.keyframes.insert(object.old());
-        Some(edits)
+        Some((edits, cold))
     }
 
-    fn modifier_apply_base(&self, object: Handle) -> Option<LocalEdits> {
+    fn modifier_apply_base(&self, object: Handle) -> Option<(LocalEdits, bool)> {
         if self.transaction_pending_link.is_some() {
             return None;
         }
+        let cold = self.doc.cold_edit_basis && self.doc.lazy.flushed.get().is_none();
         let mut edits = if !self.doc.dirty || self.doc.lazy.flushed.get().is_some() {
             LocalEdits::new(LocalEditKind::ApplyModifier, self.doc.plan_rev, false)
+        } else if let Some(edits) = &self.doc.local_edits {
+            edits.clone()
+        } else if cold {
+            LocalEdits::new(LocalEditKind::ApplyModifier, self.doc.plan_rev, false)
         } else {
-            self.doc.local_edits.as_ref()?.clone()
+            return None;
         };
         edits.kind = if edits.kind == LocalEditKind::LocalModifier && edits.owners.len() == 1
             && edits.owners.contains(&object.old())
@@ -3401,11 +3434,12 @@ impl NativeEngine {
         } else {
             edits.kind.merge(LocalEditKind::ApplyModifier)?
         };
-        Some(edits)
+        Some((edits, cold))
     }
 
-    fn note_modifier_apply(&mut self, edits: Option<LocalEdits>, object: Handle) {
-        if let Some(mut edits) = edits {
+    fn note_modifier_apply(&mut self, edits: Option<(LocalEdits, bool)>, object: Handle) {
+        if let Some((mut edits, cold)) = edits {
+            self.doc.cold_edit_basis = cold;
             edits.owners.insert(object.old());
             edits.modifiers.insert(object.old());
             edits.applied_modifiers.insert(object.old());
@@ -3663,6 +3697,153 @@ impl NativeEngine {
         result
     }
 
+    /// Prove that an authored edit can affect only the inputs named in its
+    /// journal. Features with implicit consumers still use regular lowering.
+    fn cold_local_scope(&self) -> bool {
+        let doc = &self.doc;
+        let file = doc.blend();
+        let typed = |name| file.dna().find(name).is_some_and(|sdna| file.has_block_sdna(sdna));
+        doc.cold_edit_basis && doc.lazy.flushed.get().is_none()
+            && self.renderer.is_none() && !self.has_live_observers()
+            && self.transaction_pending_link.is_none() && doc.stacks.is_empty()
+            && doc.pending_frame.is_none() && doc.pending_bind.is_none()
+            && doc.pending_studio_props.is_empty() && doc.pending_writes.is_empty()
+            && !doc.has_frame_bindings() && !doc.stretch_unmeasured
+            && !["LI", "AR", "KE", "PA"].into_iter().any(|code| file.ids(code).next().is_some())
+            && !["ChannelDriver", "bConstraint", "NodesModifierData", "ParticleSystem", "RigidBodyOb", "RigidBodyWorld"]
+                .into_iter().any(typed)
+            && file.objects_with_any_pointer(["instance_collection", "constraints.first", "particlesystem.first", "rigidbody_object"])
+                .next().is_none()
+    }
+
+    fn can_defer_cold_local_edit(&self, before: &Document) -> bool {
+        let doc = &self.doc;
+        if !self.cold_local_scope() {
+            return false;
+        }
+        let file = doc.blend();
+        let modified = before.blend();
+        let mut cages = Vec::new();
+        let world_valid = |old| {
+            use glam::Mat4;
+            let Some(world) = file.object_world(old).map(|m| Mat4::from_cols_array_2d(&m)) else { return false; };
+            let det = world.determinant();
+            world.is_finite() && det.is_finite() && det != 0.
+        };
+        let mut checked = std::collections::HashSet::new();
+        let mut mesh_valid = |old| {
+            if !checked.insert(old) {
+                return true;
+            }
+            let Some(mesh) = file.get(old).filter(|m| m.ty() == "Mesh" && m.ptr("key") == 0 && m.ptr("adt") == 0)
+                else { return false; };
+            file.validated_plain_mesh_counts(mesh).is_some() || doc.eval_cache.authored_cage(file, old).is_ok_and(|cage| {
+                crate::blend_bridge::EvalCache::cage_valid_without_lowering(&cage)
+            })
+        };
+        if let Some(rows) = &doc.mesh_rows {
+            if rows.iter().any(|(old, _, _)| !mesh_valid(old)) {
+                return false;
+            }
+        }
+        if let Some(topology) = &doc.mesh_topology {
+            if topology.unlinked_copies.iter().any(|&old| !unlinked_mesh_copy(file, old, Some(&topology.new_objects)))
+                || topology.unchecked.iter().any(|&old| !mesh_valid(old))
+            {
+                return false;
+            }
+        }
+        let Some(edits) = &doc.local_edits else {
+            // A certified mode-only write retains the plan revision but
+            // drops evaluated document copies containing the old view state.
+            return doc.plan_rev == before.plan_rev || (doc.mesh_rows.is_some() || doc.mesh_topology.is_some())
+                && file.objects_with_modifiers().all(|object| {
+                    crate::blend_bridge::cold_stack_independent(file, object.old())
+                        && (!checked.contains(&object.ptr("data"))
+                            || crate::blend_bridge::validate_cold_stack(file, object.old(), &doc.eval_cache))
+                });
+        };
+        use crate::blend_bridge;
+        if !edits.child_links.is_empty() || edits.kind == LocalEditKind::Pose
+            || !blend_bridge::materials_frame_stable(file)
+            || !blend_bridge::validate_cold_materials(file, &doc.path, &edits.material_owners)
+        {
+            return false;
+        }
+        if edits.keyframes.iter().any(|&old| {
+            file.get(old).and_then(|object| object.follow("adt")).and_then(|adt| adt.follow("action"))
+                .is_none_or(|action| action.int("id.us") > 1)
+        }) {
+            return false;
+        }
+        let mut animated = std::collections::HashSet::new();
+        if edits.frame_changed {
+            // Shape keys are excluded by the authored scope. Mesh IDs are
+            // not sampled by the channel evaluator.
+            if ["SC", "CA", "LA", "WO"].iter().flat_map(|code| file.ids(code))
+                .any(|id| id.ptr("adt") != 0 || id.follow("nodetree").is_some_and(|tree| tree.ptr("adt") != 0))
+            {
+                return false;
+            }
+            animated.extend(file.objects_with_any_pointer(["adt"]).map(|v| v.old()));
+        }
+        if edits.meshes.iter().any(|&old| !mesh_valid(old)) {
+            return false;
+        }
+        for &old in &edits.owners {
+            let Some(object) = file.get(old) else {
+                if modified.get(old).is_none_or(|v| v.ty() != "Object" || v.ptr("adt") != 0) {
+                    return false;
+                }
+                // A deletion can affect another object's transform.
+                if file.objects_with_any_pointer(["parent"]).any(|v| v.ptr("parent") == old) {
+                    return false;
+                }
+                continue;
+            };
+            if object.ty() == "Mesh" && edits.kind == LocalEditKind::ObjectName {
+                continue;
+            }
+            if object.ty() != "Object" || !matches!(object.int("type"), 0 | 1 | 10 | 11) {
+                return false;
+            }
+            if object.ptr("adt") != 0 {
+                animated.insert(old);
+            } else if !world_valid(old) {
+                return false;
+            }
+            if matches!(object.int("type"), 10 | 11) && !blend_bridge::validate_cold_optics(file, object, &doc.path) {
+                return false;
+            }
+            if object.int("type") == 1 && !mesh_valid(object.ptr("data")) {
+                return false;
+            }
+            if object.ptr("modifiers.first") != 0 {
+                cages.push(old);
+            }
+        }
+        if file.objects_with_any_pointer(["parent"]).any(|v| {
+            edits.owners.contains(&v.ptr("parent")) && !edits.owners.contains(&v.old())
+        })
+            || !blend_bridge::validate_cold_animation(file, &animated)
+        {
+            return false;
+        }
+        // A modified mesh can be consumed by an otherwise untouched stack.
+        for object in file.objects_with_modifiers() {
+            if !blend_bridge::cold_stack_independent(file, object.old()) {
+                return false;
+            }
+            let mesh = object.ptr("data");
+            if edits.meshes.contains(&mesh) || checked.contains(&mesh) {
+                cages.push(object.old());
+            }
+        }
+        cages.sort_unstable();
+        cages.dedup();
+        cages.into_iter().all(|old| blend_bridge::validate_cold_stack(file, old, &doc.eval_cache))
+    }
+
     /// Validate at the command boundary while its rollback point is still
     /// available. Explicitly deferred interactive edits retain their policy.
     pub fn validate_command_edits(&mut self, checkpoint: &Checkpoint) -> Result<()> {
@@ -3679,11 +3860,12 @@ impl NativeEngine {
             && !Arc::ptr_eq(&self.doc.lazy, &checkpoint.document.lazy)
             && self.has_deferred_eval()
             && !(imported && self.can_defer_imported_additions(&checkpoint.document))
+            && !(self.doc.cold_edit_basis && self.can_defer_cold_local_edit(&checkpoint.document))
             && !self.can_defer_frame_render(&checkpoint.document)
             && !self.can_defer_armature_geometry(&checkpoint.document)
-            && !self.validate_small_local_topology()?
-            && !self.can_defer_mesh_row_evaluation()
-            && !self.doc.lazy.viewport_modifiers.get().is_some_and(Option::is_some)
+            && (self.doc.cold_edit_basis || (!self.validate_small_local_topology()?
+                && !self.can_defer_mesh_row_evaluation()
+                && !self.doc.lazy.viewport_modifiers.get().is_some_and(Option::is_some)))
         {
             if std::mem::take(&mut self.doc.validate_library_geometry)
                 && self.doc.stacks.is_empty()
@@ -4130,6 +4312,7 @@ impl NativeEngine {
         let prev = self.doc.denoise_use_gpu_override;
         if prev != value {
             self.doc.local_edits = None;
+            self.doc.cold_edit_basis = false;
             self.doc.mesh_rows = None;
             self.doc.mesh_topology = None;
             self.doc.plain_mesh_validated = false;
@@ -4256,6 +4439,7 @@ impl NativeEngine {
         self.doc.dirty = true;
         self.doc.lazy = Arc::new(LazyDoc::default());
         self.doc.local_edits = None;
+        self.doc.cold_edit_basis = false;
         self.doc.mesh_rows = None;
         self.doc.mesh_topology = None;
         *self.doc.cache.ray_scene.lock().unwrap_or_else(|e| e.into_inner()) = rays::SceneCache::default();
@@ -4642,6 +4826,7 @@ impl NativeEngine {
         self.doc.graph = Arc::clone(&empty);
         self.doc.lazy = Arc::new(LazyDoc::default());
         self.doc.local_edits = None;
+        self.doc.cold_edit_basis = false;
         self.doc.mesh_rows = None;
         self.doc.mesh_topology = None;
         self.doc.plain_mesh_validated = false;

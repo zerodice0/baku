@@ -1920,7 +1920,8 @@ impl NativeEngine {
         if batch.calls == 0 { return Ok(()); }
         let skipped = (batch.calls - 1).checked_mul(batch.curves.len())
             .ok_or_else(|| ShimError::range("address space exhausted"))?;
-        let PendingKeyframes { owner, mut container, curves, .. } = *batch;
+        let PendingKeyframes { handle, owner, mut container, curves, .. } = *batch;
+        let edits = self.doc.cold_edit_basis.then(|| self.transform_keyframe_basis(handle, &owner.action_path)).flatten();
         self.edit(move |e| {
             e.skip_block_addresses(skipped)?;
             // Reuse the normal binding/slot rules on the last insert. Only the
@@ -1932,7 +1933,12 @@ impl NativeEngine {
                 update_fcurve(e, bound.namespace_owner, curve)?;
             }
             Ok(())
-        })
+        })?;
+        if self.doc.dirty && let Some((edits, cold)) = edits {
+            self.doc.cold_edit_basis = cold;
+            self.doc.local_edits = Some(edits);
+        }
+        Ok(())
     }
 
     pub fn append_keyframe_buffered(
@@ -2102,7 +2108,8 @@ impl NativeEngine {
             }
             Ok(())
         })?;
-        if self.doc.dirty && let Some(edits) = edits {
+        if self.doc.dirty && let Some((edits, cold)) = edits {
+            self.doc.cold_edit_basis = cold;
             self.doc.local_edits = Some(edits);
         }
         self.acknowledge_animated_write(h, path, index);
