@@ -646,6 +646,19 @@ return [replaced, isRemoved(second), count, third.vertices[0].co.z === object.da
 }
 
 #[test]
+fn polygon_vertex_layout_is_rebound_after_topology_replacement() {
+    let actual = js(r#"
+const mesh = D.meshes.new("ReplaceFaces");
+const vertices = [[0,0,0],[1,0,0],[0,1,0],[0,0,1]];
+mesh.from_pydata(vertices, [], [[0,1,2]]);
+const before = mesh.polygons[0].vertices;
+mesh.from_pydata(vertices, [], [[2,3,1],[0,3,2]]);
+return [before, mesh.polygons[0].vertices, mesh.polygons[1].vertices];
+"#);
+    assert_eq!(actual, json!([[0,1,2],[2,3,1],[0,3,2]]));
+}
+
+#[test]
 fn undeformed_mesh_reads_pin_original_position_and_uv_pages() {
     let actual = js(r#"
 const object = D.objects.get("Cube"), authored = object.data;

@@ -330,9 +330,8 @@ pub struct ShallowWaterStats {
 pub struct ShallowWaterSolver {
     sheet: crate::capillary::Sheet,
     pinned_drive: Option<wgpu::ComputePipeline>,
-    predict: wgpu::ComputePipeline,
-    contact_flux: wgpu::ComputePipeline,
-    integrate: wgpu::ComputePipeline,
+    predict: Option<wgpu::ComputePipeline>,
+    face_flux: wgpu::ComputePipeline,
     ctx: Arc<GpuContext>,
     config: ShallowWaterConfig,
     nx: u32,
@@ -344,12 +343,11 @@ pub struct ShallowWaterSolver {
     params_buf: wgpu::Buffer,
     bg_ab: wgpu::BindGroup,
     bg_ba: wgpu::BindGroup,
-    step_pipe: wgpu::ComputePipeline,
+    integrate: wgpu::ComputePipeline,
     impact: wgpu::ComputePipeline,
     drain_buffer: wgpu::Buffer,
     measure: wgpu::ComputePipeline,
     tick: wgpu::ComputePipeline,
-    faces: wgpu::ComputePipeline,
     drain: wgpu::ComputePipeline,
     clock: wgpu::Buffer,
     front_is_a: bool,
@@ -575,14 +573,13 @@ impl ShallowWaterSolver {
         } else {
             None
         };
-        let step_pipe = make_pipe("sw_step_flux");
-        let predict = make_pipe("sw_predict_film");
-        let contact_flux = make_pipe("sw_contact_flux");
-        let integrate = make_pipe("sw_integrate_film");
+        let contact = config.staggered();
+        let predict = contact.then(|| make_pipe("sw_predict_film"));
+        let face_flux = make_pipe(if contact { "sw_contact_flux" } else { "sw_faces" });
+        let integrate = make_pipe(if contact { "sw_integrate_film" } else { "sw_step_flux" });
         let impact = make_pipe("sw_apply_impact");
         let measure = make_pipe("sw_measure");
         let tick = make_pipe("sw_tick");
-        let faces = make_pipe("sw_faces");
         let drain = make_pipe("sw_drain");
 
         let make_bg = |a: &wgpu::Buffer, b: &wgpu::Buffer| {
@@ -621,8 +618,7 @@ impl ShallowWaterSolver {
             sheet,
             pinned_drive,
             predict,
-            contact_flux,
-            integrate,
+            face_flux,
             ctx,
             config,
             nx,
@@ -634,13 +630,12 @@ impl ShallowWaterSolver {
             params_buf,
             bg_ab,
             bg_ba,
-            step_pipe,
+            integrate,
             impact,
             snapshot_dirty: false,
             drain_buffer,
             measure,
             tick,
-            faces,
             drain,
             clock,
             front_is_a: true,
@@ -882,21 +877,15 @@ impl ShallowWaterSolver {
                         self.sheet.drive(&mut pass, self.front_is_a, wg, step);
                         pass.set_bind_group(0, bg, &[]);
                     }
-                    if contact {
-                        pass.set_pipeline(&self.predict);
+                    if let Some(predict) = &self.predict {
+                        pass.set_pipeline(predict);
                         pass.dispatch_workgroups(wg, 1, 1);
-                        pass.set_pipeline(&self.contact_flux);
-                    } else {
-                        pass.set_pipeline(&self.faces);
                     }
+                    pass.set_pipeline(&self.face_flux);
                     pass.dispatch_workgroups(wg, 1, 1);
                     pass.set_pipeline(&self.drain);
                     pass.dispatch_workgroups(wg, 1, 1);
-                    pass.set_pipeline(if contact {
-                        &self.integrate
-                    } else {
-                        &self.step_pipe
-                    });
+                    pass.set_pipeline(&self.integrate);
                     pass.dispatch_workgroups(wg, 1, 1);
                     self.front_is_a = !self.front_is_a;
                     if driver {

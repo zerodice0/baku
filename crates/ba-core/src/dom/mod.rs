@@ -32,7 +32,7 @@ pub mod transform;
 pub use animation::author::{AnimationEditorRequest, KeyFilter, KeySegmentEdit, KeyValueEdit, KeyframeMerge, KeyframeOffset, KeyframePaste, KeyframeValueOffset, NlaEditTime};
 mod bulk;
 pub(crate) use bulk::position_payload;
-pub use bulk::{AuthoredMeshColumns, EditFaceGeometry, MeshAttributeColumn, MeshAttributeDomain, MeshAttributeInfo, MeshAttributeType, MeshAttributeValues, MeshFloatColumn, MeshLoopTriangle, PaintCurveRow};
+pub use bulk::{AuthoredMeshColumns, EditFaceGeometry, MeshAttributeColumn, MeshAttributeDomain, MeshAttributeInfo, MeshAttributeType, MeshAttributeValues, MeshFaceVertices, MeshFloatColumn, MeshLoopTriangle, PaintCurveRow};
 pub use crate::blend_bridge::MeshDataTransfer;
 mod custom;
 pub mod drivers;

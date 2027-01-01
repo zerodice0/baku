@@ -107,7 +107,7 @@ fn with_session<T>(session: &mut Session<'_>, refs: &mut Refs, f: impl FnOnce() 
         refs: std::mem::take(refs),
         apidata_mains: Default::default(),
         apidata_graphs: Default::default(),
-        mesh_float_column: None,
+        mesh_column: None,
         scalar_property: None,
         bmeshes: Vec::new(),
         shapes: Default::default(),

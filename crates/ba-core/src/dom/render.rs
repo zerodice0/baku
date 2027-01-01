@@ -599,12 +599,14 @@ fn decode_bsg_positions(raw: &[[u8; 12]]) -> Vec<[f32; 3]> {
 
 fn build_prepared_mesh(
     key: preview_raster::MeshKey,
+    snapshot: &Snapshot,
     view: &ba_scene_graph::MeshView<'_>,
     poly: Option<&crate::blend_bridge::PreviewPolygons>,
     slot_volume: &[bool],
     slot_count: usize,
 ) -> Result<preview_raster::PreparedMesh> {
-    let positions = decode_bsg_positions(view.positions);
+    let positions = snapshot.shared_float3(view.record.positions)
+        .unwrap_or_else(|| decode_bsg_positions(view.positions).into());
     if let Some(poly) = poly {
         let poly = poly.view();
         return preview_raster::PreparedMesh::from_polygons(
@@ -697,6 +699,7 @@ fn cached_preview_mesh(
         None => {
             let built = Arc::new(build_prepared_mesh(
                 key,
+                snapshot,
                 &view,
                 poly_arc.map(Arc::as_ref),
                 &slot_volume,

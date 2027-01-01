@@ -2152,6 +2152,9 @@ enum Location {
     },
 }
 
+/// Read layout for authored polygon vertices, bound to a mesh revision by the caller.
+pub struct MeshFaceVertices(Option<TargetPlan>);
+
 #[derive(Clone)]
 struct TargetPlan {
     count: usize,
@@ -5095,17 +5098,32 @@ impl NativeEngine {
         Ok(uv)
     }
 
-    pub fn mesh_face_vertices(&self, h: Handle, face: usize) -> Result<Vec<i32>> {
+    pub fn resolve_mesh_face_vertices(&self, h: Handle) -> Result<MeshFaceVertices> {
+        let (mesh, _) = self.mesh_and_object(h)?;
+        Ok(MeshFaceVertices(resolve_write_target(mesh, "loops", "vertex_index").ok()
+            .filter(|plan| matches!(plan.location, Location::Existing { .. }))))
+    }
+
+    pub fn mesh_face_vertices(&self, h: Handle, face: usize, column: &MeshFaceVertices) -> Result<Vec<i32>> {
         let (mesh, _) = self.mesh_and_object(h)?;
         let [start, end] = face_offset_pair(mesh, face)?;
         let mut out = vec![0; (end - start) as usize];
-        if let Ok(plan) = resolve_write_target(mesh, "loops", "vertex_index")
-            && matches!(plan.location, Location::Existing { .. })
-        {
-            for (i, value) in out.iter_mut().enumerate() {
-                let mut raw = [0; 4];
-                read_plan_row(mesh, &plan, start as usize + i, &mut raw)?;
-                *value = draw_i32(plan.endian, &raw, 0);
+        if let Some(plan) = &column.0 {
+            if !out.is_empty() && !plan.single
+                && matches!(plan.location, Location::Existing { offset, stride: 4, .. }
+                    if (end as usize).checked_mul(4).and_then(|n| n.checked_add(offset)).is_some())
+            {
+                read_plan_row(mesh, plan, start as usize, bytemuck::cast_slice_mut(&mut out))?;
+                match plan.endian {
+                    Endian::Little => out.iter_mut().for_each(|v| *v = i32::from_le(*v)),
+                    Endian::Big => out.iter_mut().for_each(|v| *v = i32::from_be(*v)),
+                }
+            } else {
+                for (i, value) in out.iter_mut().enumerate() {
+                    let mut raw = [0; 4];
+                    read_plan_row(mesh, plan, start as usize + i, &mut raw)?;
+                    *value = draw_i32(plan.endian, &raw, 0);
+                }
             }
         } else {
             let extracted = extracted_mesh(mesh)?;

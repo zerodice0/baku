@@ -1,6 +1,7 @@
 use super::*;
 use rayon::prelude::*;
 use glam::Vec4;
+use wide::{CmpLe, CmpLt, f32x4};
 use super::surface_draw::{Bounds, Edges};
 
 #[repr(C)]
@@ -95,23 +96,39 @@ pub(super) fn tighten(edges: &mut Edges, projected: Option<&[Vec2;3]>, offsets: 
     let (mut lo,mut hi) = (max,min);
     let mut covered_samples = 0u8;
     let mut hits_per_sample = [0;SurfaceRaster::COVERAGE_SAMPLES];
+    let margin = Coverage::new(edges,projected,Vec2::ZERO).margin;
+    let column = f32x4::new(std::array::from_fn(|i| (min[0]+i) as f32));
+    let lane_mask = (1u32 << width) - 1;
+    let (dx,dy,dz) = (column*edges.dx.x,column*edges.dx.y,column*edges.dx.z);
+    let (mx,my,mz) = (margin.x,margin.y,margin.z);
     for (i,&offset) in offsets.iter().enumerate() {
-        let mut coverage = Coverage::new(edges,projected,offset);
+        let mut snapped = None;
         let mut hits = 0;
         for y in min[1]..max[1] {
             let row = edges.row(y,offset);
-            let first = row + edges.dx*min[0] as f32;
-            let last = row + edges.dx*(max[0]-1) as f32;
-            // Following the rounded (non-fused) barycentric expression, each
-            // component is monotonic across a row with finite endpoints.
-            let outside = first.cmplt(-coverage.margin) & last.cmplt(-coverage.margin);
-            if (outside & first.is_finite_mask() & last.is_finite_mask()).any() { continue; }
-            for x in min[0]..max[0] {
-                if !coverage.accepts(row+edges.dx*x as f32,x,y) { continue; }
-                hits += 1;
-                lo[0] = lo[0].min(x);
+            // Each lane uses the same non-fused arithmetic as sample_rect.
+            let (a,b,c) = (dx+row.x,dy+row.y,dz+row.z);
+            let outside = a.simd_lt(-mx) | b.simd_lt(-my) | c.simd_lt(-mz);
+            let mut mask = !outside.to_bitmask() & lane_mask;
+            if mask == 0 { continue; }
+            if let Some(&p) = projected {
+                let near = a.simd_le(mx) | b.simd_le(my) | c.simd_le(mz);
+                let mut border = mask & near.to_bitmask();
+                if border != 0 {
+                    let fixed = snapped.get_or_insert_with(|| fixed_edges(p,offset));
+                    while border != 0 {
+                        let bit = border.trailing_zeros();
+                        let lane = 1 << bit;
+                        border ^= lane;
+                        if !covered(fixed,min[0]+bit as usize,y) { mask ^= lane; }
+                    }
+                }
+            }
+            if mask != 0 {
+                hits += mask.count_ones() as usize;
+                lo[0] = lo[0].min(min[0]+mask.trailing_zeros() as usize);
                 lo[1] = lo[1].min(y);
-                hi[0] = hi[0].max(x+1);
+                hi[0] = hi[0].max(min[0]+(u32::BITS-mask.leading_zeros()) as usize);
                 hi[1] = hi[1].max(y+1);
             }
         }
@@ -153,12 +170,15 @@ fn cpu_sample_window_preserves_frame_bits() -> Result<()> {
     push([[2.1,2.1,0.],[2.15,2.1,0.],[2.1,2.15,0.]],1,true); // No sample.
     push([[8.4,7.4,1.],[8.63,7.4,1.],[8.4,7.63,1.]],1,true); // Center only.
     push([[8.15,7.45,0.],[8.8,7.45,0.],[8.15,7.8,0.]],2,false);
-    push([[8.15,7.45,0.],[8.8,7.45,0.],[8.15,7.8,0.]],3,false); // Equal depth: input order.
+    // Equal depth on opposite sides of a preparation chunk boundary.
+    push([[8.15,7.45,0.],[8.8,7.45,0.],[8.15,7.8,0.]],3,false);
     push([[9.45,8.45,4.999],[11.,9.,1.],[10.,11.,1.]],2,true); // Near-plane clip.
     push([[-2.,0.5,-1.],[31.9,2.,-1.],[16.,23.9,-1.]],3,true);
 
-    let colors = [[Vec4::X,Vec4::Y,Vec4::Z];6];
-    let normals = [[Vec3::Z,Vec3::new(0.2,0.,1.),Vec3::Z];6];
+    let dormant = mesh.faces[0].clone();
+    drop(mesh.faces.splice(3..3, std::iter::repeat_n(dormant, 8192)));
+    let colors = vec![[Vec4::X,Vec4::Y,Vec4::Z];mesh.faces.len()];
+    let normals = vec![[Vec3::Z,Vec3::new(0.2,0.,1.),Vec3::Z];mesh.faces.len()];
     let offsets = [Vec2::ZERO,Vec2::new(0.125,-0.25),Vec2::new(-0.25,0.125)];
     for fixed in [false,true] {
         let build = |offsets| SurfaceRaster::prepare(&mesh,camera,width,height,false,&colors,&normals,&[],
@@ -166,7 +186,8 @@ fn cpu_sample_window_preserves_frame_bits() -> Result<()> {
         let full = build(&[])?;
         let window = build(&offsets)?;
         assert_eq!(window.bounds(),full.bounds());
-        assert!(window.triangles.len() < full.triangles.len());
+        let triangle_count = |raster: &SurfaceRaster| raster.chunks.iter().map(|rows| rows.triangles.len()).sum::<usize>();
+        assert!(triangle_count(&window) < triangle_count(&full));
         for (i,&offset) in offsets.iter().enumerate() {
             let render = |raster: &SurfaceRaster, before: &[f32], excluded: &[bool]| {
                 let mut surfaces = Vec::new();
@@ -177,6 +198,7 @@ fn cpu_sample_window_preserves_frame_bits() -> Result<()> {
             };
             let (front,_,_) = render(&full,&[],&[]);
             assert_eq!(front[7*width+8].material == 1,i == 0);
+            if i == 2 { assert_eq!(front[7*width+8].material,2); }
             let depth: Vec<_> = front.iter().map(Surface::reverse_depth).collect();
             for (before,excluded) in [(&[][..],&[][..]),(&depth[..],&[false,false,true][..])] {
                 let (a,va,sa) = render(&full,before,excluded);
@@ -226,11 +248,7 @@ fn join_bounds((lo,hi): Bounds, (a,b): Bounds) -> Bounds {
 }
 
 pub(crate) struct SurfaceRaster {
-    triangles: Vec<surface_draw::Triangle>,
-    batches: Vec<Bounds>,
-    varyings: Vec<[Vec4;3]>,
-    projected: Vec<[Vec2;3]>,
-    sources: Vec<TriangleSource>,
+    chunks: Vec<surface_clip::Rows>,
     original_bounds: Option<Bounds>,
     view: View,
     width: usize,
@@ -256,19 +274,21 @@ impl SurfaceRaster {
         mesh.validate()?;
         let view = View::new(camera, width, height)?;
         let options = Settings { width, height, ..Default::default() };
-        let mut varyings = Vec::new();
-        let mut projected = Vec::new();
-        let mut sources = Vec::new();
-        let mut original_bounds = (!sample_offsets.is_empty()).then(|| surface_clip::SampleWindow::new(sample_offsets,[width,height]));
-        let triangles = surface_clip::prepare_with_varying(mesh,&view,&options,uv,colors,normals,clipping,&mut varyings,
-            fixed_coverage.then_some(&mut projected),track_sources.then_some(&mut sources),face_forward,None,original_bounds.as_mut())?;
-        let batches = if width*height >= 128*1024 && !triangles.is_empty() {
-            triangles.chunks(BATCH_TRIANGLES).map(|batch| {
-                batch.iter().fold(batch[0].edges.bounds,|bounds,t| join_bounds(bounds,t.edges.bounds))
-            }).collect()
-        } else { Vec::new() };
-        Ok(Self { triangles,batches,varyings,projected,sources,original_bounds:original_bounds.map(|sample| sample.bounds()),
-            view,width,height })
+        let window = (!sample_offsets.is_empty()).then(|| surface_clip::SampleWindow::new(sample_offsets,[width,height]));
+        let mut chunks = surface_clip::prepare_with_varying(mesh,&view,&options,uv,colors,normals,clipping,
+            fixed_coverage,track_sources,face_forward,false,window)?;
+        let original_bounds = window.map(|_| {
+            chunks.iter().filter_map(|chunk| chunk.bounds).filter(|bounds| bounds.1 != [0;2])
+                .reduce(join_bounds).unwrap_or(([0;2],[0;2]))
+        });
+        if width*height >= 128*1024 {
+            for rows in &mut chunks {
+                rows.batches = rows.triangles.chunks(BATCH_TRIANGLES).map(|batch| {
+                    batch.iter().fold(batch[0].edges.bounds,|bounds,t| join_bounds(bounds,t.edges.bounds))
+                }).collect();
+            }
+        }
+        Ok(Self { chunks,original_bounds,view,width,height })
     }
 
     pub fn world_to_view(&self) -> Mat4 { self.view.world_to_view }
@@ -291,9 +311,11 @@ impl SurfaceRaster {
     pub fn bounds(&self) -> ([usize;2],[usize;2]) {
         if let Some(bounds) = self.original_bounds { return bounds; }
         let size = [self.width,self.height];
-        let bounds = if self.batches.is_empty() {
-            self.triangles.iter().map(|t| t.edges.bounds).reduce(join_bounds)
-        } else { self.batches.iter().copied().reduce(join_bounds) };
+        let bounds = self.chunks.iter().filter_map(|rows| {
+            if rows.batches.is_empty() {
+                rows.triangles.iter().map(|t| t.edges.bounds).reduce(join_bounds)
+            } else { rows.batches.iter().copied().reduce(join_bounds) }
+        }).reduce(join_bounds);
         bounds.map_or(([0;2],[0;2]),|(lo,hi)| ([lo[0].min(size[0]),lo[1].min(size[1])],[hi[0].min(size[0]),hi[1].min(size[1])]))
     }
 
@@ -316,12 +338,12 @@ impl SurfaceRaster {
     fn device_rows(&self, min: [usize;2], max: [usize;2])
         -> impl Iterator<Item = (&surface_draw::Triangle, Option<[Vec2;3]>, [usize;2], [usize;2])> + '_
     {
-        self.triangles.iter().enumerate().filter_map(move |(index,t)| {
+        self.chunks.iter().flat_map(move |rows| rows.triangles.iter().enumerate().filter_map(move |(index,t)| {
             let (lo, hi) = t.edges.bounds;
             let lo = [lo[0].max(min[0]),lo[1].max(min[1])];
             let hi = [hi[0].min(max[0]),hi[1].min(max[1])];
-            (lo[0]<hi[0] && lo[1]<hi[1]).then(|| (t,self.projected.get(index).copied(),lo,hi))
-        })
+            (lo[0]<hi[0] && lo[1]<hi[1]).then(|| (t,rows.projected.get(index).copied(),lo,hi))
+        }))
     }
 
     pub(crate) fn device_bounds(&self, min: [usize;2], max: [usize;2])
@@ -383,21 +405,23 @@ impl SurfaceRaster {
             if let Some(values) = varies.as_deref_mut() { values.fill(Vec4::ZERO); }
             let begin = top+begin;
             let end = begin + pixels.len()/width;
-            let triangles = self.triangles.chunks(BATCH_TRIANGLES).enumerate().flat_map(|(group,batch)| {
-                let same_band = self.batches.get(group).is_none_or(|&(lo,hi)| {
-                    lo[0] < right && hi[0] > left && lo[1] < end && hi[1] > begin
-                });
-                batch[..if same_band { batch.len() } else { 0 }].iter().enumerate()
-                    .map(move |(i,t)| (group*BATCH_TRIANGLES+i,t))
+            let triangles = self.chunks.iter().flat_map(|rows| {
+                rows.triangles.chunks(BATCH_TRIANGLES).enumerate().flat_map(move |(group,batch)| {
+                    let same_band = rows.batches.get(group).is_none_or(|&(lo,hi)| {
+                        lo[0] < right && hi[0] > left && lo[1] < end && hi[1] > begin
+                    });
+                    batch[..if same_band { batch.len() } else { 0 }].iter().enumerate()
+                        .map(move |(i,t)| (rows,group*BATCH_TRIANGLES+i,t))
+                })
             });
-            for (tri,t) in triangles {
+            for (rows,tri,t) in triangles {
                 if t.covered_samples & sample_bit == 0 { continue; }
                 let solid = t.solid_samples & sample_bit != 0;
                 let (lo,hi) = t.edges.bounds;
                 let (start_y,end_y) = (lo[1].max(begin),hi[1].min(end));
                 let (start_x,end_x) = (lo[0].max(left),hi[0].min(right));
                 if start_y >= end_y || start_x >= end_x || excluded_materials.get(t.material as usize) == Some(&true) { continue; }
-                let mut coverage = Coverage::new(&t.edges,self.projected.get(tri),offset);
+                let mut coverage = Coverage::new(&t.edges,rows.projected.get(tri),offset);
                 for y in start_y..end_y {
                     let row = (y - begin)*width;
                     let bary = t.edges.row(y,offset);
@@ -410,7 +434,7 @@ impl SurfaceRaster {
                         if depth <= dst.depth || before.get((y-top)*width+x-left).is_some_and(|&limit| depth >= limit) { continue; }
                         let (d, inv_w) = if perspective { (1. / depth,1. / depth) } else { (-depth,1.) };
                         if let Some(values) = varies.as_deref_mut() {
-                            let [a,b,c] = self.varyings[tri];
+                            let [a,b,c] = rows.varyings[tri];
                             let value = (a*w.x + b*w.y + c*w.z)*inv_w;
                             let Some(value) = map_varying.map_or(Some(value),|map| map(t.material,value)) else { continue; };
                             values[i] = value;
@@ -421,7 +445,7 @@ impl SurfaceRaster {
                         let xy = unscale * ((Vec2::new(uv.x, -uv.y) + self.view.shift_ndc) * inv_w);
                         *dst = Surface { view:[xy.x,xy.y,-d],material:t.material,normal:normal.to_array(),depth };
                         if let Some(result) = sources.get_mut(i) {
-                            let source = &self.sources[tri];
+                            let source = &rows.sources[tri];
                             let [a,b,c] = source.weights;
                             *result = SurfaceSource { face:source.face,weights:(a*w.x+b*w.y+c*w.z)*inv_w };
                         }

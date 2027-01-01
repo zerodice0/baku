@@ -98,7 +98,9 @@ impl Symmetric {
     fn mul_vec(self, v: Vec3) -> Vec3 {
         let [x, y, z] = self.diagonal.to_array();
         let [xy, xz, yz] = self.cross.to_array();
-        Vec3::new(x, xy, xz) * v.x + Vec3::new(xy, y, yz) * v.y + Vec3::new(xz, yz, z) * v.z
+        (glam::Vec3A::new(x, xy, xz) * v.x
+            + glam::Vec3A::new(xy, y, yz) * v.y
+            + glam::Vec3A::new(xz, yz, z) * v.z).into()
     }
 
     fn implicit(self, v: Self, dt: f32, dt2: f32) -> Self {
