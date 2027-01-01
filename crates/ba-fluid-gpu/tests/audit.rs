@@ -114,13 +114,20 @@ fn ballistic_no_mesh_round_trip() {
     seq.seal(dir.path()).unwrap();
     let take = Sequence::open(dir.path()).unwrap();
     assert!(take.embedded_spray() && take.foam.is_none());
+    assert_eq!(
+        take.verify_spray(dir.path(), None).unwrap().0,
+        n.iter().sum::<usize>()
+    );
     for f in (1..=7).rev() {
+        let count = n[f as usize - 1];
+        let points = take.load_spray_points(dir.path(), f).unwrap();
+        assert_eq!(points.mesh.vertex_count(), count, "points F{f}");
+        assert_eq!(points.mesh.triangle_count(), 0, "points F{f}");
+        let render = take.load(dir.path(), Layer::Spray, f).unwrap();
         assert_eq!(
-            take.load(dir.path(), Layer::Spray, f)
-                .unwrap()
-                .mesh
-                .vertex_count(),
-            n[f as usize - 1]
+            render.mesh.vertex_count(),
+            count * ba_fluid_gpu::sequence::Surface::DROPLET_VERTICES,
+            "render mesh F{f}"
         );
     }
 }

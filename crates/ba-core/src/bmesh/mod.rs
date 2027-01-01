@@ -534,10 +534,15 @@ impl Mesh {
             "merge_by_distance" => {
                 let anchors: Option<BTreeSet<usize>> = flag(op, "use_unselected", false)
                     .then(|| (0..self.positions.len()).filter(|v| !sel.ids.contains(v)).collect());
+                let verts: Vec<_> = if anchors.is_some() {
+                    (0..self.positions.len()).collect()
+                } else {
+                    sel.ids.iter().copied().collect()
+                };
                 // Custom normals travel through the weld as object space vectors.
                 let sharpen = flag(op, "sharp_from_normals", false) && self.normals_to_vectors()?.is_some();
                 self.weld(
-                    &sel.ids,
+                    &verts,
                     number(op, "distance", 0.0001),
                     flag(op, "use_centroid", false),
                     anchors.as_ref(),

@@ -2,7 +2,7 @@
 use ba_fluid_gpu::{
     DomainConfig, LiquidPreset, LiquidRecipe, PhaseConfig,
     emitter::{LiquidEmitter, LiquidEmitterShape as Shape},
-    sequence::{Layer, Output, Sequence},
+    sequence::{Layer, Output, Sequence, Surface},
     session::FluidSession,
 };
 use serde_json::json;
@@ -567,9 +567,12 @@ fn swept_glass_and_carried_optics() {
             .unwrap()
             .unwrap();
         let column = |key| &view.scalars.iter().find(|c| c.0 == key).unwrap().1;
+        let stride = Surface::DROPLET_VERTICES;
         let film = column("film_radius");
         let fog = column("fog_radius");
-        active_fog += fog.iter().filter(|v| **v > 0.).count();
+        assert_eq!(film.len(), drops.len() * stride);
+        assert_eq!(fog.len(), drops.len() * stride);
+        active_fog += fog.iter().step_by(stride).filter(|v| **v > 0.).count();
         if [3, 29, 36].contains(&f) {
             archived.insert(f, view.scalars.clone());
         }
@@ -577,16 +580,18 @@ fn swept_glass_and_carried_optics() {
         for (i, p) in drops.iter().enumerate() {
             let clear = gap(p.pos_life[0], p.pos_life[1]);
             let r = p.meta[0];
+            let film = film[i * stride];
+            let fog = fog[i * stride];
             assert!(
-                clear >= r && clear >= film[i] && (fog[i] == 0. || clear >= fog[i] + 3. * pitch),
-                "drop F{f} {p:?}"
+                clear >= r && clear >= film && (fog == 0. || clear >= fog + 3. * pitch),
+                "drop F{f} {p:?}: clearance={clear}, film={film}, fog={fog}"
             );
             counts[1 + p.vel_kind[3] as usize] += 1;
             let key = (p.meta[3] as u32, p.meta[2].to_bits());
             let (a, b) = prev.remove(&key).unwrap_or_default();
             raw += f64::from(r - a).powi(2);
-            filtered += f64::from(film[i] - b).powi(2);
-            assert!(next.insert(key, (r, film[i])).is_none());
+            filtered += f64::from(film - b).powi(2);
+            assert!(next.insert(key, (r, film)).is_none());
         }
         for (a, b) in prev.into_values() {
             raw += f64::from(a).powi(2);

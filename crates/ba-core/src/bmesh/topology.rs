@@ -49,6 +49,149 @@ fn quad_triangles(p: impl Fn(usize) -> Vec3, quad: &str) -> [[usize; 3]; 2] {
     [[a,a+1,a+2],[a,a+2,(a+3)%4]]
 }
 
+// Blender 5.3's `find_doubles` visits the balanced KD array in storage
+// order, not input order. Its equal-coordinate partition swaps are visible
+// in the surviving vertex, so a generic median partition changes results.
+fn balance_weld_order(order: &mut [usize], point: &impl Fn(usize) -> Vec3, axis: usize) {
+    if order.len() < 2 {
+        return;
+    }
+    let mid = order.len() / 2;
+    let (mut lo, mut hi) = (0, order.len() - 1);
+    // The last-position pivot leaves strictly ascending input untouched.
+    // Skip its quadratic partition loop without disturbing equal-key order.
+    if order.windows(2).all(|w| point(w[0])[axis] < point(w[1])[axis]) {
+        lo = hi;
+    }
+    while lo < hi {
+        let pivot = point(order[hi])[axis];
+        let (mut i, mut j) = (lo, hi);
+        loop {
+            while point(order[i])[axis] < pivot {
+                i += 1;
+            }
+            j -= 1;
+            while j > lo && point(order[j])[axis] > pivot {
+                j -= 1;
+            }
+            if i >= j {
+                break;
+            }
+            order.swap(i, j);
+            i += 1;
+        }
+        order.swap(i, hi);
+        if i >= mid {
+            hi = i - 1;
+        }
+        if i <= mid {
+            lo = i + 1;
+        }
+    }
+    let (left, right) = order.split_at_mut(mid);
+    let next = (axis + 1) % 3;
+    balance_weld_order(left, point, next);
+    balance_weld_order(&mut right[1..], point, next);
+}
+
+fn weld_neighbors(
+    order: &[usize],
+    point: &impl Fn(usize) -> Vec3,
+    center: Vec3,
+    radius: f32,
+    radius_sq: f32,
+    axis: usize,
+    visit: &mut impl FnMut(usize, f32),
+) {
+    if order.is_empty() {
+        return;
+    }
+    let (left, rest) = order.split_at(order.len() / 2);
+    let (&node, right) = rest.split_first().unwrap();
+    let p = point(node);
+    let lower = center[axis] - radius <= p[axis];
+    let upper = center[axis] + radius >= p[axis];
+    if lower && upper {
+        let d = p.distance_squared(center);
+        if d <= radius_sq {
+            visit(node, d);
+        }
+    }
+    let next = (axis + 1) % 3;
+    if upper {
+        weld_neighbors(right, point, center, radius, radius_sq, next, visit);
+    }
+    if lower {
+        weld_neighbors(left, point, center, radius, radius_sq, next, visit);
+    }
+}
+
+fn weld_targets(
+    positions: &[Vec3],
+    verts: &[usize],
+    radius: f32,
+    anchors: Option<&BTreeSet<usize>>,
+) -> Vec<usize> {
+    let unset = usize::MAX;
+    let point = |slot| positions[verts[slot]];
+    let mut targets = vec![unset; verts.len()];
+    if verts.len() < 2 {
+        return targets;
+    }
+    let mut order: Vec<_> = (0..verts.len()).collect();
+    balance_weld_order(&mut order, &point, 0);
+    let radius_sq = radius * radius;
+    if let Some(anchors) = anchors.filter(|anchors| !anchors.is_empty()) {
+        let mut nearest = vec![f32::INFINITY; verts.len()];
+        for (i, &v) in verts.iter().enumerate() {
+            if anchors.contains(&v) {
+                targets[i] = i;
+            }
+        }
+        for &root in &order {
+            if targets[root] != root {
+                continue;
+            }
+            weld_neighbors(&order, &point, point(root), radius, radius_sq, 0, &mut |other, d| {
+                if targets[other] != other
+                    && (d < nearest[other] || (d == nearest[other] && root < targets[other]))
+                {
+                    nearest[other] = d;
+                    targets[other] = root;
+                }
+            });
+        }
+    }
+
+    let mut cluster = Vec::new();
+    for &root in &order {
+        if targets[root] != unset {
+            continue;
+        }
+        weld_neighbors(&order, &point, point(root), radius, radius_sq, 0, &mut |other, _| {
+            if targets[other] == unset {
+                cluster.push(other);
+            }
+        });
+        if cluster.len() > 1 {
+            // The inclusive query already found root. Blender adds it once
+            // more before choosing the point nearest the cluster centroid.
+            cluster.push(root);
+            let centroid = cluster.iter().map(|&i| point(i)).sum::<Vec3>() / cluster.len() as f32;
+            let target = cluster.iter().copied().min_by(|&a, &b| {
+                point(a).distance_squared(centroid)
+                    .total_cmp(&point(b).distance_squared(centroid))
+                    .then(a.cmp(&b))
+            }).unwrap();
+            for &i in &cluster {
+                targets[i] = target;
+            }
+        }
+        cluster.clear();
+    }
+    targets
+}
+
 impl Mesh {
     pub(super) fn loose(&self) -> Vec<bool> {
         let mut loose = vec![true; self.positions.len()];
@@ -98,93 +241,40 @@ impl Mesh {
         self.attrs.remap_edges(map);
     }
 
-    // BMesh remove_doubles preserves the target; the Edit Mode operator can
-    // explicitly snap it to the centroid and average its point data.
-    // `anchors` absorb nearby `ids` but are never merged away (`keep_verts`).
+    // BMesh preserves the target; the Edit Mode operator can also average
+    // position and point data. Anchors are present in verts but cannot be removed.
     pub(super) fn weld(
         &mut self,
-        ids: &BTreeSet<usize>,
+        verts: &[usize],
         radius: f32,
         use_centroid: bool,
         anchors: Option<&BTreeSet<usize>>,
     ) -> Result<()> {
         ensure!(radius.is_finite() && radius >= 0., "invalid weld distance");
-        let mut cells = FxHashMap::<[i64; 3], usize>::with_capacity_and_hasher(ids.len(), Default::default());
-        let mut next = vec![usize::MAX; self.positions.len()];
-        let mut map = (0..self.positions.len()).collect::<Vec<_>>();
-        let mut keep = self.loose();
-        let mut clusters: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
-        let is_anchor = |v: usize| anchors.is_some_and(|set| set.contains(&v));
-        for &i in anchors.into_iter().flatten().chain(ids) {
-            let p = self.positions[i].as_dvec3();
-            let (cell, reach) = if radius == 0. {
-                (self.positions[i].to_array().map(|v| if v == 0. { 0 } else { i64::from(v.to_bits()) }), 0)
-            } else {
-                ((p / radius as f64).floor().as_i64vec3().to_array(), 1)
-            };
-            let mut target = usize::MAX;
-            if is_anchor(i) {
-                if let Some(head) = cells.insert(cell, i) { next[i] = head; }
-                continue;
-            }
-            for x in -reach..=reach {
-                for y in -reach..=reach {
-                    for z in -reach..=reach {
-                        let at = [
-                            cell[0].saturating_add(x),
-                            cell[1].saturating_add(y),
-                            cell[2].saturating_add(z),
-                        ];
-                        if let Some(&head) = cells.get(&at) {
-                            let mut j = head;
-                            while j != usize::MAX {
-                                if p.distance(self.positions[j].as_dvec3()) <= radius as f64 {
-                                    target = target.min(j);
-                                }
-                                j = next[j];
-                            }
-                        }
-                    }
-                }
-            }
-            if target == usize::MAX {
-                if let Some(head) = cells.insert(cell, i) { next[i] = head; }
-            } else {
-                map[i] = target;
-                keep[target] |= keep[i];
-                keep[i] = false;
-                clusters.entry(target).or_insert_with(|| vec![target]).push(i);
-            }
-        }
-        if clusters.is_empty() {
+        let targets = weld_targets(&self.positions, verts, radius, anchors);
+        let pairs = || targets.iter().enumerate().filter_map(|(i, &target)| {
+            (target != usize::MAX && target != i).then(|| (verts[i], verts[target]))
+        });
+        if pairs().next().is_none() {
             let mut seen = FxHashSet::with_capacity_and_hasher(self.faces.len(), Default::default());
             if self.faces.iter().all(|face| seen.insert(face_key(face))) {
                 return Ok(());
             }
         }
-        for (anchor, members) in clusters {
+        let mut map = (0..self.positions.len()).collect::<Vec<_>>();
+        let mut keep = self.loose();
+        let mut clusters: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+        for (from, target) in pairs() {
+            map[from] = target;
+            keep[target] |= keep[from];
+            keep[from] = false;
+            if use_centroid {
+                clusters.entry(target).or_insert_with(|| vec![target]).push(from);
+            }
+        }
+        for (rep, members) in clusters {
             let inv = 1.0 / members.len() as f32;
             let centroid = members.iter().map(|&v| self.positions[v]).sum::<Vec3>() * inv;
-            let rep = if members.len() == 2 || is_anchor(anchor) {
-                anchor
-            } else {
-                // On equal distances Blender retains the earlier mesh vertex.
-                members.iter().copied().min_by(|&a, &b| {
-                    self.positions[a].distance_squared(centroid)
-                        .total_cmp(&self.positions[b].distance_squared(centroid))
-                        .then(a.cmp(&b))
-                }).unwrap()
-            };
-            if rep != anchor {
-                keep[rep] = keep[anchor];
-                keep[anchor] = false;
-                for &v in &members {
-                    map[v] = rep;
-                }
-            }
-            if !use_centroid {
-                continue;
-            }
             self.positions[rep] = centroid;
             let sources: Vec<(usize, f32)> = members.iter().map(|&v| (v, inv)).collect();
             if !self.attrs.vertex_weights.is_empty() {
