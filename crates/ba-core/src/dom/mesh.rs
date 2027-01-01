@@ -4580,7 +4580,11 @@ impl NativeEngine {
         };
         let metadata = matches!(mode, 0 | 1) && matches!(raw.int("mode"), 0 | 1)
             && raw.ty() == "Object" && raw.int("type") == 1
-            && base.is_some_and(|base| self.doc.eval_cache.mesh_mode_is_metadata(base));
+            && (base.is_some_and(|base| self.doc.eval_cache.mesh_mode_is_metadata(base))
+                || (raw.ptr("adt") == 0 && raw.ptr("modifiers.first") == 0 && self.cold_local_scope()
+                    && self.document().objects_with_modifiers().all(|owner| {
+                        crate::blend_bridge::cold_stack_independent(self.document(), owner.old())
+                    })));
         if entering && let Some(mesh) = self.ptr(object, "data")? {
             self.restore_edit_uv_selection(mesh)?;
         }

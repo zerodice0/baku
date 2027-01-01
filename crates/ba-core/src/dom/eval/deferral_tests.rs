@@ -1044,6 +1044,188 @@ fn cached_users_survive_relation_preserving_edits_and_rollback() -> Result<()> {
 }
 
 #[test]
+fn first_authored_edits_match_pre_evaluated_commands() -> Result<()> {
+    use crate::blend_bridge::EVAL_COUNTS;
+    let mut fixture = NativeEngine::from_bytes(&ResetSpec { factory: true, ..Default::default() }.encode()?)?;
+    let cube = fixture.find(Kind::Object, "Cube")?;
+    let mesh = fixture.ptr(cube, "data")?.unwrap();
+    let marker = fixture.create_object("Marker", None)?;
+    fixture.set_vec(marker, "rotation_euler", &[0.21, 0.37, -0.32])?;
+    let scene = fixture.active_scene()?;
+    let master = fixture.ptr(scene, "collection")?.unwrap();
+    let nested = fixture.create(Kind::Collection, "Nested")?;
+    fixture.link_child(master, nested)?;
+    fixture.link_object(nested, cube)?;
+    fixture.unlink_object(master, cube)?;
+    let surface = fixture.create(Kind::Material, "New Surface")?;
+    fixture.enable_nodes(surface)?;
+    fixture.set_mesh_materials(mesh, &[Some(surface)])?;
+    let solid = fixture.create_modifier(cube, "SOLIDIFY", "Shell")?;
+    fixture.set_json(solid, "thickness", json!(0.125))?;
+    let bytes = fixture.exact_save();
+    let open = |lazy| {
+        let file = Blend::from_reader(std::io::Cursor::new(bytes), usize::MAX)?;
+        NativeEngine::open_blend(file, std::path::Path::new("ColdEdits.blend"), None, None, lazy)
+    };
+    let mut cold = open(true)?;
+    let mut warm = open(false)?;
+    let edit = |engine: &mut NativeEngine, step| -> Result<()> {
+        let cube = engine.find(Kind::Object, if step <= 1 { "Cube" } else { "Renamed" })?;
+        let mesh = engine.ptr(cube, "data")?.unwrap();
+        let before = engine.checkpoint();
+        engine.defer_edit_no_flush(|engine| {
+            match step {
+                0 => {
+                    engine.set_vec(cube, "location", &[1.25, 0., 0.])?;
+                    let light = engine.find(Kind::Object, "Light")?;
+                    engine.set_vec(light, "location", &[2.5, 1., 3.])?;
+                }
+                1 => engine.set_json(cube, "name", json!("Renamed"))?,
+                2 => {
+                    let marker = engine.find(Kind::Object, "Marker")?;
+                    engine.set_ptr(cube, "parent", Some(marker))?;
+                }
+                3 => {
+                    let solid = engine.modifiers(cube)?[0];
+                    engine.apply_modifier(cube, solid, false, true)?;
+                }
+                4 => {
+                    let surface = engine.find(Kind::Material, "New Surface")?;
+                    engine.set_mesh_materials(mesh, &[None, Some(surface)])?;
+                }
+                5 => { engine.duplicate_objects(&[cube], false)?; }
+                6 => { engine.keyframe_insert(cube, "location", 2, Some(5.))?; }
+                7 => {
+                    engine.append_keyframe_buffered(cube, "location", 2, Some(7.))?;
+                    assert!(engine.pending_keyframe_target().is_some());
+                    engine.append_keyframe_buffered(cube, "location", 2, Some(8.))?;
+                    engine.flush_pending_keyframes()?;
+                }
+                _ => engine.frame_set(6)?,
+            }
+            Ok(())
+        })?;
+        engine.validate_command_edits(&before)
+    };
+
+    for step in 0..9 {
+        EVAL_COUNTS.with(|counts| *counts.borrow_mut() = Default::default());
+        edit(&mut cold, step)?;
+        assert_eq!(EVAL_COUNTS.with(|counts| counts.borrow().full_lowers), 0, "edit {step}");
+        assert!(cold.has_deferred_eval(), "edit {step} published the scene");
+        edit(&mut warm, step)?;
+        warm.flush_deferred_eval()?;
+        assert_eq!(cold.exact_save(), warm.exact_save(), "edit {step}");
+        if step <= 2 {
+            let name = if step == 0 { "Cube" } else { "Renamed" };
+            let world = |engine: &NativeEngine| engine.object_world_matrix(engine.find(Kind::Object, name)?);
+            assert_eq!(world(&cold)?, world(&warm)?);
+            assert!(cold.doc.lazy.transforms.get().is_none(), "standalone nested member needed the scene solve");
+        }
+    }
+    cold.flush_deferred_eval()?;
+    assert_eq!(cold.snapshot().root(), warm.snapshot().root());
+    assert_eq!(cold.warnings(), warm.warnings());
+    let world = |engine: &NativeEngine| engine.object_world_matrix(engine.find(Kind::Object, "Renamed")?);
+    assert_eq!(world(&cold)?, world(&warm)?);
+    Ok(())
+}
+
+#[test]
+fn first_authored_edit_errors_match_before_rollback() -> Result<()> {
+    let mut fixture = NativeEngine::from_bytes(&ResetSpec { factory: true, ..Default::default() }.encode()?)?;
+    let cube = fixture.find(Kind::Object, "Cube")?;
+    let child = fixture.create_object("Child", None)?;
+    fixture.set_ptr(child, "parent", Some(cube))?;
+    let bytes = fixture.exact_save();
+    let rejected = |lazy, invalid| -> Result<String> {
+        let file = Blend::from_reader(std::io::Cursor::new(bytes), usize::MAX)?;
+        let mut engine = NativeEngine::open_blend(file, std::path::Path::new("ColdErrors.blend"), None, None, lazy)?;
+        let before = engine.checkpoint();
+        let result = engine.defer_edit_no_flush(|engine| {
+            let cube = engine.find(Kind::Object, "Cube")?;
+            engine.set_vec(cube, "location", &[2., 0., 0.])?;
+            match invalid {
+                0 => {
+                    let child = engine.find(Kind::Object, "Child")?;
+                    engine.set_ptr(cube, "parent", Some(child))?;
+                }
+                1 => {
+                    let driver = engine.driver_add(cube, "location", 0)?[0];
+                    engine.driver_set_expression(driver, "not_a_variable + 1")?;
+                }
+                _ => { engine.create_modifier(cube, "not_a_modifier", "Bad stack")?; }
+            }
+            Ok(())
+        }).and_then(|()| engine.validate_command_edits(&before));
+        let error = result.expect_err("invalid edit must fail before returning to the caller");
+        engine.restore(&before)?;
+        assert_eq!(engine.exact_save(), before.exact_save());
+        Ok(format!("{error:?}"))
+    };
+    for invalid in 0..3 {
+        assert_eq!(rejected(true, invalid)?, rejected(false, invalid)?);
+    }
+    Ok(())
+}
+
+#[test]
+fn first_modifier_diagnostics_use_regular_lowering() -> Result<()> {
+    use crate::blend_bridge::EVAL_COUNTS;
+    let mut fixture = NativeEngine::from_bytes(&ResetSpec { factory: true, ..Default::default() }.encode()?)?;
+    fixture.mesh_upload("Open", &[0., 0., 0., 1., 0., 0., 1., 1., 0., 0., 1., 0.1], &[0, 1, 2, 3], &[4], true)?;
+    let bytes = fixture.exact_save();
+    let apply = |lazy| -> Result<_> {
+        let file = Blend::from_reader(std::io::Cursor::new(bytes), usize::MAX)?;
+        let mut engine = NativeEngine::open_blend(file, std::path::Path::new("ColdStack.blend"), None, None, lazy)?;
+        let before = engine.checkpoint();
+        EVAL_COUNTS.with(|counts| *counts.borrow_mut() = Default::default());
+        engine.defer_edit_no_flush(|engine| {
+            let open = engine.find(Kind::Object, "Open")?;
+            let modifier = engine.create_modifier(open, "DECIMATE", "Decimate")?;
+            engine.set_json(modifier, "ratio", 0.5.into())
+        })?;
+        engine.validate_command_edits(&before)?;
+        if lazy {
+            assert!(!engine.has_deferred_eval(), "the modifier diagnosis belongs to the command");
+            assert!(EVAL_COUNTS.with(|counts| counts.borrow().full_lowers) > 0);
+        }
+        Ok((engine.warnings().to_vec(), engine.snapshot().root(), engine.exact_save().to_vec()))
+    };
+    let cold = apply(true)?;
+    assert!(cold.0.iter().any(|warning| warning.contains("Decimate requires more than three")), "{:?}", cold.0);
+    assert_eq!(cold, apply(false)?);
+    Ok(())
+}
+
+#[test]
+fn first_mesh_mode_edit_keeps_geometry_deferred() -> Result<()> {
+    use crate::blend_bridge::EVAL_COUNTS;
+    let bytes = ResetSpec { factory: true, ..Default::default() }.encode()?;
+    let open = |lazy| {
+        let file = Blend::from_reader(std::io::Cursor::new(&bytes), usize::MAX)?;
+        NativeEngine::open_blend(file, std::path::Path::new("ColdMeshMode.blend"), None, None, lazy)
+    };
+    let mut cold = open(true)?;
+    let mut warm = open(false)?;
+    let enter = |engine: &mut NativeEngine| {
+        let cube = engine.find(Kind::Object, "Cube")?;
+        let before = engine.checkpoint();
+        engine.defer_edit_no_flush(|engine| engine.mesh_set_edit_mode(cube, 1))?;
+        engine.validate_command_edits(&before)
+    };
+    EVAL_COUNTS.with(|counts| *counts.borrow_mut() = Default::default());
+    enter(&mut cold)?;
+    assert!(cold.has_deferred_eval());
+    assert_eq!(EVAL_COUNTS.with(|counts| counts.borrow().full_lowers), 0);
+    enter(&mut warm)?;
+    assert_eq!(cold.exact_save(), warm.exact_save());
+    cold.flush_deferred_eval()?;
+    assert_eq!(cold.snapshot().root(), warm.snapshot().root());
+    Ok(())
+}
+
+#[test]
 fn seeded_deferred_edits_match_cold_evaluation() -> Result<()> {
     // To replay one seed, set BA_EVAL_SEEDS to an inclusive range such as 28..28.
     let seeds = std::env::var("BA_EVAL_SEEDS").ok();

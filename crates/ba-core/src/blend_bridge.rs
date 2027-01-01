@@ -888,6 +888,27 @@ pub(crate) fn static_import_optics_valid(blend: &Blend<'_>, object: ba_blend::Va
     }
 }
 
+pub(crate) fn validate_cold_optics(blend: &Blend<'_>, object: ba_blend::Value<'_>, path: &Path) -> bool {
+    if static_import_optics_valid(blend, object) {
+        return true;
+    }
+    let Some(raw) = object.follow("data").filter(|raw| matches!(raw.ty(), "Light" | "Lamp") && !id_or_tree_has_adt(*raw))
+    else { return false; };
+    let Some(pose) = standalone_world_matrix(blend, object.old(), || true) else { return false; };
+    let Some(light) = blend.light(raw.old()) else { return false; };
+    let (frame, subframe) = scene_frame(blend);
+    let mut scene = Scene { frame, subframe, ..Scene::default() };
+    let external = CacheInputCapture::begin(true);
+    let mut warnings = Vec::new();
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    lower_light_with_context(blend, [0; 16], &light, Mat4::from_cols_array(&pose), &mut scene, dir, &mut warnings)
+        .is_ok_and(|light| {
+            [light.energy, light.size_x, light.size_y, light.radius].into_iter().all(|v| v.is_finite() && v >= 0.)
+                && light.rgb.into_iter().chain([light.spot_angle, light.blend, light.sun_angle]).all(f32::is_finite)
+        })
+        && warnings.is_empty() && external.finish().is_empty()
+}
+
 fn lower_light(
     blend: &Blend<'_>,
     entity: Id,
@@ -1010,7 +1031,10 @@ pub(crate) fn members(scene: ba_blend::Value<'_>) -> Option<HashSet<u64>> {
         scene.field("base")?;
         out.extend(scene.list("base").map(|base| base.ptr("object")));
     } else {
-        visit_scene_collections(scene, |object| { out.insert(object); })?;
+        let _ = visit_scene_collections(scene, |object| {
+            out.insert(object);
+            std::ops::ControlFlow::Continue(())
+        })?;
     }
     (!out.contains(&0)).then_some(out)
 }
@@ -3426,6 +3450,42 @@ pub(crate) fn topology_dependencies(
     true
 }
 
+/// Lower an edited surface only when it does not need scene geometry,
+/// object transforms or resources to establish its validity.
+fn isolated_material_graph(
+    blend: &Blend<'_>, raw: ba_blend::Value<'_>, temp: &mut Scene, dir: &Path,
+    worlds: Option<&HashMap<u64, Mat4>>,
+) -> Result<Option<MaterialGraph>> {
+    if raw.ty() != "Material" || id_or_tree_has_adt(raw) {
+        return Ok(None);
+    }
+    let material = ba_blend::material::Material::from_value(raw);
+    if material.node_tree().is_some_and(|tree| tree.nodes.iter().any(|node| {
+        node.tex_coord().is_some() || node.idname == "ShaderNodeGroup"
+    })) {
+        return Ok(None);
+    }
+    let mut warnings = Vec::new();
+    let graph = surface::material_graph_with_context(
+        blend, &material, temp, dir, worlds, true, &mut warnings,
+    ).with_context(|| format!("material {}", material.name))?;
+    Ok((warnings.is_empty() && temp.assets.0.is_empty() && isolated_surface(&graph)).then_some(graph))
+}
+
+pub(crate) fn validate_cold_materials(blend: &Blend<'_>, path: &Path, owners: &im::HashSet<u64>) -> bool {
+    if owners.is_empty() {
+        return true;
+    }
+    let external = CacheInputCapture::begin(true);
+    let (frame, subframe) = scene_frame(blend);
+    let mut temp = Scene { frame, subframe, ..Scene::default() };
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    owners.iter().all(|&owner| blend.get(owner).is_some_and(|raw| {
+        isolated_material_graph(blend, raw, &mut temp, dir, None)
+            .is_ok_and(|graph| graph.is_some_and(|graph| temp.resources.material(&graph).is_ok()))
+    })) && external.finish().is_empty()
+}
+
 /// Prepare both local journals before publishing either graph.
 #[derive(Default)]
 struct MaterialEdits {
@@ -3445,7 +3505,6 @@ impl MaterialEdits {
             subframe: last.base_scene.subframe,
             ..Scene::default()
         };
-        let mut warnings = Vec::new();
         let mut edits = Self { fingerprints: HashMap::with_capacity(owners.len()), ..Default::default() };
         for &owner in owners {
             let id = key(last.namespace, b"MA", owner);
@@ -3453,21 +3512,9 @@ impl MaterialEdits {
             if last.axes.contains_key(&id) || old.is_some_and(|old| !isolated_surface(old)) {
                 return Ok(None);
             }
-            let Some(raw) = blend.get(owner).filter(|raw| raw.ty() == "Material" && !id_or_tree_has_adt(*raw))
+            let Some(raw) = blend.get(owner) else { return Ok(None); };
+            let Some(graph) = isolated_material_graph(blend, raw, &mut temp, dir, plan.static_worlds.as_ref())?
             else { return Ok(None); };
-            let material = ba_blend::material::Material::from_value(raw);
-            if material.node_tree().is_some_and(|tree| tree.nodes.iter().any(|node| {
-                node.tex_coord().is_some() || node.idname == "ShaderNodeGroup"
-            })) {
-                // Generated coordinates can alter staged streams or depend on an object.
-                return Ok(None);
-            }
-            let graph = surface::material_graph_with_context(
-                blend, &material, &mut temp, dir, plan.static_worlds.as_ref(), true, &mut warnings,
-            ).with_context(|| format!("material {}", material.name))?;
-            if !warnings.is_empty() || !temp.assets.0.is_empty() || !isolated_surface(&graph) {
-                return Ok(None);
-            }
             if Some(&graph) != old {
                 edits.graphs.insert(id, graph);
             }
@@ -4819,7 +4866,7 @@ fn tree_has_object_tex_coord(tree: &ba_blend::material::NodeTree) -> bool {
     })
 }
 
-fn materials_frame_stable(blend: &Blend<'_>) -> bool {
+pub(crate) fn materials_frame_stable(blend: &Blend<'_>) -> bool {
     if blend.ids("VO").next().is_some() || image::has_movies(blend) {
         return false;
     }
@@ -4846,6 +4893,59 @@ fn materials_frame_stable(blend: &Blend<'_>) -> bool {
         }
     }
     true
+}
+
+/// Validate the new sample without constructing entities for unanimated IDs.
+pub(crate) fn validate_cold_animation(
+    blend: &Blend<'_>, animated: &HashSet<u64>,
+) -> bool {
+    if animated.is_empty() {
+        return true;
+    }
+    if blend.objects_with_any_pointer(["parent"]).any(|raw| animated.contains(&raw.ptr("parent"))) {
+        return false;
+    }
+    let input = eval_plan::ActionInputs::read(blend);
+    let (frame, subframe) = scene_frame(blend);
+    let mut ancestors = HashMap::new();
+    let mut warnings = Vec::new();
+    animated.iter().all(|&old| {
+        let Some(raw) = blend.get(old) else { return false; };
+        let Some(adt) = raw.follow("adt") else { return false; };
+        let Some(action) = input.actions.iter().find(|action| action.old == adt.ptr("action")) else { return false; };
+        // A transform action can leave all authored geometry unchanged.
+        // Unrecognized channels, NLA and linked actions need the regular sampler.
+        if adt.ptr("nla_tracks.first") != 0 || action.all_fcurves().any(|curve| {
+            !crate::dom::eval::is_transform_animation_path(&curve.rna_path)
+        }) {
+            return false;
+        }
+        let Some(mut object) = blend.object(old) else { return false; };
+        if !matches!(raw.int("type"), 0 | 1) || !object.modifiers.is_empty()
+            || !sample_statically_parented(blend, &mut object, frame as f32 + subframe, &mut ancestors,
+                &mut warnings, (input.actions.as_slice(), input.stacks.as_ref()))
+        {
+            return false;
+        }
+        let world = Mat4::from_cols_array_2d(&object.matrix_world);
+        let det = world.determinant();
+        world.is_finite() && det.is_finite() && det != 0.
+    })
+}
+
+pub(crate) fn cold_stack_independent(blend: &Blend<'_>, old: u64) -> bool {
+    blend.object(old).is_some_and(|object| {
+        object.modifiers.iter().all(|modifier| eval::evaluated_geometry_cache::independent(blend, modifier))
+    })
+}
+
+pub(crate) fn validate_cold_stack(blend: &Blend<'_>, old: u64, cache: &EvalCache) -> bool {
+    let Some(object) = blend.object(old).filter(|object| object.object_type == 1) else { return false; };
+    let Ok(source) = cache.authored_cage(blend, object.data) else { return false; };
+    let mut source = (*source).clone();
+    let slots: Vec<_> = object.material_slots.iter().map(|slot| u128::from(slot.material).to_le_bytes()).collect();
+    lower_isolated_stack(blend, &object, &mut source, &slots, &cache.1)
+        .is_some_and(|stack| stack.warnings.is_empty())
 }
 
 fn scene_pose(
