@@ -327,6 +327,32 @@ fn script_prelude_binds_every_private_bytecode_dependency() {
 }
 
 #[test]
+fn typed_iteration_preserves_iterator_overrides_and_dataview_coercion() {
+    let mut bench = Bench::new();
+    let value = bench.result(r#"
+        const bytes = new DataView(new ArrayBuffer(8));
+        const vector = new Float32Array([0.5,-0.25,1.25]);
+        function read(v) {
+            let sum=0;
+            for (const x of v) {
+                bytes.setFloat64(0,x,true);
+                sum += bytes.getFloat64(0,true);
+            }
+            return sum;
+        }
+        let sum=0;
+        for (let i=0;i<512;i++) sum += read(vector);
+        let calls=0;
+        vector[Symbol.iterator]=function*() {
+            yield {valueOf(){calls++;return 3.5;}};
+            yield -1.25;
+        };
+        return [sum, read(vector), calls];
+    "#);
+    assert_eq!(value, json!([768, 2.25, 1]));
+}
+
+#[test]
 fn hair_particle_rna_matches_original_frame_and_key_values() {
     let mut bench = Bench::new();
     bench.result(r#"
@@ -360,16 +386,21 @@ fn hair_particle_rna_matches_original_frame_and_key_values() {
         strand.foreach_get('co', coords);
         const times=new Float32Array(strand.length);
         strand.foreach_get('time', times);
+        const expected = key.co.toArray();
+        const iterated = [...key.co];
+        key.co.y = key.co.y + 1;
+        const retained = last.hair_keys[1].co;
         return [
             same(snapshot,positions),
-            same([...strand].map(k=>k.co.toArray()).flat(),coords),
+            same([...strand].map(k=>k===key ? expected : k.co.toArray()).flat(),coords),
             same(strand.map(k=>k.time),times),
             last===rows[2] && strand!==last.hair_keys && key===last.hair_keys[1],
             rows[0].hair_keys[0]!==strand[0] && rows[0].hair_keys[0].co.x!==strand[0].co.x,
             Array.isArray(rows) && Array.isArray(strand) && !Object.isFrozen(strand) && !Object.isFrozen(rows),
+            same(iterated,expected) && retained===key.co && retained.y===Math.fround(expected[1]+1),
         ];
     "#);
-    assert_eq!(bulk, json!([true, true, true, true, true, true]));
+    assert_eq!(bulk, json!([true, true, true, true, true, true, true]));
 }
 
 #[test]

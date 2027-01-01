@@ -277,6 +277,14 @@ fn view_at(vm: &mut Vm, b: &Bytes, at: f64, size: usize) -> Result<usize, Value>
     Ok(b.start + at as usize)
 }
 
+#[cfg(feature = "jit")]
+pub(crate) fn scalar_view_call(vm: &Vm, callee: Id) -> bool {
+    let Kind::Native { f, .. } = vm.heap[callee as usize].kind else { return false; };
+    (std::ptr::fn_addr_eq(f, view_get as NativeFn)
+        || std::ptr::fn_addr_eq(f, view_set as NativeFn))
+        && vm.native_data(callee).as_num() < 9.
+}
+
 fn view_get(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
     let (b, ty) = this_view(vm, &this, callee, &VIEW_GETS)?;
     let mut c = super::fuel::Conversions::default();

@@ -602,6 +602,9 @@ pub(super) unsafe extern "C" fn call_native(
     let slots = unsafe { std::slice::from_raw_parts(at, n + 1) };
     match slots[0].obj().map(|o| &vm.heap[o as usize].kind) {
         Some(Kind::Array(_) | Kind::Map(_) | Kind::Set(_)) => {}
+        Some(Kind::Bytes(b)) if b.elem == crate::builtins::bytes::Elem::DataView
+            && crate::builtins::typed::scalar_view_call(vm, id)
+            && slots[1..].iter().all(|s| s.is_num() || matches!(*s, Slot::TRUE | Slot::FALSE | Slot::UNDEF)) => {}
         // A string's method converts its arguments, which may call the program.
         None if slots[0].is_str() && slots.iter().all(|s| s.is_num() || s.is_str()) => {}
         _ => return RETRY,
@@ -632,9 +635,14 @@ pub(super) unsafe extern "C" fn open_array(vm: *mut Vm, v: u64) -> u64 {
     let Some(target) = Slot(v).obj() else {
         return RETRY;
     };
-    if !matches!(vm.heap[target as usize].kind, Kind::Array(_))
-        || !vm.array_walked(target)
-        || !room(vm)
+    if !room(vm) {
+        return RETRY;
+    }
+    let array = matches!(vm.heap[target as usize].kind, Kind::Array(_));
+    let bytes = matches!(vm.heap[target as usize].kind, Kind::Bytes(_));
+    if !(array && vm.array_walked(target)
+        || bytes && vm.walks(&Value::Obj(target))
+            && crate::builtins::bytes::has_builtin_values(vm, target))
     {
         return RETRY;
     }
@@ -653,6 +661,10 @@ pub(super) unsafe extern "C" fn step_array(vm: *mut Vm, it: u64, next: u64) -> u
     let Some(id) = Slot(it).obj() else {
         return RETRY;
     };
+    if matches!(vm.heap[id as usize].kind, Kind::ExoticIter { .. }) {
+        return crate::builtins::iterator::numeric_step(vm, id, Slot(next).get())
+            .map_or(RETRY, |v| v.map_or(STEP_DONE, |v| Slot::pack(v).0));
+    }
     let Kind::ArrayIter {
         target,
         pos,

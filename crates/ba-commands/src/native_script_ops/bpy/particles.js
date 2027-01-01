@@ -1,5 +1,42 @@
 /* The evaluated particle collection is a frame snapshot, not authored SDNA. */
 const __PARTICLE_FOREACH = new WeakMap();
+const __PARTICLE_EVALUATED_ARRAYS = new WeakMap();
+const __PARTICLE_EVALUATED_ITEMS = new WeakSet();
+const __PARTICLE_PACKED_EMITTERS = new WeakSet();
+let __particleEvaluatedTemplate;
+
+/* Packed snapshots already hold evaluated coordinates. Keep only the row
+   address until a caller asks for a vector or a less common RNA member. */
+function __particleOriginal(state) {
+  const {source, at, begin, end} = state;
+  return state.raw ??= __adEvalView(source.raw(at, begin, end), source.graph);
+}
+function __particleEvaluated(source, at, begin, end) {
+  __particleEvaluatedTemplate ??= __host.hi(null, function(key, computed, state) {
+    if (key === "__eval") return true;
+    if (key === "then" || key === "toJSON") return undefined;
+    const { source, at, begin, end } = state;
+    if (key === source.vector) {
+      return state.vector ??= __adEvalView(source.read(at), source.graph);
+    }
+    if (key === "hair_keys" && source.keys !== undefined) {
+      // The evaluated array is a fresh view; its snapshot key objects are shared.
+      const strand = state.strand ??= source.keys(begin, end);
+      const copy = strand.slice();
+      __particleForeach(copy, __PARTICLE_FOREACH.get(strand));
+      return copy;
+    }
+    return __particleOriginal(state)[key];
+  }, function(key, value) {
+    __particleOriginal(__host.itemState(this))[key] = value;
+  }, function(key) {
+    delete __particleOriginal(__host.itemState(this))[key];
+  });
+  const state = {source, at, begin, end, raw:undefined, strand:undefined, vector:undefined};
+  const item = __host.cloneTemplate(__particleEvaluatedTemplate, state, {});
+  __PARTICLE_EVALUATED_ITEMS.add(item);
+  return item;
+}
 function __particleForeach(rows, copy) {
   __PARTICLE_FOREACH.set(rows, copy);
   __method(rows, "foreach_get", copy);
@@ -56,7 +93,8 @@ function __particleMembers(p, type) {
     });
     __member(p, "particles", function () {
       const system = this;
-      const data = __host.particleFrame(this.__h, true, !!__adInGraph.active);
+      const graph = __adInGraph.active;
+      const data = __host.particleFrame(this.__h, true, !!graph);
       let active_uv;
       const makeHairKey = (co, local, time, weight) => {
         const hair = {
@@ -108,11 +146,13 @@ function __particleMembers(p, type) {
         const xyz = (words, at) => [finite(words[at]), finite(words[at + 1]), finite(words[at + 2])];
         const birth = finite(parents[0]), death = finite(parents[1]), lifetime = finite(parents[2]);
         const zero = [0, 0, 0], identity = [1, 0, 0, 0], prev_rotation = [0, 0, 0, 0];
-        const makeKeys = (first, end) => {
+        const readKey = k => makeHairKey(xyz(keys, k), xyz(keys, k + 3), finite(keys[k + 6]), finite(keys[k + 7]));
+        const keySource = {graph, vector:"co", raw:readKey, read:k=>__Vector(xyz(keys,k))};
+        const makeKeys = (first, end, evaluated = false) => {
           const rows = new Array(end - first);
           for (let i = first; i < end; ++i) {
             const k = 8 * i;
-            rows[i - first] = makeHairKey(xyz(keys, k), xyz(keys, k + 3), finite(keys[k + 6]), finite(keys[k + 7]));
+            rows[i - first] = evaluated ? __particleEvaluated(keySource,k) : readKey(k);
           }
           __particleForeach(rows, function (attr, buffer) {
             const spec = attr === "co" ? [0, 3] : attr === "co_local" ? [3, 3]
@@ -122,19 +162,25 @@ function __particleMembers(p, type) {
           });
           return Object.freeze(rows);
         };
+        const readParent = (at, begin, end) => {
+          const particle = {
+            alive_state: "DEAD", angular_velocity: zero, birth_time: birth, die_time: death,
+            ...(parents[at + 5] + 65536 * parents[at + 6] >= 0 ? {hair_keys: undefined} : {}),
+            is_exist: true, is_visible: !!parents[at + 4],
+            lifetime, location: xyz(parents, at), particle_keys: undefined, prev_angular_velocity: zero,
+            prev_location: zero, prev_rotation, prev_velocity: zero, rotation: identity,
+            size: finite(parents[at + 3]), velocity: zero,
+          };
+          return make(particle, (at - 3) / 7, () => makeKeys(begin, end));
+        };
+        const source = {graph, vector:"location", raw:readParent, read:at=>__Vector(xyz(parents,at)),
+          keys:(begin,end)=>makeKeys(begin,end,true)};
         const rows = [];
         let first = 0;
         for (let at = 3; at < parents.length; at += 7) {
           const n = parents[at + 5] + 65536 * parents[at + 6];
           const begin = first, end = begin + Math.max(n, 0);
-          const particle = {
-            alive_state: "DEAD", angular_velocity: zero, birth_time: birth, die_time: death,
-            ...(n >= 0 ? {hair_keys: undefined} : {}), is_exist: true, is_visible: !!parents[at + 4],
-            lifetime, location: xyz(parents, at), particle_keys: undefined, prev_angular_velocity: zero,
-            prev_location: zero, prev_rotation, prev_velocity: zero, rotation: identity,
-            size: finite(parents[at + 3]), velocity: zero,
-          };
-          rows.push(make(particle, rows.length, () => makeKeys(begin, end)));
+          rows.push(graph ? __particleEvaluated(source,at,begin,end) : readParent(at,begin,end));
           first = end;
         }
         __particleForeach(rows, function (attr, buffer) {
@@ -155,6 +201,10 @@ function __particleMembers(p, type) {
             default: return __collection_column(rows, attr, buffer, false);
           }
         });
+        if (graph) {
+          __PARTICLE_EVALUATED_ARRAYS.set(rows, graph);
+          return rows;
+        }
         return Object.freeze(rows);
       }
       if (!(data instanceof Float32Array)) return Object.freeze(data.particles.map((p, i) => make(p, i)));
@@ -163,8 +213,7 @@ function __particleMembers(p, type) {
       for (const name of ["every", "some", "findIndex", "reduce"]) {
         __method(view, name, function (...args) { return Array.from(this)[name](...args); });
       }
-      return __indexed_view(view, () => length, i => {
-        const at = i * 32;
+      const readEmitter = at => {
         const row = (offset, width) => data.subarray(at + offset, at + offset + width);
         return make({
           location: row(0, 3), velocity: row(3, 3), angular_velocity: row(6, 3), rotation: row(9, 4),
@@ -173,8 +222,13 @@ function __particleMembers(p, type) {
           birth_time: data[at + 26], die_time: data[at + 27], lifetime: data[at + 28], size: data[at + 29],
           alive_state: ["UNBORN", "ALIVE", "DYING", "DEAD"][data[at + 30]],
           is_exist: true, is_visible: !!data[at + 31],
-        }, i);
-      });
+        }, at / 32);
+      };
+      const source = {graph, vector:"location", raw:readEmitter, read:at=>__Vector(data.subarray(at,at+3))};
+      const indexed = __indexed_view(view, () => length, i =>
+        graph ? __particleEvaluated(source,i*32) : readEmitter(i*32));
+      if (graph) __PARTICLE_PACKED_EMITTERS.add(indexed);
+      return indexed;
     });
     // `particle` wins over `particle_no`, as in Blender.
     const onEmitter = (color, layer_key, name) => function (modifier, particle, particle_no, layer) {
