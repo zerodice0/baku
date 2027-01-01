@@ -191,10 +191,15 @@ impl NameEntries {
     }
 }
 
+#[derive(Clone)]
+enum NameType {
+    Probed { rna: bool, hit: Option<(u64, usize)> },
+    Indexed(ByName),
+}
+
 #[derive(Clone, Default)]
 struct NameInner {
-    names: HashMap<[u8; 2], ByName>,
-    looked_up: HashSet<[u8; 2]>,
+    names: HashMap<[u8; 2], NameType>,
     hints: CowMap<([u8; 2], String), usize>,
 }
 
@@ -218,16 +223,19 @@ fn code_pair(code: &str) -> Option<[u8; 2]> {
     })
 }
 
+fn exact_id_label(value: Value<'_>, rna: bool) -> &str {
+    if rna && value.ty() == "ID" { value.string("name") } else { value.id_name() }
+}
+
 impl NameIndex {
     pub fn reset(&self) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.names.clear();
-        inner.looked_up.clear();
         inner.hints.clear();
     }
 
-    fn ensure(inner: &mut NameInner, file: &Blend<'_>, key: [u8; 2]) {
-        inner.names.entry(key).or_insert_with(|| {
+    fn ensure<'b>(types: &'b mut HashMap<[u8; 2], NameType>, file: &Blend<'_>, key: [u8; 2]) -> &'b ByName {
+        let build = || {
             let code = [key[0], key[1], 0, 0];
             let mut base = HashMap::<Box<str>, NameEntries>::with_capacity(file.id_rows_count(code));
             let mut lib_field = None;
@@ -251,8 +259,14 @@ impl NameIndex {
                     }
                 }
             });
-            ByName { len: base.len(), base: Arc::new(base), changes: CowMap::default() }
-        });
+            NameType::Indexed(ByName { len: base.len(), base: Arc::new(base), changes: CowMap::default() })
+        };
+        let state = types.entry(key).or_insert_with(&build);
+        if matches!(state, NameType::Probed { .. }) {
+            *state = build();
+        }
+        let NameType::Indexed(names) = state else { unreachable!() };
+        names
     }
 
     fn local_used(names: &ByName, name: &str) -> bool {
@@ -266,11 +280,7 @@ impl NameIndex {
             return false;
         };
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        Self::ensure(&mut inner, file, key);
-        inner
-            .names
-            .get(&key)
-            .is_some_and(|names| Self::local_used(names, name))
+        Self::local_used(Self::ensure(&mut inner.names, file, key), name)
     }
 
     /// Return `name` if free for `code`, or the first free numeric suffix.
@@ -294,8 +304,8 @@ impl NameIndex {
     ) -> Option<String> {
         let key = code_pair(code)?;
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        Self::ensure(&mut inner, file, key);
-        let used = inner.names.get(&key).unwrap();
+        let NameInner { names, hints } = &mut *inner;
+        let used = Self::ensure(names, file, key);
         if exclude == Some(name) || !Self::local_used(used, name) {
             return Some(name.to_owned());
         }
@@ -304,7 +314,7 @@ impl NameIndex {
             .filter(|(_, s)| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit()))
             .map_or(name, |(s, _)| s);
         let hint_key = (key, stem.to_owned());
-        let mut start = inner.hints.get(&hint_key).copied().unwrap_or(1);
+        let mut start = hints.get(&hint_key).copied().unwrap_or(1);
         let candidate = |i| {
             let suffix = format!(".{i:03}");
             let end = stem.floor_char_boundary(max.saturating_sub(suffix.len()).min(stem.len()));
@@ -327,7 +337,7 @@ impl NameIndex {
             if !Self::local_used(used, &candidate) {
                 // A checkpoint may share this index until the ID is added.
                 // Keep the candidate itself available on a restored branch.
-                inner.hints.insert(hint_key, i);
+                hints.insert(hint_key, i);
                 return Some(candidate);
             }
             i += 1;
@@ -337,24 +347,32 @@ impl NameIndex {
 
     fn add(&mut self, key: [u8; 2], identity: &IdName<'_>, old: u64) {
         let inner = self.inner.get_mut().unwrap_or_else(|e| e.into_inner());
-        if let Some(names) = inner.names.get_mut(&key) {
-            for (name, entry) in identity.entries(old) {
-                names.add(name, entry);
+        match inner.names.get_mut(&key) {
+            Some(NameType::Indexed(names)) => {
+                for (name, entry) in identity.entries(old) {
+                    names.add(name, entry);
+                }
             }
+            Some(NameType::Probed { .. }) => { inner.names.remove(&key); }
+            None => {}
         }
     }
 
     fn remove(&mut self, key: [u8; 2], identity: &IdName<'_>, old: u64) {
         let inner = self.inner.get_mut().unwrap_or_else(|e| e.into_inner());
-        if let Some(names) = inner.names.get_mut(&key) {
-            for (name, _) in identity.entries(old) {
-                names.remove(name, old);
+        match inner.names.get_mut(&key) {
+            Some(NameType::Indexed(names)) => {
+                for (name, _) in identity.entries(old) {
+                    names.remove(name, old);
+                }
+                if identity.local && identity.name.rsplit_once('.').is_some_and(|(_, suffix)| {
+                    suffix.len() >= 3 && suffix.bytes().all(|b| b.is_ascii_digit())
+                }) {
+                    inner.hints.retain(|(code, _), _| *code != key);
+                }
             }
-            if identity.local && identity.name.rsplit_once('.').is_some_and(|(_, suffix)| {
-                suffix.len() >= 3 && suffix.bytes().all(|b| b.is_ascii_digit())
-            }) {
-                inner.hints.retain(|(code, _), _| *code != key);
-            }
+            Some(NameType::Probed { .. }) => { inner.names.remove(&key); }
+            None => {}
         }
     }
 }
@@ -3772,7 +3790,7 @@ impl<'a> Blend<'a> {
     /// Prepare the object name table alongside the active view layer on open.
     pub fn index_object_names(&self) {
         let mut names = self.names.inner.lock().unwrap_or_else(|e| e.into_inner());
-        NameIndex::ensure(&mut names, self, *b"OB");
+        NameIndex::ensure(&mut names.names, self, *b"OB");
     }
 
     /// Find an exact ID name, preferring a local ID to a linked one and
@@ -3789,28 +3807,40 @@ impl<'a> Blend<'a> {
     fn find_id_inner(&self, code: &str, name: &str, rna: bool) -> Option<Value<'_>> {
         let key = code_pair(code)?;
         let mut names = self.names.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if !names.names.contains_key(&key) && names.looked_up.insert(key) {
-            drop(names);
-            // One exact lookup need not allocate names for the entire ID type.
-            // Match the indexed path's local/placeholder preference and file order.
-            return self.id_rows([key[0], key[1], 0, 0]).filter_map(|value| {
-                let placeholder = value.ty() == "ID";
-                let label = if rna && placeholder { value.string("name") } else { value.id_name() };
-                if label != name {
-                    return None;
+        match names.names.get(&key) {
+            None => {
+                drop(names);
+                // One exact lookup need not allocate names for the entire ID type.
+                // Preserve local/placeholder preference and file order.
+                let best = self.id_rows([key[0], key[1], 0, 0]).filter_map(|value| {
+                    if exact_id_label(value, rna) != name {
+                        return None;
+                    }
+                    let linked = value.ty() != "ID" && value.ptr("id.lib") != 0;
+                    Some(((linked, value.raw_start()), value))
+                }).min_by_key(|(order, _)| *order).map(|(_, value)| value);
+                self.names.inner.lock().unwrap_or_else(|e| e.into_inner()).names.entry(key)
+                    .or_insert_with(|| NameType::Probed {
+                        rna, hit: best.map(|value| (value.old(), value.raw_start())),
+                    });
+                return best;
+            }
+            // Repeating the same lookup needs no full index either. Resolve the
+            // owner against this revision rather than keeping a borrowed payload.
+            Some(&NameType::Probed { rna: mode, hit: Some((old, start)) }) if mode == rna => {
+                if let Some(value) = self.get_id(old).filter(|value| value.raw_start() == start)
+                    && exact_id_label(value, rna) == name
+                {
+                    return Some(value);
                 }
-                let linked = !placeholder && value.ptr("id.lib") != 0;
-                Some(((linked, value.raw_start()), value))
-            }).min_by_key(|(order, _)| *order).map(|(_, value)| value);
+            }
+            _ => {}
         }
-        NameIndex::ensure(&mut names, self, key);
-        names.names.get(&key)?.get(name)?.as_slice().iter().filter_map(|entry| {
+        NameIndex::ensure(&mut names.names, self, key).get(name)?.as_slice().iter().filter_map(|entry| {
             let block = self.global_raw(entry.old)?;
             let value = Value::from_raw(self, block, 0)?;
-            let placeholder = value.ty() == "ID";
-            let label = if rna && placeholder { value.string("name") } else { value.id_name() };
-            let linked = !(entry.local || placeholder);
-            (label == name).then_some(((linked, block.start), value))
+            let linked = !(entry.local || value.ty() == "ID");
+            (exact_id_label(value, rna) == name).then_some(((linked, block.start), value))
         }).min_by_key(|(order, _)| *order).map(|(_, value)| value)
     }
     /// Resolve only a top-level ID, excluding similarly addressed DATA.
@@ -3988,8 +4018,7 @@ impl<'a> Blend<'a> {
     pub fn visit_named_ids(&self, code: &str, name: &str, mut visit: impl FnMut(Value<'_>, usize)) {
         let Some(key) = code_pair(code) else { return; };
         let mut names = self.names.inner.lock().unwrap_or_else(|e| e.into_inner());
-        NameIndex::ensure(&mut names, self, key);
-        if let Some(list) = names.names.get(&key).and_then(|map| map.get(name)) {
+        if let Some(list) = NameIndex::ensure(&mut names.names, self, key).get(name) {
             for entry in list.as_slice() {
                 if let Some(block) = self.global_raw(entry.old)
                     && let Some(value) = Value::from_raw(self, block, 0)

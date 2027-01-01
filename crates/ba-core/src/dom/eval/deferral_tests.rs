@@ -707,6 +707,26 @@ fn seeded_mixed_graph_matches_cold_evaluation() -> Result<()> {
 }
 
 #[test]
+fn cold_world_read_distinguishes_nested_members_and_unlinked_objects() -> Result<()> {
+    let mut e = NativeEngine::from_bytes(&ResetSpec { factory: true, ..Default::default() }.encode()?)?;
+    let cube = e.find(Kind::Object, "Cube")?;
+    let root = e.ptr(e.active_scene()?, "collection")?.unwrap();
+    let child = e.create(Kind::Collection, "Nested")?;
+    e.link_child(root, child)?;
+    let member = e.copy_id(cube)?;
+    e.set_vec(member, "location", &[9., 3., 0.])?;
+    e.link_object(child, member)?;
+    let loose = e.copy_id(member)?;
+    let e = NativeEngine::open_blend(e.document().clone_shared(), std::path::Path::new(""), None, None, true)?;
+    let member = e.handle(super::super::Key::id(member.old()))?;
+    let loose = e.handle(super::super::Key::id(loose.old()))?;
+    assert_eq!(&e.world_matrix_columns(member)?[12..15], &[9., 3., 0.]);
+    assert!(e.doc.lazy.transforms.get().is_none());
+    assert_eq!(&e.world_matrix_columns(loose)?[12..15], &[0.; 3]);
+    Ok(())
+}
+
+#[test]
 fn shader_and_structure_share_one_evaluation_without_a_world_read_lowering() -> Result<()> {
     use crate::blend_bridge::EVAL_COUNTS;
 

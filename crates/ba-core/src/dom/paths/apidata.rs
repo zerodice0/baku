@@ -808,9 +808,19 @@ impl NativeEngine {
         if visibility & 1 != 0 {
             return Ok(false);
         }
-        let view = crate::dom::view_data(Some(&self.doc.cache), layer.key, layer_value);
+        let cached = self.doc.cache.inner.lock().unwrap_or_else(|e| e.into_inner())
+            .views.get(&layer.key).cloned();
+        let enabled = |base: ba_blend::Value<'_>| graph_base_enabled(visibility, base.int("flag"));
+        // A visible head is already proof of membership. Cold reads of the
+        // first object do not need the complete index of view-layer bases.
+        if cached.is_none() && layer_value.follow("object_bases.first")
+            .is_some_and(|base| base.ptr("object") == object.old() && enabled(base))
+        {
+            return Ok(true);
+        }
+        let view = cached.unwrap_or_else(|| crate::dom::view_data(Some(&self.doc.cache), layer.key, layer_value));
         Ok(view.bases_for(object.old()).iter().any(|&base| {
-            layer_value.local_get(base).is_some_and(|base| graph_base_enabled(visibility, base.int("flag")))
+            layer_value.local_get(base).is_some_and(enabled)
         }))
     }
 

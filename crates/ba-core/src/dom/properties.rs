@@ -2107,10 +2107,13 @@ impl NativeEngine {
         }
         let scene = self.active_scene()?;
         let master = self.ptr(scene, "master_collection")?;
-        let master = master.map(|master| Ok::<_, ShimError>((master.key, self.value(master)?))).transpose()?;
+        let source = self.value(scene)?;
         Ok(crate::blend_bridge::standalone_world_matrix(self.document(), object.old(), || {
-            master.is_some_and(|(key, value)| {
-                !self.doc.collection_data(key, value).object_links(object.old()).is_empty()
+            crate::blend_bridge::scene_contains_object(source, |collection| {
+                let old = collection.old();
+                let key = master.filter(|master| master.old() == old)
+                    .map_or_else(|| Key::id(old), |master| master.key);
+                !self.doc.collection_data(key, collection).object_links(object.old()).is_empty()
             })
         }))
     }

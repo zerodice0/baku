@@ -2548,8 +2548,14 @@ fn collect_channel_patches(
         }
     } else {
         for code in ["SC", "OB", "CA", "LA", "MA", "WO", "NT"] {
-            for id in file.ids(code) {
-                process_id(code, id);
+            if code == "OB" {
+                for id in file.objects_with_any_pointer(["adt"]) {
+                    process_id(code, id);
+                }
+            } else {
+                for id in file.ids(code) {
+                    process_id(code, id);
+                }
             }
         }
     }

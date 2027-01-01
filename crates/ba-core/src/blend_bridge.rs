@@ -154,6 +154,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fs::File,
     io::Write,
+    ops::ControlFlow,
     path::Path,
     sync::Arc,
 };
@@ -930,8 +931,7 @@ fn world_transform(o: &Object) -> graph::Affine {
 
 /// The evaluated world matrix of an object that depends on nothing: no parent,
 /// constraint, animation or rigid body. An identity transform is the identity
-/// wherever the object is linked. A placed object counts only as a direct
-/// member of `scene`'s own collection, which no view layer can leave out.
+/// wherever the object is linked. A placed object must belong to the scene.
 pub(crate) fn standalone_world_matrix(
     blend: &Blend<'_>, object: u64, member: impl FnOnce() -> bool,
 ) -> Option<[f32; 16]> {
@@ -1015,6 +1015,17 @@ pub(crate) fn members(scene: ba_blend::Value<'_>) -> Option<HashSet<u64>> {
     (!out.contains(&0)).then_some(out)
 }
 
+/// A single positive membership proof suffices for a standalone matrix read.
+pub(crate) fn scene_contains_object(
+    scene: ba_blend::Value<'_>, mut contains: impl FnMut(ba_blend::Value<'_>) -> bool,
+) -> bool {
+    matches!(walk_scene_collections(scene, |collection| Some(if contains(collection) {
+        ControlFlow::Break(())
+    } else {
+        ControlFlow::Continue(())
+    })), Some(ControlFlow::Break(())))
+}
+
 /// Object bases of the render view layer in order, with that layer's address.
 fn render_base_order(source: Option<ba_blend::Value<'_>>) -> (Option<u64>, Vec<u64>) {
     let Some(scene) = source else { return (None, Vec::new()) };
@@ -1046,9 +1057,34 @@ fn finish_render_order(bytes: Vec<u8>) -> (Id, Vec<u8>) {
     (h[..16].try_into().unwrap(), bytes)
 }
 
-fn visit_scene_collections(scene: ba_blend::Value<'_>, mut object: impl FnMut(u64)) -> Option<HashSet<u64>> {
-    let mut pending = vec![scene.follow("master_collection")?];
-    let mut visited = HashSet::new();
+fn visit_scene_collections(
+    scene: ba_blend::Value<'_>, mut object: impl FnMut(u64),
+) -> Option<HashSet<u64>> {
+    walk_scene_collections(scene, |collection| {
+        for link in collection.list("gobject") {
+            let old = link.ptr("ob");
+            if old == 0 {
+                return None;
+            }
+            object(old);
+        }
+        Some(ControlFlow::Continue(()))
+    })?.continue_value()
+}
+
+fn walk_scene_collections(
+    scene: ba_blend::Value<'_>, mut visit: impl FnMut(ba_blend::Value<'_>) -> Option<ControlFlow<()>>,
+) -> Option<ControlFlow<(), HashSet<u64>>> {
+    let root = scene.follow("master_collection")?;
+    if root.ty() != "Collection" {
+        return None;
+    }
+    if visit(root)?.is_break() {
+        return Some(ControlFlow::Break(()));
+    }
+    let mut visited = HashSet::from([root.old()]);
+    let mut pending = root.list("children").map(|child| child.follow("collection"))
+        .collect::<Option<Vec<_>>>()?;
     while let Some(collection) = pending.pop() {
         if !visited.insert(collection.old()) {
             continue;
@@ -1057,18 +1093,14 @@ fn visit_scene_collections(scene: ba_blend::Value<'_>, mut object: impl FnMut(u6
             // A library placeholder is not an empty collection.
             return None;
         }
-        for link in collection.list("gobject") {
-            let old = link.ptr("ob");
-            if old == 0 {
-                return None;
-            }
-            object(old);
+        if visit(collection)?.is_break() {
+            return Some(ControlFlow::Break(()));
         }
         for child in collection.list("children") {
             pending.push(child.follow("collection")?);
         }
     }
-    Some(visited)
+    Some(ControlFlow::Continue(visited))
 }
 
 #[cfg(test)]
@@ -5510,16 +5542,6 @@ pub(crate) fn validate_frame_skin_geometry(
 ) -> bool {
     if ["LI", "VO", "VF", "SO", "CF", "MC", "PA"].iter().any(|code| blend.ids(code).next().is_some())
         || rigid::has_world(source_scene(blend))
-        || blend.ids("OB").any(|object| {
-            !matches!(object.int("type"), 0 | 1 | 10 | 11 | 25)
-                || object.ptr("constraints.first") != 0
-                || object.ptr("instance_collection") != 0
-                || object.int("transflag") as i16 & eval::nonmesh::collection_geometry::OB_DUPLI != 0
-                || object.ptr("particlesystem.first") != 0
-                || object.int("partype") & 15 != 0
-                || object.follow("pose").is_some_and(|pose|
-                    pose.list("chanbase").any(|channel| channel.ptr("constraints.first") != 0))
-        })
     {
         return false;
     }
@@ -5548,7 +5570,16 @@ pub(crate) fn validate_frame_skin_geometry(
         }
         skins.push((object.old(), vertices as usize));
     }
-    if skins.is_empty() || !cache.plain_render_cages_valid(blend) {
+    if skins.is_empty() || blend.ids("OB").any(|object| {
+        !matches!(object.int("type"), 0 | 1 | 10 | 11 | 25)
+            || object.ptr("constraints.first") != 0
+            || object.ptr("instance_collection") != 0
+            || object.int("transflag") as i16 & eval::nonmesh::collection_geometry::OB_DUPLI != 0
+            || object.ptr("particlesystem.first") != 0
+            || object.int("partype") & 15 != 0
+            || object.follow("pose").is_some_and(|pose|
+                pose.list("chanbase").any(|channel| channel.ptr("constraints.first") != 0))
+    }) || !cache.plain_render_cages_valid(blend) {
         return false;
     }
     let mut objects: Vec<_> = blend.objects().collect();
