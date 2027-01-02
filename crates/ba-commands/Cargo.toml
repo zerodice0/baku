@@ -103,6 +103,7 @@ getrandom = { workspace = true }
 libc = { workspace = true }
 libloading = "0.8"
 image = { workspace = true, features = ["webp", "tiff", "hdr", "tga"] }
+itoa = "1"
 jpeg-encoder = { version = "0.6", features = ["simd"] }
 bytemuck = { version = "1", features = ["extern_crate_alloc"] }
 tempfile = "3"

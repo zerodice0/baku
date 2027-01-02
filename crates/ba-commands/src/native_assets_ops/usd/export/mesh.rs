@@ -3,7 +3,7 @@
 use super::layer::Value;
 use super::{Out, State, names, skel};
 use crate::native_assets_ops::mesh_export::{FaceMap, triangulated, triangulated_faces};
-use ba_blend::mesh::{AttributeValues, CustomNormals, Mesh, MeshDomain};
+use ba_blend::mesh::{AttributeValues, CustomNormals, GenericAttribute, Mesh, MeshDomain};
 use ba_core::dom::{Handle, Kind, NativeEngine, Result as DomResult, ShimError};
 use serde_json::Value as Json;
 use std::borrow::Cow;
@@ -156,7 +156,25 @@ pub(super) fn write(
     {
         skip.extend(skel::bone_names(engine, armature, false)?);
     }
-    primvars(engine, state, &primitive, authored, authored_topology.then_some(split.as_ref()).flatten(), &skip, out, mesh_time, time)?;
+    let mut attributes = match authored {
+        Some(mesh) => engine.document().generic_attributes(mesh).map_err(invalid)?.0,
+        None => Vec::new(),
+    };
+    let mut velocities = Vec::new();
+    if authored.is_some_and(|mesh| mesh.positions.len() == primitive.positions.len()) {
+        attributes.retain_mut(|attribute| {
+            if attribute.name == "velocity"
+                && attribute.domain == MeshDomain::Point
+                && let AttributeValues::Vector(values) = &mut attribute.values
+            {
+                velocities.push(expand(std::mem::take(values), attribute.single, primitive.positions.len()));
+                false
+            } else {
+                true
+            }
+        });
+    }
+    primvars(engine, state, &primitive, authored.map(|mesh| (mesh, attributes)), authored_topology.then_some(split.as_ref()).flatten(), &skip, out, mesh_time, time)?;
     materials(engine, state, object, &primitive, out, mesh_time)?;
     if let Some(armature) = mesh_state.skin {
         skel::influences(engine, state, object, armature, &mesh, out, None)?;
@@ -177,7 +195,7 @@ pub(super) fn write(
         shapes.samples.push((time, shape_values(engine, state, object)?));
         mesh_state.shapes = Some(shapes);
     }
-    geometry(state, &primitive, mesh_state.scheme, authored, engine, out, mesh_time)?;
+    geometry(state, &primitive, mesh_state.scheme, velocities, out, mesh_time)?;
     drop(mesh);
     let (indices, points) = std::sync::Arc::try_unwrap(primitive).map_or_else(
         |mesh| (mesh.corner_verts.to_vec(), mesh.positions.to_vec()),
@@ -300,8 +318,7 @@ fn geometry(
     state: &mut State,
     mesh: &Mesh,
     scheme: Option<Subdivision>,
-    authored: Option<&Mesh>,
-    engine: &NativeEngine,
+    velocities: Vec<Vec<[f32; 3]>>,
     out: &mut Out,
     time: Option<f64>,
 ) -> DomResult<()> {
@@ -340,22 +357,8 @@ fn geometry(
         out.attr(None, "cornerIndices", "int[]", Value::Ints(Cow::Owned(corners)), time);
         out.attr(None, "cornerSharpnesses", "float[]", Value::Floats(Cow::Owned(sharp)), time);
     }
-    if let Some(authored) = authored.filter(|a| a.positions.len() == mesh.positions.len()) {
-        let (attributes, _) = engine.document().generic_attributes(authored).map_err(invalid)?;
-        for attribute in attributes {
-            if attribute.name == "velocity"
-                && attribute.domain == MeshDomain::Point
-                && let AttributeValues::Vector(velocity) = attribute.values
-            {
-                let count = mesh.positions.len();
-                let velocity = if attribute.single {
-                    vec![velocity.first().copied().unwrap_or_default(); count]
-                } else {
-                    velocity
-                };
-                out.attr(None, "velocities", "vector3f[]", Value::Float3s(Cow::Owned(velocity)), time);
-            }
-        }
+    for velocity in velocities {
+        out.attr(None, "velocities", "vector3f[]", Value::Float3s(Cow::Owned(velocity)), time);
     }
     match scheme {
         None => {
@@ -454,7 +457,7 @@ fn primvars(
     engine: &NativeEngine,
     state: &mut State,
     mesh: &Mesh,
-    authored: Option<&Mesh>,
+    authored: Option<(&Mesh, Vec<GenericAttribute>)>,
     split: Option<&FaceMap>,
     bones: &HashSet<String>,
     out: &mut Out,
@@ -529,10 +532,9 @@ fn primvars(
             put(out, name, "float[]", Value::Floats(Cow::Owned(column)), "vertex");
         }
     }
-    let Some(authored) = authored else {
+    let Some((authored, attributes)) = authored else {
         return Ok(());
     };
-    let (attributes, _) = engine.document().generic_attributes(authored).map_err(invalid)?;
     let same = split.is_some() || std::ptr::eq(authored, mesh) || (authored.positions.len() == mesh.positions.len()
         && authored.corner_verts == mesh.corner_verts
         && authored.face_offsets == mesh.face_offsets);
