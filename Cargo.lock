@@ -502,7 +502,6 @@ dependencies = [
  "glam 0.30.10",
  "gltf",
  "image",
- "itoa",
  "jpeg-encoder",
  "libc",
  "libloading 0.8.9",
