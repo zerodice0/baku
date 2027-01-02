@@ -3151,6 +3151,9 @@ impl<'a> Blend<'a> {
     }
 
     fn base_unique_data_live(&self, old: u64) -> Option<&Block> {
+        if old > self.layout.max_old {
+            return None;
+        }
         let i = self.layout.unique_data().get(old)?;
         let b = self.layout.blocks.get(i)?;
         if let Some(ov) = self.overlay.as_deref().filter(|ov| ov.structural)
@@ -4836,6 +4839,8 @@ fn overlay_data_addresses_are_scoped_and_checkpoints_keep_their_payloads() {
     let object = blend.ids("OB").next().unwrap().old();
     let scene = blend.ids("SC").next().unwrap().old();
     let address = u64::MAX;
+    assert!(blend.get(address).is_none());
+    assert!(blend.layout.unique_data.get().is_none());
     let added = [(object, 1), (scene, 2)].into_iter().map(|(owner, byte)| AddedBlockSpec {
         owner: Some(owner),
         code: *b"DATA",
