@@ -50,57 +50,70 @@ fn constraint_channel(path: &str) -> Option<(String, ConstraintChannel)> {
     }
 }
 
+#[derive(Clone, Copy)]
+pub struct ObjectTransformChannels {
+    base: Transform,
+    delta: Transform,
+    parent_inverse: Option<Mat4>,
+}
+
+impl ObjectTransformChannels {
+    pub fn read(raw: Value<'_>, o: &Object) -> Self {
+        let [w, x, y, z] = o.quat;
+        let base = Transform {
+            location: o.loc.into(),
+            rotation_mode: o.rotmode,
+            rotation_euler: o.rot.into(),
+            rotation_quaternion: Quat::from_xyzw(x, y, z, w),
+            axis: raw.floats::<3>("rotAxis").into(),
+            angle: raw.float("rotAngle"),
+            scale: o.scale.into(),
+        };
+        let [w, x, y, z] = raw.floats("dquat");
+        let delta = Transform {
+            location: raw.floats::<3>("dloc").into(),
+            scale: if raw.field("dscale").is_some() { raw.floats::<3>("dscale").into() } else { Vec3::ONE },
+            rotation_mode: base.rotation_mode,
+            rotation_euler: raw.floats::<3>("drot").into(),
+            rotation_quaternion: Quat::from_xyzw(x, y, z, w),
+            axis: raw.floats::<3>("drotAxis").into(),
+            angle: raw.float("drotAngle"),
+        };
+        let inv = raw.floats("parentinv");
+        let parent_inverse = (o.parent.is_some() && inv != [0.; 16])
+            .then(|| Mat4::from_cols_array(&inv));
+        Self { base, delta, parent_inverse }
+    }
+
+    pub fn matrix(self, values: Option<&action::Values>) -> Option<(Mat4, bool)> {
+        let Self { base: mut t, mut delta, parent_inverse } = self;
+        let mut changed = false;
+        if let Some(values) = values {
+            for ((name, index), &v) in values {
+                if let Some(name) = name.strip_prefix("delta_") {
+                    changed |= binding::apply_transform(&mut delta, name, *index, v).ok()?;
+                } else {
+                    changed |= binding::apply_transform(&mut t, name, *index, v).ok()?;
+                }
+            }
+        }
+        t.location += delta.location;
+        t.scale *= delta.scale;
+        delta.location = Vec3::ZERO;
+        delta.scale = Vec3::ONE;
+        let m = t.matrix().ok()?;
+        let local = Mat4 { w_axis: m.w_axis, ..delta.matrix().ok()? * m };
+        let out = parent_inverse.map_or(local, |inverse| inverse * local);
+        Some((out, changed))
+    }
+}
+
 pub(super) fn local_matrix(
     raw: Value<'_>,
     o: &Object,
     values: Option<&action::Values>,
 ) -> Option<(Mat4, bool)> {
-    let [w, x, y, z] = o.quat;
-    let mut t = Transform {
-        location: o.loc.into(),
-        rotation_mode: o.rotmode,
-        rotation_euler: o.rot.into(),
-        rotation_quaternion: Quat::from_xyzw(x, y, z, w),
-        axis: raw.floats::<3>("rotAxis").into(),
-        angle: raw.float("rotAngle"),
-        scale: o.scale.into(),
-    };
-    let [w, x, y, z] = raw.floats("dquat");
-    let mut delta = Transform {
-        location: raw.floats::<3>("dloc").into(),
-        scale: if raw.field("dscale").is_some() {raw.floats::<3>("dscale").into()}else{Vec3::ONE},
-        rotation_mode: t.rotation_mode,
-        rotation_euler: raw.floats::<3>("drot").into(),
-        rotation_quaternion: Quat::from_xyzw(x, y, z, w),
-        axis: raw.floats::<3>("drotAxis").into(),
-        angle: raw.float("drotAngle"),
-    };
-    let mut changed = false;
-    if let Some(values) = values {
-        for ((name, index), &v) in values {
-            if let Some(name)=name.strip_prefix("delta_") {
-                changed |= binding::apply_transform(&mut delta,name,*index,v).ok()?;
-            } else {
-                changed |= binding::apply_transform(&mut t,name,*index,v).ok()?;
-            }
-        }
-    }
-    t.location += delta.location;
-    t.scale *= delta.scale;
-    delta.location=Vec3::ZERO;
-    delta.scale=Vec3::ONE;
-    let m = t.matrix().ok()?;
-    let local = Mat4 {
-        w_axis: m.w_axis,
-        ..delta.matrix().ok()? * m
-    };
-    let inv = raw.floats("parentinv");
-    let out = if o.parent.is_some() && inv != [0.; 16] {
-        Mat4::from_cols_array(&inv) * local
-    } else {
-        local
-    };
-    Some((out, changed))
+    ObjectTransformChannels::read(raw, o).matrix(values)
 }
 
 /// A sampled object-local transform, including the parent inverse if present.

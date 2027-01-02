@@ -6,8 +6,12 @@ use super::document::{CameraData, ShapeData};
 use super::math::{degrees, dvec};
 use super::mesh::MeshStore;
 use super::scene::{ARMATURE, Tag, Wrappers, instances};
-use ba_core::dom::{Handle, Kind, NativeEngine, Result, ShimError};
-use std::collections::HashMap;
+use ba_anim::action::{Values, evaluate_action};
+use ba_blend::rig::Action;
+use ba_core::blend_bridge::ObjectTransformChannels;
+use ba_core::dom::{Checkpoint, Handle, Kind, NativeEngine, Result, ShimError};
+use glam::Mat4;
+use std::collections::{HashMap, HashSet};
 
 /// FBX ticks per second.
 pub(super) const KTIME: f64 = 46_186_158_000.0;
@@ -124,6 +128,171 @@ pub(super) struct Inputs<'a> {
     pub fps: f64,
 }
 
+#[derive(Clone, Copy)]
+struct SampleFrame {
+    current: f64,
+    whole: i32,
+    sub: f32,
+}
+
+fn sample_count(start: f64, end: f64, step: f64) -> Result<usize> {
+    if !start.is_finite() || !end.is_finite() || start < -1_048_574.0 || end > 1_048_574.0 {
+        return Err(ShimError::range("animation frame range outside scene limits"));
+    }
+    // `np.arange(start, nextafter(end, inf), step)`.
+    Ok(((end.next_up() - start) / step).ceil().max(0.0) as usize)
+}
+
+impl SampleFrame {
+    fn at(start: f64, step: f64, index: usize) -> Self {
+        let current = start + index as f64 * step;
+        let mut whole = current.trunc();
+        let mut sub = (current - whole) as f32;
+        if sub < 0.0 {
+            whole -= 1.0;
+            sub += 1.0;
+        }
+        Self { current, whole: whole as i32, sub: sub.min(1.0) }
+    }
+}
+
+struct FastObject {
+    object: usize,
+    parent: Option<usize>,
+    channels: ObjectTransformChannels,
+}
+
+impl FastObject {
+    fn new(engine: &NativeEngine, wrappers: &mut Wrappers, owner: &Animated) -> Result<Option<Self>> {
+        let object = wrappers.list[owner.wrapper].object;
+        if wrappers.list[owner.wrapper].parented_to_armature
+            || wrappers.ty(owner.wrapper) == Some(ARMATURE)
+            || wrappers.exported.iter().any(|&w| {
+                matches!(wrappers.list[w].tag, Tag::Dupli { instancer } if instancer == owner.wrapper)
+            })
+        {
+            return Ok(None);
+        }
+        let raw = engine.value(owner.handle)?;
+        let adt = engine.value(owner.adt)?;
+        if adt.ptr("nla_tracks.first") != 0 || adt.ptr("drivers.first") != 0 {
+            return Ok(None);
+        }
+        let mut current = Some(owner.handle);
+        let mut seen = HashSet::new();
+        while let Some(handle) = current {
+            let raw = engine.value(handle)?;
+            if !seen.insert(handle) || !wrappers.enabled.contains(&handle.old())
+                || raw.ptr("id.lib") != 0 || raw.ptr("constraints.first") != 0
+                || raw.ptr("rigidbody_object") != 0
+                || handle != owner.handle && (raw.int("type") == 2
+                    || raw.follow("adt").is_some_and(|adt| adt.ptr("drivers.first") != 0))
+            {
+                return Ok(None);
+            }
+            current = engine.ptr(handle, "parent")?;
+            if current.is_some() && raw.int("partype") & 15 != 0 {
+                return Ok(None);
+            }
+        }
+        let Some(data) = raw.file().object(raw.old()) else { return Ok(None) };
+        let parent = wrappers.objects[object].parent
+            .map(|p| wrappers.object(engine, p)).transpose()?;
+        Ok(Some(Self { object, parent, channels: ObjectTransformChannels::read(raw, &data) }))
+    }
+}
+
+struct ActionSamples {
+    frames: Vec<SampleFrame>,
+    values: Vec<Values>,
+}
+
+impl ActionSamples {
+    fn new(action: &Action, slot: i32, start: f64, end: f64, step: f64) -> Option<Self> {
+        let mut curves = action.slot_fcurves(slot).peekable();
+        if curves.peek().is_none() || curves.any(|curve| {
+            !matches!(curve.path(), "location" | "rotation_euler" | "scale")
+                || !(0..3).contains(&curve.array_index) || !curve.modifiers.is_empty()
+        }) {
+            return None;
+        }
+        let count = sample_count(start, end, step).ok()?;
+        let mut frames = Vec::new();
+        let mut values = Vec::new();
+        frames.try_reserve_exact(count).ok()?;
+        values.try_reserve_exact(count).ok()?;
+        let base = Values::new();
+        for index in 0..count {
+            let frame = SampleFrame::at(start, step, index);
+            values.push(evaluate_action(action, slot, frame.whole as f32 + frame.sub, &base).ok()?);
+            frames.push(frame);
+        }
+        Some(Self { frames, values })
+    }
+}
+
+type ParentWorlds = HashMap<(usize, i32, u32), Mat4>;
+
+struct SampledWorlds {
+    object: usize,
+    parent: Option<usize>,
+    matrices: Vec<(Mat4, Mat4)>,
+}
+
+impl SampledWorlds {
+    fn new(
+        object: &FastObject,
+        samples: &ActionSamples,
+        engine: &mut NativeEngine,
+        wrappers: &Wrappers,
+        original: &Checkpoint,
+        parents: &mut ParentWorlds,
+    ) -> Result<Option<Self>> {
+        let mut matrices = Vec::new();
+        matrices.try_reserve_exact(samples.frames.len())
+            .map_err(|_| ShimError::range("too many animation samples"))?;
+        let mut moved = false;
+        let result = (|| {
+            for (frame, values) in samples.frames.iter().zip(&samples.values) {
+                let Some((local, true)) = object.channels.matrix(Some(values)) else { return Ok(None) };
+                let parent = if let Some(p) = object.parent {
+                    let key = (p, frame.whole, frame.sub.to_bits());
+                    if let Some(&matrix) = parents.get(&key) {
+                        matrix
+                    } else {
+                        moved = true;
+                        engine.frame_set_subframe(frame.whole, frame.sub)?;
+                        let matrix = Mat4::from_cols_array(&engine.object_world_matrix(wrappers.objects[p].handle)?);
+                        parents.insert(key, matrix);
+                        matrix
+                    }
+                } else {
+                    Mat4::IDENTITY
+                };
+                let world = if object.parent.is_some() { parent * local } else { local };
+                if !world.is_finite() || world.determinant() == 0.0 {
+                    return Ok(None);
+                }
+                let world = Mat4::from_cols_array(&world.to_cols_array().map(|v| if v == 0.0 { 0.0 } else { v }));
+                matrices.push((world, parent));
+            }
+            Ok(Some(Self { object: object.object, parent: object.parent, matrices }))
+        })();
+        if moved {
+            engine.restore(original)?;
+        }
+        result
+    }
+
+    fn cache(&self, wrappers: &mut Wrappers, index: usize) {
+        let (world, parent) = self.matrices[index];
+        wrappers.cache_world(self.object, world);
+        if let Some(p) = self.parent {
+            wrappers.cache_world(p, parent);
+        }
+    }
+}
+
 /// `fbx_animations_do`: one stack sampled over `[start, end]`.
 #[allow(clippy::too_many_arguments)]
 fn bake(
@@ -136,14 +305,13 @@ fn bake(
     start_zero: bool,
     objects: Option<usize>,
     force_keep: bool,
+    sampled: Option<&SampledWorlds>,
     activate: &dyn Fn(&mut NativeEngine) -> Result<()>,
     warnings: &mut Vec<String>,
 ) -> Result<Option<Take>> {
     let settings = inputs.settings;
     let step = settings.bake_step;
-    if !start.is_finite() || !end.is_finite() || start < -1_048_574.0 || end > 1_048_574.0 {
-        return Err(ShimError::range("animation frame range outside scene limits"));
-    }
+    let count = sample_count(start, end, step)?;
     let force_startend = settings.bake_force_startend;
     let list: Vec<usize> = match objects {
         Some(w) => {
@@ -225,21 +393,19 @@ fn bake(
 
     // The initial values above are the document's state before the take's
     // action or strip plays, as Blender reads them before evaluating it.
-    activate(engine)?;
-    // `np.arange(start, nextafter(end, inf), step)`.
-    let count = ((end.next_up() - start) / step).ceil().max(0.0) as usize;
+    if sampled.is_none() {
+        activate(engine)?;
+    }
     let mut times = Vec::new();
     times.try_reserve_exact(count).map_err(|_| ShimError::range("too many animation samples"))?;
     for index in 0..count {
-        let current = start + index as f64 * step;
-        let mut whole = current.trunc();
-        let mut sub = (current - whole) as f32;
-        if sub < 0.0 {
-            whole -= 1.0;
-            sub += 1.0;
-        }
-        engine.frame_set_subframe(whole as i32, sub.min(1.0))?;
+        let frame = SampleFrame::at(start, step, index);
         wrappers.clear_frame();
+        if let Some(sampled) = sampled {
+            sampled.cache(wrappers, index);
+        } else {
+            engine.frame_set_subframe(frame.whole, frame.sub)?;
+        }
         if has_duplis {
             let found = instances(engine, warnings)?;
             for &w in &list {
@@ -281,7 +447,7 @@ fn bake(
             channels[at].values[0].push(lens);
             channels[at + 1].values[0].push(focus * (1000.0 * settings.global_scale));
         }
-        let time = if start_zero { current - start } else { current };
+        let time = if start_zero { frame.current - start } else { frame.current };
         times.push((time / inputs.fps * KTIME) as i64);
     }
 
@@ -371,17 +537,21 @@ fn animated_objects(engine: &NativeEngine, wrappers: &Wrappers) -> Result<Vec<An
 }
 
 /// The first channel bag slot of `action` whose curves all resolve on `owner`.
-fn action_slot(engine: &NativeEngine, owner: Handle, action: &ba_blend::rig::Action) -> Option<i32> {
-    let resolves = |curve: &ba_blend::rig::FCurve| {
-        if curve.array_index > 0 {
-            engine.operator_path_get(owner, &format!("{}[{}]", curve.path(), curve.array_index)).is_ok()
-        } else {
-            engine.operator_path_get(owner, curve.path()).is_ok()
-        }
+fn action_slot<'a>(
+    engine: &NativeEngine, owner: Handle, action: &'a Action, paths: &mut HashMap<(&'a str, i32), bool>,
+) -> Option<i32> {
+    let mut resolves = |curve: &'a ba_blend::rig::FCurve| {
+        *paths.entry((curve.path(), curve.array_index)).or_insert_with(|| {
+            if curve.array_index > 0 {
+                engine.operator_path_get(owner, &format!("{}[{}]", curve.path(), curve.array_index)).is_ok()
+            } else {
+                engine.operator_path_get(owner, curve.path()).is_ok()
+            }
+        })
     };
     action
         .channelbags()
-        .find(|bag| !bag.fcurves.is_empty() && bag.fcurves.iter().all(resolves))
+        .find(|bag| !bag.fcurves.is_empty() && bag.fcurves.iter().all(&mut resolves))
         .map(|bag| bag.slot_handle)
 }
 
@@ -450,6 +620,7 @@ pub(super) fn collect(
                         true,
                         None,
                         true,
+                        None,
                         &|engine| engine.set_json(strip.handle, "mute", false.into()),
                         warnings,
                     )?;
@@ -468,20 +639,39 @@ pub(super) fn collect(
                 }
             }
             actions.sort_by(|a, b| a.0.cmp(&b.0));
-            for owner in animated_objects(engine, wrappers)? {
-                if owner.tweak {
-                    continue;
-                }
+            let sample_locally = inputs.shapes.is_empty() && inputs.cameras.is_empty()
+                && !settings.bake_space_transform && engine.can_sample_authored_frames();
+            let owners = animated_objects(engine, wrappers)?;
+            let mut owners = owners.into_iter().filter(|owner| !owner.tweak).map(|owner| {
                 let name = engine.value(owner.handle)?.id_name().to_owned();
                 let active = engine.bound_action(owner.handle)?;
-                for (action_name, handle, action) in &actions {
-                    let slot = match active {
+                let fast = if sample_locally { FastObject::new(engine, wrappers, &owner)? } else { None };
+                Ok((owner, name, active, fast, HashMap::new(), Vec::new()))
+            }).collect::<Result<Vec<_>>>()?;
+            // Parent transforms are evaluated with their original actions.
+            // Reuse them across both child objects and actions.
+            let mut parent_worlds = ParentWorlds::new();
+            // Sample slots once per action, retaining take order by object.
+            for (action_name, handle, action) in &actions {
+                let [start, end] = action_range(engine, *handle, action)?;
+                let mut samples = HashMap::new();
+                for (owner, name, active, fast, paths, object_takes) in &mut owners {
+                    let slot = match *active {
                         Some((current, slot)) if current == *handle => (slot != 0).then_some(slot),
-                        _ => action_slot(engine, owner.handle, action),
+                        _ => action_slot(engine, owner.handle, action, paths),
                     };
                     let Some(slot) = slot else { continue };
-                    let [start, end] = action_range(engine, *handle, action)?;
                     let label = format!("{name}|{action_name}");
+                    let sampled = if let Some(fast) = fast {
+                        match samples.entry(slot).or_insert_with(|| {
+                            ActionSamples::new(action, slot, start, end, settings.bake_step)
+                        }) {
+                            Some(samples) => SampledWorlds::new(fast, samples, engine, wrappers, &original, &mut parent_worlds)?,
+                            None => None,
+                        }
+                    } else {
+                        None
+                    };
                     let take = bake(
                         engine,
                         wrappers,
@@ -492,18 +682,22 @@ pub(super) fn collect(
                         true,
                         Some(owner.wrapper),
                         true,
+                        sampled.as_ref(),
                         &|engine| engine.bind_action(owner.handle, Some((*handle, slot))),
                         warnings,
                     )?;
-                    takes.extend(take);
-                    engine.restore(&original)?;
+                    object_takes.extend(take);
+                    if sampled.is_none() {
+                        engine.restore(&original)?;
+                    }
                     wrappers.clear_frame();
                 }
             }
+            takes.extend(owners.into_iter().flat_map(|(_, _, _, _, _, takes)| takes));
         }
         if !settings.bake_nla && !settings.bake_all_actions {
             let [start, end] = scene_range;
-            takes.extend(bake(engine, wrappers, inputs, None, start, end, false, None, false, &|_| Ok(()), warnings)?);
+            takes.extend(bake(engine, wrappers, inputs, None, start, end, false, None, false, None, &|_| Ok(()), warnings)?);
         }
         Ok(takes)
     })();

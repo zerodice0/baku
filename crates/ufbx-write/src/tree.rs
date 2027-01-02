@@ -3,7 +3,7 @@
 //! ufbx-write's scene model.
 
 use rayon::prelude::*;
-use std::io::Write;
+use std::io::{self, Seek, SeekFrom, Write};
 
 const HEAD_MAGIC: &[u8] = b"Kaydara FBX Binary  \x00\x1a\x00";
 /// Blender writes one fixed timestamp and file id, which the FBX CRC depends on.
@@ -147,45 +147,84 @@ fn deflate(data: &[u8]) -> std::io::Result<Vec<u8>> {
     encoder.finish()
 }
 
-fn emit(out: &mut Vec<u8>, elem: &Elem, is_last: bool) -> std::io::Result<()> {
-    let too_large = || std::io::Error::new(std::io::ErrorKind::InvalidData, "an FBX 7.4 file holds at most 4 GiB");
-    let start = out.len();
-    out.extend_from_slice(&[0; 12]);
-    out.push(elem.id.len() as u8);
-    out.extend_from_slice(elem.id.as_bytes());
-    let props_start = out.len();
-    for prop in &elem.props {
-        match prop {
-            Prop::Raw(data) => out.extend_from_slice(data),
+const SENTINEL: [u8; 13] = [0; 13];
+
+fn too_large() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, "an FBX 7.4 file holds at most 4 GiB")
+}
+
+impl Prop {
+    fn encoded_len(&self) -> usize {
+        match self {
+            Prop::Raw(data) => data.len(),
+            Prop::Array { data, .. } => 13 + data.len(),
+        }
+    }
+
+    fn write(&self, out: &mut impl Write) -> io::Result<()> {
+        match self {
+            Prop::Raw(data) => out.write_all(data),
             Prop::Array { kind, len, data, deflated } => {
-                out.push(*kind);
-                out.extend_from_slice(&len.to_le_bytes());
-                out.extend_from_slice(&u32::from(*deflated).to_le_bytes());
-                out.extend_from_slice(&u32::try_from(data.len()).map_err(|_| too_large())?.to_le_bytes());
-                out.extend_from_slice(data);
+                let mut header = [0; 13];
+                header[0] = *kind;
+                header[1..5].copy_from_slice(&len.to_le_bytes());
+                header[5..9].copy_from_slice(&u32::from(*deflated).to_le_bytes());
+                header[9..13].copy_from_slice(&u32::try_from(data.len()).map_err(|_| too_large())?.to_le_bytes());
+                out.write_all(&header)?;
+                out.write_all(data)
             }
         }
     }
-    let props_length = out.len() - props_start;
-    if let Some(last) = elem.children.len().checked_sub(1) {
-        for (index, child) in elem.children.iter().enumerate() {
-            emit(out, child, index == last)?;
-        }
-        out.extend_from_slice(&[0; 13]);
-    } else if (elem.props.is_empty() && !is_last) || matches!(elem.id, "AnimationStack" | "AnimationLayer") {
-        out.extend_from_slice(&[0; 13]);
-    }
-    let end = u32::try_from(out.len()).map_err(|_| too_large())?;
-    out[start..start + 4].copy_from_slice(&end.to_le_bytes());
-    out[start + 4..start + 8].copy_from_slice(&(elem.props.len() as u32).to_le_bytes());
-    out[start + 8..start + 12].copy_from_slice(&(props_length as u32).to_le_bytes());
-    Ok(())
 }
 
-/// Serialize the top-level records as a binary FBX file of `version` below 7500.
-pub fn write(mut roots: Vec<Elem>, version: u32) -> std::io::Result<Vec<u8>> {
+impl Elem {
+    fn sentinel(&self, is_last: bool) -> bool {
+        !self.children.is_empty() || self.props.is_empty() && !is_last
+            || matches!(self.id, "AnimationStack" | "AnimationLayer")
+    }
+
+    fn encoded_len(&self, is_last: bool) -> usize {
+        let mut len = 13 + self.id.len() + self.props.iter().map(Prop::encoded_len).sum::<usize>();
+        let last = self.children.len().saturating_sub(1);
+        for (index, child) in self.children.iter().enumerate() {
+            len += child.encoded_len(index == last);
+        }
+        len + usize::from(self.sentinel(is_last)) * SENTINEL.len()
+    }
+
+    fn write(&self, out: &mut impl Write, cursor: &mut u64, is_last: bool) -> io::Result<()> {
+        let end = *cursor + self.encoded_len(is_last) as u64;
+        let props_len: usize = self.props.iter().map(Prop::encoded_len).sum();
+        header(out, self.id, end, self.props.len(), props_len)?;
+        *cursor += (13 + self.id.len() + props_len) as u64;
+        for prop in &self.props {
+            prop.write(out)?;
+        }
+        let last = self.children.len().saturating_sub(1);
+        for (index, child) in self.children.iter().enumerate() {
+            child.write(out, cursor, index == last)?;
+        }
+        if self.sentinel(is_last) {
+            out.write_all(&SENTINEL)?;
+            *cursor += SENTINEL.len() as u64;
+        }
+        Ok(())
+    }
+}
+
+fn header(out: &mut impl Write, id: &str, end: u64, count: usize, len: usize) -> io::Result<()> {
+    let mut header = [0; 13];
+    header[..4].copy_from_slice(&u32::try_from(end).map_err(|_| too_large())?.to_le_bytes());
+    header[4..8].copy_from_slice(&u32::try_from(count).map_err(|_| too_large())?.to_le_bytes());
+    header[8..12].copy_from_slice(&u32::try_from(len).map_err(|_| too_large())?.to_le_bytes());
+    header[12] = id.len() as u8;
+    out.write_all(&header)?;
+    out.write_all(id.as_bytes())
+}
+
+fn compress(nodes: &mut [Elem]) -> io::Result<()> {
     let mut arrays = Vec::new();
-    for root in &mut roots {
+    for root in nodes {
         root.collect_arrays(&mut arrays);
     }
     arrays.into_par_iter().try_for_each(|prop| {
@@ -194,24 +233,80 @@ pub fn write(mut roots: Vec<Elem>, version: u32) -> std::io::Result<Vec<u8>> {
             *deflated = true;
         }
         Ok::<_, std::io::Error>(())
-    })?;
-    let mut out = Vec::new();
-    out.extend_from_slice(HEAD_MAGIC);
-    out.extend_from_slice(&version.to_le_bytes());
-    let last = roots.len().saturating_sub(1);
-    for (index, root) in roots.iter().enumerate() {
-        emit(&mut out, root, index == last)?;
+    })
+}
+
+/// Serializes root records without retaining the entire FBX tree in memory.
+pub struct Encoder<W> {
+    out: W,
+    cursor: u64,
+    version: u32,
+}
+
+impl<W: Write + Seek> Encoder<W> {
+    pub fn new(mut out: W, version: u32) -> io::Result<Self> {
+        out.write_all(HEAD_MAGIC)?;
+        out.write_all(&version.to_le_bytes())?;
+        Ok(Self { out, cursor: (HEAD_MAGIC.len() + 4) as u64, version })
     }
-    out.extend_from_slice(&[0; 13]);
-    out.extend_from_slice(&FOOT_ID);
-    out.extend_from_slice(&[0; 4]);
-    let pad = match (16 - out.len() % 16) % 16 {
-        0 => 16,
-        pad => pad,
-    };
-    out.resize(out.len() + pad, 0);
-    out.extend_from_slice(&version.to_le_bytes());
-    out.resize(out.len() + 120, 0);
-    out.extend_from_slice(&FOOT_MAGIC);
-    Ok(out)
+
+    pub fn roots(&mut self, mut nodes: Vec<Elem>, last: bool) -> io::Result<()> {
+        compress(&mut nodes)?;
+        let len = nodes.len();
+        for (index, node) in nodes.into_iter().enumerate() {
+            node.write(&mut self.out, &mut self.cursor, last && index + 1 == len)?;
+        }
+        Ok(())
+    }
+
+    pub fn group(&mut self, id: &str, build: impl FnOnce(&mut Group<'_, W>) -> io::Result<()>) -> io::Result<()> {
+        let start = self.cursor;
+        header(&mut self.out, id, 0, 0, 0)?;
+        self.cursor += (13 + id.len()) as u64;
+        let mut group = Group { encoder: self, last: None };
+        build(&mut group)?;
+        if let Some(node) = group.last.take() {
+            node.write(&mut self.out, &mut self.cursor, true)?;
+        }
+        self.out.write_all(&SENTINEL)?;
+        self.cursor += SENTINEL.len() as u64;
+        self.out.seek(SeekFrom::Start(start))?;
+        self.out.write_all(&u32::try_from(self.cursor).map_err(|_| too_large())?.to_le_bytes())?;
+        self.out.seek(SeekFrom::Start(self.cursor))?;
+        Ok(())
+    }
+
+    pub fn finish(mut self) -> io::Result<W> {
+        self.out.write_all(&SENTINEL)?;
+        self.out.write_all(&FOOT_ID)?;
+        self.out.write_all(&[0; 4])?;
+        let tail = (self.cursor % 16) as usize + 13 + FOOT_ID.len() + 4;
+        let pad = 16 - tail % 16;
+        self.out.write_all(&[0; 16][..pad])?;
+        self.out.write_all(&self.version.to_le_bytes())?;
+        self.out.write_all(&[0; 120])?;
+        self.out.write_all(&FOOT_MAGIC)?;
+        self.out.flush()?;
+        Ok(self.out)
+    }
+}
+
+pub struct Group<'a, W> {
+    encoder: &'a mut Encoder<W>,
+    last: Option<Elem>,
+}
+
+impl<W: Write> Group<'_, W> {
+    pub fn append(&mut self, mut nodes: Vec<Elem>) -> io::Result<()> {
+        if nodes.is_empty() {
+            return Ok(());
+        }
+        compress(&mut nodes)?;
+        let last = nodes.pop();
+        for node in self.last.take().into_iter().chain(nodes) {
+            node.write(&mut self.encoder.out, &mut self.encoder.cursor, false)?;
+        }
+        self.last = last;
+        Ok(())
+    }
 }

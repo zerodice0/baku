@@ -10,7 +10,7 @@ mod mesh;
 mod props;
 mod scene;
 
-use crate::native_assets_ops::files::{FileHost, Output, normalized};
+use crate::native_assets_ops::files::{FileHost, Output, Payload, normalized, stage_beside};
 use ba_core::dom::{Handle, Kind, NativeEngine, ShimError};
 use ba_protocol::{CommandError, ErrorCode};
 use document::{Media, PathMode, SceneInfo, clean_name};
@@ -649,9 +649,12 @@ fn save_single(
         copies: Vec::new(),
         embedded: HashSet::new(),
     };
-    let data = document::write(engine, settings, info, context, &mut media, &mut target.warnings)?;
+    let staged = stage_beside(&path)?;
+    let file = std::fs::File::create(&staged).map_err(|e| super::failed(format!("Could not write FBX '{}': {e}", path.display())))?;
+    let out = std::io::BufWriter::with_capacity(1 << 20, file);
+    document::write(engine, settings, info, context, &mut media, &mut target.warnings, out)?;
     let copies = std::mem::take(&mut media.copies);
-    let mut outputs = vec![Output::bytes(path, data)];
+    let mut outputs = vec![Output { path, data: Payload::Staged(staged) }];
     if !settings.embed_textures {
         for (source, destination) in copies {
             if normalized(&source) == normalized(&destination) {

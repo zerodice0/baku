@@ -291,7 +291,7 @@ fn archive_pool() -> &'static Mutex<ArchivePool> {
 pub(in crate::blend_bridge) fn mapped_ogawa(path: &Path) -> anyhow::Result<Arc<MappedBytes>> {
     if let Ok((bytes, _)) = open_alembic_cached(path) { return Ok(bytes); }
     let info = external_metadata(path)?;
-    anyhow::ensure!(info.is_file() && info.len() <= ba_alembic::MAX_FILE_BYTES, "invalid Alembic layer file size");
+    anyhow::ensure!(info.is_file(), "Alembic layer is not a regular file");
     MappedBytes::open(path, info.len()).map(Arc::new).ok_or_else(|| anyhow::anyhow!("could not map Alembic layer"))
 }
 

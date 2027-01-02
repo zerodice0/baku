@@ -2,26 +2,24 @@ use crate::{Error, Result};
 use std::{collections::HashMap, sync::Mutex};
 
 pub(crate) const DATA: u64 = 1 << 63;
-const MAX_ENTRIES: usize = 1 << 20;
-const MAX_NAME: usize = 4096;
-const MAX_METADATA: usize = 1 << 20;
-pub const MAX_FILE_BYTES: u64 = 512 << 20;
 
 pub fn read_file(path: &std::path::Path) -> Result<Vec<u8>> {
     use std::io::Read;
-    let file = std::fs::File::open(path)?;
+    let mut file = std::fs::File::open(path)?;
     let info = file.metadata()?;
-    if !info.is_file() || info.len() > MAX_FILE_BYTES {
-        return Err(Error::Invalid(
-            "archive is not a regular file within the size limit",
-        ));
+    if !info.is_file() {
+        return Err(Error::Invalid("archive is not a regular file"));
     }
-    let mut bytes = Vec::with_capacity(info.len() as usize);
-    file.take(MAX_FILE_BYTES + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > MAX_FILE_BYTES {
-        return Err(Error::Invalid("archive exceeds the size limit"));
-    }
+    let len = usize::try_from(info.len()).map_err(|_| Error::Invalid("archive length overflow"))?;
+    let mut bytes = reserve(len)?;
+    file.read_to_end(&mut bytes)?;
     Ok(bytes)
+}
+
+fn reserve<T>(len: usize) -> Result<Vec<T>> {
+    let mut out = Vec::new();
+    out.try_reserve_exact(len).map_err(|_| Error::Invalid("archive allocation failed"))?;
+    Ok(out)
 }
 
 #[derive(Clone, Copy)]
@@ -43,10 +41,7 @@ impl<'a> Cursor<'a> {
     fn f64(&mut self) -> Result<f64> {
         Ok(f64::from_le_bytes(self.bytes(8)?.try_into().unwrap()))
     }
-    fn text(&mut self, n: usize, limit: usize) -> Result<&'a str> {
-        if n > limit {
-            return Err(Error::Invalid("text exceeds the length limit"));
-        }
+    fn text(&mut self, n: usize) -> Result<&'a str> {
         std::str::from_utf8(self.bytes(n)?).map_err(|_| Error::Invalid("text is not UTF-8"))
     }
 }
@@ -120,6 +115,13 @@ pub struct Object<'a> {
     composite: Option<usize>,
 }
 
+impl Object<'_> {
+    /// Identity of this object's on-disk group, for detecting ancestry cycles.
+    pub fn group_id(self) -> Option<usize> {
+        (!self.group.0.is_empty()).then(|| self.group.0.as_ptr() as usize)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PropertyKind {
     Compound,
@@ -162,10 +164,8 @@ impl<'a> Archive<'a> {
                 "HDF5 Alembic archives; re-export as Ogawa",
             ));
         }
-        if !bytes.starts_with(b"Ogawa\xff\0\x01") || bytes.len() as u64 > MAX_FILE_BYTES {
-            return Err(Error::Invalid(
-                "expected a frozen little-endian Ogawa v1 archive within the size limit",
-            ));
+        if !bytes.starts_with(b"Ogawa\xff\0\x01") {
+            return Err(Error::Invalid("expected a frozen little-endian Ogawa v1 archive"));
         }
         let mut a = Self {
             bytes,
@@ -191,25 +191,21 @@ impl<'a> Archive<'a> {
                 return Err(Error::Invalid("metadata table exceeds the entry limit"));
             }
             let size = table.uint(1)?;
-            a.metadata.push(table.text(size, 255)?);
+            a.metadata.push(table.text(size)?);
         }
         let mut table = Cursor(a.data(root.get(4)?)?);
         while !table.0.is_empty() {
-            if a.times.len() >= MAX_ENTRIES {
-                return Err(Error::Invalid("too many time samplings"));
-            }
             let max = table.uint(4)?;
             let cycle = table.f64()?;
             let count = table.uint(4)?;
             if !cycle.is_finite()
                 || cycle <= 0.
                 || count == 0
-                || count > MAX_ENTRIES
                 || (cycle >= 1e300 && max > count)
             {
                 return Err(Error::Invalid("invalid time sampling"));
             }
-            let times = table.bytes(count * 8)?;
+            let times = table.bytes(count.checked_mul(8).ok_or(Error::Invalid("time sampling length overflow"))?)?;
             let mut previous = f64::NEG_INFINITY;
             let mut first = 0.;
             for (i, pair) in times.chunks_exact(8).enumerate() {
@@ -225,6 +221,7 @@ impl<'a> Archive<'a> {
             if previous - first >= cycle {
                 return Err(Error::Invalid("sample times exceed their cycle"));
             }
+            a.times.try_reserve(1).map_err(|_| Error::Invalid("archive allocation failed"))?;
             a.times.push(TimeSampling { cycle, times, max });
         }
         if a.times.is_empty() {
@@ -274,7 +271,7 @@ impl<'a> Archive<'a> {
         for group in layers {
             let Some(mut property) = group.last().copied() else { continue; };
             if group.len() > 1 {
-                if slots.len() >= MAX_ENTRIES { return Err(Error::Invalid("too many layered archive properties")); }
+                slots.try_reserve(1).map_err(|_| Error::Invalid("archive allocation failed"))?;
                 property.composite = Some(slots.len());
                 slots.push(group);
             }
@@ -294,10 +291,10 @@ impl<'a> Archive<'a> {
         let lengths = data.len().checked_sub(32).ok_or(Error::Invalid("missing object hashes"))?;
         if n - 2 > lengths / 5 { return Err(Error::Invalid("object group count exceeds header data")); }
         let mut c = Cursor(&data[..lengths]);
-        let mut out = Vec::with_capacity(n - 2);
+        let mut out = reserve(n - 2)?;
         for i in 1..n - 1 {
             let len = c.uint(4)?;
-            let name = c.text(len, MAX_NAME)?;
+            let name = c.text(len)?;
             let index = c.uint(1)?;
             let metadata = self.read_metadata(&mut c, index, 4)?;
             out.push(Object { group: self.group(object.group.get(i)?)?, name, metadata, composite: None });
@@ -322,9 +319,6 @@ impl<'a> Archive<'a> {
         );
         let n = usize::try_from(u64::from_le_bytes(c.bytes(8)?.try_into().unwrap()))
             .map_err(|_| Error::Invalid("block length overflow"))?;
-        if stride == 8 && n > MAX_ENTRIES {
-            return Err(Error::Invalid("too many group entries"));
-        }
         c.bytes(
             n.checked_mul(stride)
                 .ok_or(Error::Invalid("block length overflow"))?,
@@ -345,7 +339,7 @@ impl<'a> Archive<'a> {
     fn read_metadata(&self, c: &mut Cursor<'a>, index: usize, width: usize) -> Result<&'a str> {
         if index == 255 {
             let n = c.uint(width)?;
-            c.text(n, MAX_METADATA)
+            c.text(n)
         } else {
             self.metadata
                 .get(index)
@@ -363,12 +357,7 @@ impl<'a> Archive<'a> {
     }
     pub fn object(&self, path: &str) -> Result<Object<'a>> {
         let mut object = self.top();
-        let mut count = 0;
         for part in path.split('/').filter(|s| !s.is_empty()) {
-            count += 1;
-            if count > 128 {
-                return Err(Error::Invalid("object hierarchy too deep"));
-            }
             object = self
                 .children(object)?
                 .into_iter()
@@ -397,7 +386,7 @@ impl<'a> Archive<'a> {
         let mut out = Vec::with_capacity(groups.len());
         for children in groups {
             let Some((_, mut strongest)) = children.last().copied() else { continue; };
-            if slots.len() >= MAX_ENTRIES { return Err(Error::Invalid("too many layered archive objects")); }
+            slots.try_reserve(1).map_err(|_| Error::Invalid("archive allocation failed"))?;
             if metadata(strongest.metadata, "schema").is_none() {
                 strongest.metadata = children.iter().rev().map(|(_, object)| object.metadata)
                     .find(|text| metadata(text, "schema").is_some()).unwrap_or(strongest.metadata);
@@ -449,7 +438,7 @@ impl<'a> Archive<'a> {
         if n - 1 > c.0.len() / 5 {
             return Err(Error::Invalid("property group count exceeds header data"));
         }
-        let mut out = Vec::with_capacity(n - 1);
+        let mut out = reserve(n - 1)?;
         for i in 0..n - 1 {
             let info = c.uint(4)?;
             let width = [1, 2, 4]
@@ -487,8 +476,8 @@ impl<'a> Archive<'a> {
                     1
                 } else {
                     last.checked_sub(first)
+                        .and_then(|count| count.checked_add(2))
                         .ok_or(Error::Invalid("invalid repeated samples"))?
-                        + 2
                 };
                 if (samples != 0 && last >= samples)
                     || (last > 0 && ts.cycle >= 1e300 && samples > ts.times.len() / 8)
@@ -503,7 +492,7 @@ impl<'a> Archive<'a> {
                 }
             }
             let length = c.uint(width)?;
-            let name = c.text(length, MAX_NAME)?;
+            let name = c.text(length)?;
             let metadata = self.read_metadata(&mut c, (info >> 20) & 255, width)?;
             out.push(Property {
                 group: child,
@@ -568,13 +557,12 @@ impl<'a> Archive<'a> {
         if !p.is_animated() {
             return Ok(Vec::new());
         }
-        if p.samples > MAX_ENTRIES {
-            return Err(Error::Invalid("too many animation samples"));
-        }
         let time = &self.source_archive(p.source).times[p.sampling];
-        (0..p.samples)
-            .map(|i| time.time(i))
-            .collect()
+        let mut out = reserve(p.samples)?;
+        for i in 0..p.samples {
+            out.push(time.time(i)?);
+        }
+        Ok(out)
     }
     pub fn time_range(&self) -> Option<(f64, f64)> {
         self.times
@@ -613,7 +601,7 @@ impl<'a> Archive<'a> {
             }
         } else {
             let dims = archive.data(p.group.get(i * 2 + 1)?)?;
-            if !dims.len().is_multiple_of(8) || dims.len() > 32 * 8 {
+            if !dims.len().is_multiple_of(8) {
                 return Err(Error::Invalid("invalid dimensions"));
             }
             if p.pod < 12 {

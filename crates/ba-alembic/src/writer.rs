@@ -638,6 +638,37 @@ impl<W: Write + Seek> Encoder<W> {
     }
 }
 
+#[test]
+fn expanded_indexed_parameter_can_exceed_64_mib() -> Result<()> {
+    let Encoder { writer: mut w } = Encoder::new(Cursor::new(Vec::new()), true)?;
+    let rows = (64 << 20) / (4 * 64) + 1;
+    let row = [1.25; 64];
+    let values = Property::a(".vals", "", 10, 64, 0, vec![f32s(row)]);
+    let indices = Property::a(".indices", "", 5, 1, 0, vec![vec![0; rows * 4]]);
+    let attribute = Property::group("Wide", "geoScope=vtx", vec![values, indices]);
+    let (top, _) = w.object(vec![attribute], Vec::new())?;
+    let version = w.raw(&[0; 4])?;
+    let mut times = Vec::new();
+    times.extend_from_slice(&1_u32.to_le_bytes());
+    times.extend_from_slice(&1.0_f64.to_le_bytes());
+    times.extend_from_slice(&1_u32.to_le_bytes());
+    times.extend_from_slice(&0.0_f64.to_le_bytes());
+    let times = w.raw(&times)?;
+    let metadata = std::mem::take(&mut w.meta);
+    let metadata = w.raw(&metadata)?;
+    let root = w.group(&[version, DATA, top, DATA, times, metadata])?;
+    let mut bytes = w.out.into_inner();
+    bytes[8..16].copy_from_slice(&root.to_le_bytes());
+    let archive = crate::Archive::parse(&bytes)?;
+    let prop = archive.properties(archive.top())?[0];
+    let Values::Floats(samples) = archive.attribute(prop, 0.)?.values else {
+        panic!("expected floats");
+    };
+    assert_eq!(samples.len(), rows * row.len());
+    assert!(samples.chunks_exact(row.len()).all(|values| values == row));
+    Ok(())
+}
+
 pub fn encode(
     mut nodes: Vec<ExportNode>,
     xforms: Sampling,

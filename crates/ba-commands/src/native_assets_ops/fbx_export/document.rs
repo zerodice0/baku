@@ -1014,7 +1014,7 @@ impl Exporter<'_, '_> {
         }
     }
 
-    fn connections(&mut self, takes: &[Take]) -> Result<Elem> {
+    fn connections(&mut self) -> Result<Elem> {
         let data = self.data;
         let store = self.store;
         let mut out = Elem::new("Connections");
@@ -1118,6 +1118,17 @@ impl Exporter<'_, '_> {
                 link("OO", id, self.uuids.get(&data.textures[texture].key), None);
             }
         }
+        Ok(out)
+    }
+
+    fn animation_connections(&mut self, out: &mut Elem, takes: &[Take]) {
+        let mut link = |kind: &str, source: i64, destination: i64, property: Option<&str>| {
+            let record = out.child_str("C", kind);
+            record.add_i64(source).add_i64(destination);
+            if let Some(property) = property {
+                record.add_str(property);
+            }
+        };
         for take in takes {
             let stack = self.uuids.get(&take.key);
             let layer = self.uuids.get(&take.layer);
@@ -1136,12 +1147,9 @@ impl Exporter<'_, '_> {
                 }
             }
         }
-        Ok(out)
     }
 
-    fn takes(&self, takes: &[Take]) -> Elem {
-        let mut out = Elem::new("Takes");
-        out.child_str("Current", "");
+    fn take_elements(&self, out: &mut Elem, takes: &[Take]) {
         for take in takes {
             let start = (take.start / self.render.fps * KTIME) as i64;
             let end = (take.end / self.render.fps * KTIME) as i64;
@@ -1150,11 +1158,10 @@ impl Exporter<'_, '_> {
             record.child_i64("LocalTime", start).add_i64(end);
             record.child_i64("ReferenceTime", start).add_i64(end);
         }
-        out
     }
 }
 
-/// `save_single` after the settings: the file's bytes.
+/// `save_single` after the settings: serialize the records in file order.
 pub(super) fn write(
     engine: &mut NativeEngine,
     settings: &Settings,
@@ -1162,7 +1169,8 @@ pub(super) fn write(
     context: &[Handle],
     media: &mut Media<'_>,
     warnings: &mut Vec<String>,
-) -> Result<Vec<u8>> {
+    out: impl std::io::Write + std::io::Seek,
+) -> Result<()> {
     let extract = ba_core::dom::file_phase("fbx.extract");
     let built = gather(engine, settings, scene, context, warnings)?;
     drop(extract);
@@ -1198,11 +1206,39 @@ pub(super) fn write(
     };
     let mut roots = exporter.header()?;
     roots.push(definitions);
+    let encode = |e: std::io::Error| ShimError::value(e.to_string());
+    let mut writer = ufbx_write::tree::Encoder::new(out, 7400).map_err(encode)?;
+    writer.roots(roots, false).map_err(encode)?;
+    // Keep a batch large enough to compress in parallel without retaining
+    // every animation record and its duplicated properties in memory.
+    let batches = takes.chunks(1024);
     let mut objects = exporter.objects()?;
-    exporter.animation_elements(&mut objects, &takes);
-    roots.push(objects);
-    roots.push(exporter.connections(&takes)?);
-    roots.push(exporter.takes(&takes));
+    writer.group("Objects", |group| {
+        group.append(std::mem::take(&mut objects.children))?;
+        for batch in batches.clone() {
+            exporter.animation_elements(&mut objects, batch);
+            group.append(std::mem::take(&mut objects.children))?;
+        }
+        Ok(())
+    }).map_err(encode)?;
+    let mut connections = exporter.connections()?;
+    writer.group("Connections", |group| {
+        group.append(std::mem::take(&mut connections.children))?;
+        for batch in batches.clone() {
+            exporter.animation_connections(&mut connections, batch);
+            group.append(std::mem::take(&mut connections.children))?;
+        }
+        Ok(())
+    }).map_err(encode)?;
+    writer.group("Takes", |group| {
+        let mut records = Elem::new("");
+        records.child_str("Current", "");
+        for batch in batches {
+            exporter.take_elements(&mut records, batch);
+            group.append(std::mem::take(&mut records.children))?;
+        }
+        group.append(records.children)
+    }).map_err(encode)?;
     warnings.append(&mut exporter.warnings);
-    ufbx_write::tree::write(roots, 7400).map_err(|e| ShimError::value(e.to_string()))
+    writer.finish().map(|_| ()).map_err(encode)
 }

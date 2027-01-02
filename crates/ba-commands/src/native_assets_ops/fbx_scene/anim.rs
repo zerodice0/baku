@@ -3,7 +3,7 @@
 use super::{Import, dmat, euler_xyz, id_of, inverse, name_or, trs};
 use ba_core::dom::{Handle, Kind, Result as DomResult, ShimError};
 use glam::{DMat4, Quat};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 
 /// `(data path, array index, group, interpolation, [frame, value])`.
 type Curve = (String, i32, String, u8, Vec<[f32; 2]>);
@@ -147,30 +147,22 @@ fn transform_curves(
     } else {
         DMat4::IDENTITY
     };
-    // Times as ordered bits: they are finite and `-0.0` is folded into zero.
-    let order = |time: f64| {
-        let bits = (time + 0.).to_bits() as i64;
-        bits ^ (((bits >> 63) as u64) >> 1) as i64
-    };
-    let mut times = BTreeSet::new();
-    let mut at = HashMap::new();
+    let mut times = Vec::new();
     for prop in [animated.position, animated.rotation, animated.scale].into_iter().flatten() {
         for curve in prop.anim_value.curves.iter().flatten() {
             linearize(curve);
-            for key in curve.keyframes.iter() {
-                times.insert(order(key.time));
-                at.insert(order(key.time), key.time);
-            }
+            times.extend(curve.keyframes.iter().map(|key| key.time + 0.));
         }
     }
+    times.sort_unstable_by(f64::total_cmp);
+    times.dedup();
     let channels = if bone { 4 } else { 3 };
-    let mut columns: Vec<Vec<[f32; 2]>> = vec![Vec::with_capacity(times.len()); 6 + channels];
+    let mut columns: Vec<Vec<[f32; 2]>> = (0..6 + channels).map(|_| Vec::with_capacity(times.len())).collect();
     let mut previous: Option<Quat> = None;
-    for &step in &times {
+    for (step, time) in times.into_iter().enumerate() {
         if step & 63 == 0 {
             import.check_budget()?;
         }
-        let time = at[&step];
         let frame = (time * fps + import.options.anim_offset) as f32;
         let transform = ufbx::evaluate_transform(anim, node, time);
         let mut matrix = dmat(&ufbx::transform_to_matrix(&transform));
@@ -188,18 +180,19 @@ fn transform_curves(
             import.object_bake_basis(node, matrix, node.node_depth <= 1)
         };
         let (location, mut rotation, scale) = trs(matrix);
-        let turned: Vec<f32> = if bone {
+        let turned = if bone {
             // Adjacent antipodal quaternions would take the long way round.
             if previous.is_some_and(|p| rotation.dot(p) < 0.) {
                 rotation = -rotation;
             }
             previous = Some(rotation);
-            vec![rotation.w, rotation.x, rotation.y, rotation.z]
+            [rotation.w, rotation.x, rotation.y, rotation.z]
         } else {
-            euler_xyz(rotation).to_vec()
+            let [x, y, z] = euler_xyz(rotation);
+            [x, y, z, 0.]
         };
         for (column, value) in columns.iter_mut()
-            .zip(location.to_array().into_iter().chain(turned).chain(scale.to_array()))
+            .zip(location.to_array().into_iter().chain(turned[..channels].iter().copied()).chain(scale.to_array()))
         {
             column.push([frame, value]);
         }
@@ -226,9 +219,8 @@ fn write(import: &mut Import, bag: Handle, curves: &[Curve]) -> DomResult<()> {
     if curves.is_empty() {
         return Ok(());
     }
-    for curve in import.engine.action_channelbag_fcurves_bake(bag, curves)? {
-        import.engine.fcurve_update(curve)?;
-    }
+    // Input keys are sorted and the bake initializes their handles.
+    import.engine.action_channelbag_fcurves_bake(bag, curves)?;
     Ok(())
 }
 
