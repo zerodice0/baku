@@ -3266,6 +3266,14 @@ fn apply_row(
     let physical = if plan.single { 0 } else { index };
     let at = stride.checked_mul(physical).and_then(|n| n.checked_add(offset))
         .ok_or_else(|| ShimError::range("mesh row offset overflow"))?;
+    let plain_counts = if !plan.single && attr.is_some_and(|attr| attr.kind == Some(MeshEditKind::Positions))
+        && row.as_chunks::<4>().0.iter().all(|&word| crate::blend_bridge::safe_local_position(f32::from_le_bytes(word)))
+        && engine.document().local_block_meta(mesh_old, old).is_some_and(|block| block.sdna == 0)
+    {
+        engine.document().get_id(mesh_old).and_then(|mesh| engine.doc.eval_cache.cached_plain_cage_counts(mesh))
+    } else {
+        None
+    };
     engine.edit(|e| {
         let key = Key::data(mesh_old, old);
         let block = e.file.local_block_meta(mesh_old, old)
@@ -3284,7 +3292,11 @@ fn apply_row(
             clear_array_sharing(e, mesh_old, attr.data_ptr)?;
         }
         Ok(())
-    })
+    })?;
+    if let Some(counts) = plain_counts && let Some(mesh) = engine.document().get_id(mesh_old) {
+        engine.doc.eval_cache.preserve_plain_cage_counts(mesh, counts);
+    }
+    Ok(())
 }
 
 fn dvert_cleanup_and_layer(mesh: Value<'_>, verts: usize) -> Result<(Vec<u64>, Option<LayerInfo>)> {
