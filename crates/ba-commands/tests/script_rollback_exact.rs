@@ -292,22 +292,23 @@ fn obj_script_import_preserves_diagnostics_and_rolls_back_on_operator_error() {
 }
 
 #[test]
-fn obj_import_does_not_defer_unrelated_scene_edits() {
+fn obj_import_commits_edits_on_either_side_of_the_operator() {
     shared_engine(|eng| {
         let dir = tempfile::tempdir().unwrap();
         let obj = dir.path().join("triangle.obj");
-        std::fs::write(&obj, "o Triangle\nv 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n").unwrap();
+        std::fs::write(&obj, "o Triangle\nv 0 0 0\nv 1 0 0\nv 0 1 0\nvn 0.6 0.8 0\nf 1//1 2//1 3//1\n").unwrap();
         let mut s = Session::new(eng, "script-mixed-import", BaConfig::default());
         let import = "bpy.ops.wm.obj_import({filepath: params.obj});";
-        let edit = "C.scene.render.resolution_x = 320;";
+        s.ok("script.run", json!({"code": import, "params": {"obj": obj}}));
+        assert!(s.eng.has_deferred_eval(), "pure import validates its custom normals without lowering");
+        let edit = "C.scene.render.resolution_x = 733;";
         for code in [format!("{edit}{import}"), format!("{import}{edit}")] {
             s.ok("session.reset", json!({}));
+            s.ok("script.run", json!({"code": code, "params": {"obj": obj}}));
             let result = s.ok("script.run", json!({
-                "code": format!("{code} return C.scene.render.resolution_x;"),
-                "params": {"obj": obj},
+                "code": "return [C.scene.render.resolution_x, D.objects.get('Triangle').data.polygons.length];"
             }));
-            assert_eq!(result["result"], 320);
-            assert!(!s.eng.has_deferred_eval(), "mixed edits use ordinary validation");
+            assert_eq!(result["result"], json!([733, 1]), "{code}");
         }
     });
 }
