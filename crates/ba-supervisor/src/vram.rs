@@ -5,19 +5,14 @@
 //! per-worker estimate and starts only as many as fit, so a shared card never runs out
 //! of memory because of the pool.
 //!
-//! Readings go through a [`GpuMemoryBackend`]. The only backend today is NVML, NVIDIA's
-//! management library (`libnvidia-ml.so.1` on Unix, `nvml.dll` in System32 on Windows, installed
-//! with the driver), loaded once per process with dlopen / LoadLibrary: no build-time dependency,
-//! no helper process per reading. Where it cannot be loaded or initialised (AMD, a machine whose
-//! only GPU is an integrated Intel UHD, Apple, no driver) the backend is `None`: readings are
-//! unknown and callers say so instead of guessing, and every check that needs a reading is
-//! skipped rather than estimated (GPU admission admits on the slot queue alone and reports
-//! [`crate::gpu_slot::VramCheck::Unknown`]). A new backend needs card memory (total/used/free)
-//! and, for the per-worker estimate, per-process usage.
+//! NVML reads discrete NVIDIA memory; on Apple silicon, Mach VM statistics and process
+//! physical footprints measure the shared CPU/GPU memory pool. Neither starts a helper process.
+//! On unsupported hardware, GPU admission uses the slot queue alone and reports
+//! [`crate::gpu_slot::VramCheck::Unknown`].
 
 use std::collections::HashMap;
 use std::ffi::{CStr, c_char, c_int, c_uint, c_ulonglong, c_void};
-use std::sync::OnceLock;
+use std::sync::LazyLock;
 
 /// Environment variable that turns VRAM readings off: `none` (tests of the unknown path).
 pub const ENV_GPU_MEMORY_PROBE: &str = "BAKU_GPU_MEMORY_PROBE";
@@ -27,6 +22,9 @@ pub const ENV_GPU_MEMORY_PROBE: &str = "BAKU_GPU_MEMORY_PROBE";
 pub enum GpuMemoryBackend {
     /// NVML (NVIDIA driver present and its library loads): card memory and per-process usage.
     Nvml,
+    /// Apple silicon: system memory and per-process physical footprints.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    AppleUnified,
     /// No supported probe on this machine: every reading is unknown.
     None,
 }
@@ -35,6 +33,8 @@ impl GpuMemoryBackend {
     pub fn name(self) -> &'static str {
         match self {
             Self::Nvml => "nvml",
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            Self::AppleUnified => "apple-unified",
             Self::None => "none",
         }
     }
@@ -42,11 +42,24 @@ impl GpuMemoryBackend {
 
 /// The backend for this machine, chosen once per process.
 pub fn backend() -> GpuMemoryBackend {
-    if nvml().is_some() {
-        GpuMemoryBackend::Nvml
-    } else {
-        GpuMemoryBackend::None
-    }
+    static BACKEND: LazyLock<GpuMemoryBackend> = LazyLock::new(|| {
+        if probe_disabled() {
+            return GpuMemoryBackend::None;
+        }
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        return GpuMemoryBackend::AppleUnified;
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        if nvml().is_some() {
+            GpuMemoryBackend::Nvml
+        } else {
+            GpuMemoryBackend::None
+        }
+    });
+    *BACKEND
+}
+
+fn probe_disabled() -> bool {
+    std::env::var(ENV_GPU_MEMORY_PROBE).is_ok_and(|v| v.trim() == "none")
 }
 
 type Device = *mut c_void;
@@ -158,16 +171,14 @@ fn load_nvml() -> Option<Nvml> {
 /// NVML, loaded and initialised on first use; None when unavailable or turned off with
 /// BAKU_GPU_MEMORY_PROBE=none. Nothing is loaded on a machine without an NVIDIA driver.
 fn nvml() -> Option<&'static Nvml> {
-    static NVML: OnceLock<Option<Nvml>> = OnceLock::new();
-    NVML.get_or_init(|| {
-        let wanted = std::env::var(ENV_GPU_MEMORY_PROBE).ok();
-        match wanted.as_deref().map(str::trim) {
-            Some("none") => None,
-            _ if ba_protocol::platform::nvidia_driver_present() => load_nvml(),
-            _ => None,
+    static NVML: LazyLock<Option<Nvml>> = LazyLock::new(|| {
+        if !probe_disabled() && ba_protocol::platform::nvidia_driver_present() {
+            load_nvml()
+        } else {
+            None
         }
-    })
-    .as_ref()
+    });
+    NVML.as_ref()
 }
 
 fn device(nvml: &Nvml, index: c_uint) -> Option<Device> {
@@ -181,7 +192,7 @@ pub const VRAM_HEADROOM_MIB: u64 = 1024;
 /// Smallest per-worker estimate: a Blender process with a GPU context and a scene.
 pub const MIN_WORKER_VRAM_MIB: u64 = 512;
 
-/// Whole-card memory of the first GPU, in MiB.
+/// Memory of the first GPU (the system pool on Apple silicon), in MiB.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GpuMemory {
     pub total_mib: u64,
@@ -189,15 +200,31 @@ pub struct GpuMemory {
     pub free_mib: u64,
 }
 
-/// Memory of the first GPU, or None when the [`backend`] cannot measure it.
+/// Memory available to the first GPU, or None when it cannot be measured.
 pub fn query_gpu_memory() -> Option<GpuMemory> {
-    memory_on(nvml()?, 0)
+    match backend() {
+        GpuMemoryBackend::Nvml => memory_on(nvml()?, 0),
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        GpuMemoryBackend::AppleUnified => {
+            let (total, free) = crate::residency::memory::system()?;
+            Some(GpuMemory {
+                total_mib: total / MIB,
+                used_mib: total.saturating_sub(free) / MIB,
+                free_mib: free / MIB,
+            })
+        }
+        GpuMemoryBackend::None => None,
+    }
 }
 
 // Cycles can use all NVIDIA adapters. Once NVML identifies a multi-card
 // machine, never grant headroom on the strength of a partial reading.
 #[cfg(feature = "farm")]
 pub(crate) fn farm_free_mib() -> Option<u64> {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    if backend() == GpuMemoryBackend::AppleUnified {
+        return query_gpu_memory().map(|memory| memory.free_mib);
+    }
     let nvml = nvml()?;
     let mut count = 0;
     // SAFETY: writable count, initialized NVML library.
@@ -253,11 +280,118 @@ fn processes(query: ProcessQuery, handle: Device) -> Option<Vec<ProcessInfo>> {
     }
 }
 
-/// VRAM in MiB per process (graphics and compute) on every GPU, or None when the [`backend`]
-/// cannot measure it. A process on several GPUs, or listed as both graphics and compute, is
-/// counted once per GPU at its larger reading.
+/// GPU memory in MiB per process, or None when it cannot be measured. On Apple silicon
+/// this is the physical footprint, including CPU memory. NVML counts a process listed
+/// as both graphics and compute once per GPU, at its larger reading.
 pub fn process_vram_mib() -> Option<HashMap<u32, u64>> {
-    let nvml = nvml()?;
+    match backend() {
+        GpuMemoryBackend::Nvml => nvml_process_vram_mib(nvml()?),
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        GpuMemoryBackend::AppleUnified => {
+            let mut out = HashMap::new();
+            apple::footprints(apple::ALL_PIDS, 0, |pid, bytes| {
+                out.insert(pid, bytes / MIB);
+            })?;
+            Some(out)
+        }
+        GpuMemoryBackend::None => None,
+    }
+}
+
+/// Usage for known processes; unified memory can read their footprints without listing the host.
+pub fn processes_vram_mib(pids: impl IntoIterator<Item = u32>) -> Option<u64> {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    if backend() == GpuMemoryBackend::AppleUnified {
+        let bytes: u64 = pids
+            .into_iter()
+            .filter_map(|pid| apple::footprint(pid as libc::pid_t))
+            .sum();
+        return Some(bytes / MIB);
+    }
+    let by_pid = process_vram_mib()?;
+    Some(pids.into_iter().filter_map(|pid| by_pid.get(&pid)).sum())
+}
+
+/// Usage charged to the processes still in this Unix process group.
+#[cfg(unix)]
+pub fn process_group_vram_mib(group: libc::pid_t) -> Option<u64> {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    if backend() == GpuMemoryBackend::AppleUnified {
+        let mut total = 0u64;
+        apple::footprints(apple::PGRP_ONLY, u32::try_from(group).ok()?, |_, bytes| {
+            total = total.saturating_add(bytes);
+        })?;
+        return Some(total / MIB);
+    }
+    Some(
+        process_vram_mib()?
+            .into_iter()
+            // SAFETY: getpgid takes a PID and returns -1 if the process has left.
+            .filter(|(pid, _)| unsafe { libc::getpgid(*pid as libc::pid_t) } == group)
+            .map(|(_, mib)| mib)
+            .sum(),
+    )
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod apple {
+    // <sys/proc_info.h>; neither selector is exported by libc.
+    pub(super) const ALL_PIDS: u32 = 1;
+    pub(super) const PGRP_ONLY: u32 = 2;
+
+    pub(super) fn footprints(
+        selector: u32,
+        id: u32,
+        mut record: impl FnMut(u32, u64),
+    ) -> Option<()> {
+        let list = |pids: &mut [libc::pid_t]| {
+            let len = i32::try_from(size_of_val(pids)).ok()?;
+            // SAFETY: the kernel fills at most len bytes inside this slice.
+            let bytes = unsafe { libc::proc_listpids(selector, id, pids.as_mut_ptr().cast(), len) };
+            let count = usize::try_from(bytes).ok()? / size_of::<libc::pid_t>();
+            Some(count.min(pids.len()))
+        };
+        let mut small = [0; 32];
+        let mut count = list(&mut small)?;
+        let mut large = Vec::new();
+        let pids = if count < small.len() {
+            &small[..count]
+        } else {
+            // SAFETY: with a null buffer this returns an estimate of the necessary byte count.
+            let estimate = unsafe { libc::proc_listpids(selector, id, std::ptr::null_mut(), 0) };
+            let mut len =
+                (usize::try_from(estimate).ok()? / size_of::<libc::pid_t>()).max(small.len() * 2);
+            loop {
+                large.resize(len, 0);
+                count = list(&mut large)?;
+                if count < len {
+                    break &large[..count];
+                }
+                len = len.checked_mul(2)?;
+            }
+        };
+        for &pid in pids.iter().filter(|&&pid| pid > 0) {
+            if let Some(bytes) = footprint(pid) {
+                record(pid as u32, bytes);
+            }
+        }
+        Some(())
+    }
+
+    pub(super) fn footprint(pid: libc::pid_t) -> Option<u64> {
+        let mut usage = std::mem::MaybeUninit::<libc::rusage_info_v0>::uninit();
+        // SAFETY: RUSAGE_INFO_V0 fills the matching structure on success. A PID may
+        // exit before this call; a failed reading is not used.
+        if unsafe { libc::proc_pid_rusage(pid, libc::RUSAGE_INFO_V0, usage.as_mut_ptr().cast()) }
+            != 0
+        {
+            return None;
+        }
+        Some(unsafe { usage.assume_init() }.ri_phys_footprint)
+    }
+}
+
+fn nvml_process_vram_mib(nvml: &Nvml) -> Option<HashMap<u32, u64>> {
     let mut count: c_uint = 0;
     if unsafe { (nvml.device_count)(&mut count) } != NVML_SUCCESS {
         return None;
@@ -322,11 +456,9 @@ pub fn workers_that_fit(
     wanted.min(usize::try_from(fit).unwrap_or(usize::MAX))
 }
 
-/// Unified or host memory shortfall, separate from discrete VRAM admission.
-/// Share the residency probe (Mach VM statistics or Linux MemAvailable) and
-/// the configured floor. Never report host RAM as available device memory.
+/// Host memory shortfall against the residency floor, independent of the GPU admission floor.
 pub fn host_pressure_mib() -> Option<u64> {
-    if std::env::var(ENV_GPU_MEMORY_PROBE).is_ok_and(|v| v.trim() == "none") {
+    if probe_disabled() {
         return None;
     }
     // Offer caches first, in the final GiB *above* the hard retirement
@@ -372,6 +504,16 @@ mod tests {
                     memory.total_mib > 0 && memory.free_mib <= memory.total_mib,
                     "{memory:?}"
                 );
+            }
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            GpuMemoryBackend::AppleUnified => {
+                let memory = query_gpu_memory().expect("Mach reads unified memory");
+                assert!(
+                    memory.total_mib > 0 && memory.free_mib <= memory.total_mib,
+                    "{memory:?}"
+                );
+                let by_pid = process_vram_mib().expect("libproc reads process footprints");
+                assert!(by_pid[&std::process::id()] > 0);
             }
         }
     }

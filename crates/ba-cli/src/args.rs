@@ -775,9 +775,11 @@ pub fn subcommand_help(command: &str, first: Option<&String>) -> Option<&'static
             "--script takes a JSON array of steps (open, move, click, key, text, wait_idle, screenshot).\n",
             "Positions are window points from the top left. Paths are relative to the script.\n"
         ),
-        "gpu" => {
-            "Usage: ba gpu status | ba [--session NAME] gpu run -- PROGRAM [ARG...]\nRun an external GPU workload in the host queue. Baku renders and fluid solves already queue.\n"
-        }
+        "gpu" => concat!(
+            "Usage: ba gpu status | ba [--session NAME] gpu run [--expected-mib N] -- PROGRAM [ARG...]\n",
+            "Run an external GPU workload in the host queue. Baku renders and fluid solves already queue.\n",
+            "--expected-mib N reserves the workload's expected GPU memory before starting.\n"
+        ),
         "rigid" => RIGID_USAGE,
         "bake" => BAKE_USAGE,
         "fluid.solve" | "ba.fluid.solve" => concat!(

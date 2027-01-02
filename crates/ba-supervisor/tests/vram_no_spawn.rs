@@ -28,8 +28,8 @@ fn vram_readings_start_no_process() {
     let free = ba_supervisor::gpu_slot::system_free_mib();
     let processes = ba_supervisor::vram::process_vram_mib();
     assert!(!mark.exists(), "a VRAM reading ran nvidia-smi");
-    // Readings agree with the backend: all known with NVML, all unknown without it.
-    let known = ba_supervisor::vram::backend() == ba_supervisor::GpuMemoryBackend::Nvml;
+    // Readings agree with the backend: all known with a supported probe.
+    let known = ba_supervisor::vram::backend() != ba_supervisor::GpuMemoryBackend::None;
     assert_eq!(
         (card.is_some(), free.is_some(), processes.is_some()),
         (known, known, known)

@@ -2132,6 +2132,8 @@ pub fn serve() -> Result<(), String> {
     }
     jobs::set_engine_ready(true);
     let _ready = Ready;
+    // Renders here run in this process's own Cycles worker: its memory is this slot's.
+    ba_core::dom::render::observe_cycles_worker(Some(gpu::direct_worker));
     output.send(Message::Ready(gpu::state(true, false)))?;
     let mut last = Instant::now();
     let mut ram_check: Option<Instant> = None;

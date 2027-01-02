@@ -40,7 +40,7 @@
 //! looking for lock files. A wrapper's slot has no record, and neither has one whose holder was
 //! killed; both are reported as taken by an unknown process.
 //!
-//! With `min_free_mib > 0`, admission also needs VRAM headroom that holds after admission.
+//! With a positive `min_free_mib` or an explicit budget, VRAM headroom must hold after admission.
 //! Every admitted request reserves the VRAM it still expects to allocate
 //! ([`SlotRequest::expected_mib`]): a file `<prefix>-queue/<ticket>.reserve` it keeps locked
 //! while it holds its slot, holding that amount in MiB as a decimal number. Its holder lowers
@@ -49,10 +49,11 @@
 //! the queue is admitted only while
 //! `free - (sum of live reservations) - expected_mib >= min_free_mib`, decided under the admit
 //! lock, so two requests never spend the same headroom. A request alone (no slot taken, no
-//! reservation) needs only `free >= min_free_mib`, so a peak larger than the card cannot block
-//! it forever. A reservation whose holder died is no longer locked and is removed by the next
-//! decision. While it waits for VRAM a request holds its ticket, not a slot, and writes what it
-//! still needs next to it (`<ticket>.vram`: the MiB it would reserve and its `min_free_mib`), so
+//! reservation) normally needs only `free >= min_free_mib`, so a learned peak cannot block it
+//! forever. Explicit budgets ([`SlotRequest::require_expected_mib`]) always count, even with a
+//! zero floor or no other holders. A reservation whose holder died is no longer locked and is
+//! removed by the next decision. While it waits for VRAM a request holds its ticket, not a slot,
+//! and writes what it still needs next to it (`<ticket>.vram`: its reserve and `min_free_mib`), so
 //! an idle daemon can tell, by the same test ([`vram_shortfall`], [`vram_pressure`]), that giving
 //! back the render data it keeps would let it in. Readings come from
 //! [`crate::vram`]; where the probe is unknown (no supported backend) the check is skipped and
@@ -112,9 +113,10 @@ pub struct SlotRequest {
     /// The holding daemon's life lock, written beside the session so a reader can tell whether
     /// the holder still runs.
     pub holder_lock: Option<PathBuf>,
-    /// VRAM (MiB) this request still expects to allocate once admitted: reserved while it holds
-    /// its slot (with `min_free_mib > 0` and a known probe; 0 = reserve nothing).
+    /// VRAM (MiB) this request still expects to allocate once admitted.
     pub expected_mib: u64,
+    /// Treat the estimate as an explicit budget, even with a zero floor or no other holders.
+    pub require_expected_mib: bool,
 }
 
 impl SlotRequest {
@@ -130,6 +132,7 @@ impl SlotRequest {
             holder: None,
             holder_lock: None,
             expected_mib: 0,
+            require_expected_mib: false,
         }
     }
 }
@@ -580,6 +583,14 @@ pub struct Waiting {
     pub position: usize,
     /// Live requests waiting in the queue, this one included.
     pub queued: usize,
+    /// The memory reading and total needed (including the floor and outstanding reservations).
+    pub memory: Option<MemoryWait>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MemoryWait {
+    pub free_mib: u64,
+    pub required_mib: u64,
 }
 
 /// The queue directory of `prefix`: `<prefix>-queue`.
@@ -809,11 +820,12 @@ pub fn acquire(
 ) -> Result<Admission, AcquireError> {
     let started = Instant::now();
     let mut waiting_for: Option<WaitReason> = None;
-    let mut last: Option<Waiting> = None;
+    let mut last = None;
     let mut note = |waiting: Waiting, waiting_for: &mut Option<WaitReason>| {
         *waiting_for = Some(waiting.reason);
-        if last != Some(waiting) {
-            last = Some(waiting);
+        let key = (waiting.reason, waiting.position, waiting.queued);
+        if last != Some(key) {
+            last = Some(key);
             on_wait(waiting);
         }
     };
@@ -847,17 +859,26 @@ pub fn acquire(
         let free_slots = free_slots(&request.prefix, slots);
         // Every request ahead gets a free slot first: with `ahead` of them waiting, this one may
         // take one only while more than `ahead` are free.
+        let mut memory = None;
         let reason = if ahead == 0 || ahead < free_slots {
-            let vram = if min_free_mib == 0 {
+            let vram = if min_free_mib == 0 && !request.require_expected_mib {
                 Ok((VramCheck::Off, None, None))
             } else if let Some(free) = probe.free_mib() {
                 let (others, holders) = reserved(&dir).map_err(AcquireError::Io)?;
                 let alone = holders == 0 && free_slots == slots;
-                let need = if alone { 0 } else { request.expected_mib };
+                let need = if alone && !request.require_expected_mib {
+                    0
+                } else {
+                    request.expected_mib
+                };
                 if vram_shortfall(free, others, need, min_free_mib) == 0 {
                     Ok((VramCheck::Ok, Some(free), Some(others)))
                 } else {
                     ticket.publish_need(need, min_free_mib);
+                    memory = Some(MemoryWait {
+                        free_mib: free,
+                        required_mib: min_free_mib.saturating_add(others).saturating_add(need),
+                    });
                     Err(WaitReason::Vram)
                 }
             } else {
@@ -910,6 +931,7 @@ pub fn acquire(
                 reason,
                 position: ahead + 1,
                 queued,
+                memory,
             },
             &mut waiting_for,
         );
@@ -1292,6 +1314,82 @@ mod tests {
         assert_eq!(reasons, vec![WaitReason::Vram]);
         assert_eq!(slot_free, vec![true]);
         assert_eq!(readings.get(), 3);
+    }
+
+    #[test]
+    fn explicit_budget_waits_on_an_idle_gpu_even_with_a_zero_floor() {
+        let prefix = prefix("explicit");
+        let free = AtomicU64::new(500);
+        let legacy = SlotRequest {
+            expected_mib: 650,
+            ..fast(2, 100, &prefix)
+        };
+        let renderer = acquire(
+            &legacy,
+            &mut || Some(free.load(Ordering::Relaxed)),
+            || false,
+            |w| panic!("a renderer should not wait on an idle GPU: {w:?}"),
+        )
+        .unwrap();
+        drop(renderer);
+        let explicit = SlotRequest {
+            require_expected_mib: true,
+            // The refresh removing the floor must not remove the explicit budget.
+            refresh: Some(|| Some((2, 0))),
+            ..legacy
+        };
+        let admission = acquire(
+            &explicit,
+            &mut || Some(free.load(Ordering::Relaxed)),
+            || false,
+            |w| {
+                assert_eq!(w.reason, WaitReason::Vram);
+                assert_eq!(
+                    w.memory,
+                    Some(MemoryWait {
+                        free_mib: 500,
+                        required_mib: 650,
+                    })
+                );
+                assert!(slot_states(&prefix, 2).iter().all(|slot| !slot.taken));
+                assert_eq!(
+                    vram_pressure(&prefix, &mut || Some(500)).unwrap(),
+                    Some(150)
+                );
+                free.store(650, Ordering::Relaxed);
+            },
+        )
+        .unwrap();
+        assert_eq!(admission.waited_for, Some(WaitReason::Vram));
+        assert_eq!(reserved(&queue_dir(&prefix)).unwrap(), (650, 1));
+    }
+
+    #[test]
+    fn explicit_budget_waits_for_the_preceding_workload_to_release_its_reservation() {
+        let prefix = prefix("explicit-previous");
+        let request = SlotRequest {
+            expected_mib: 650,
+            require_expected_mib: true,
+            ..fast(2, 0, &prefix)
+        };
+        let mut first = Some(acquire(&request, &mut || Some(1000), || false, |_| {}).unwrap());
+        let second = acquire(
+            &request,
+            &mut || Some(1000),
+            || false,
+            |w| {
+                assert_eq!(w.reason, WaitReason::Vram);
+                assert!(!slot_states(&prefix, 2)[1].taken);
+                drop(
+                    first
+                        .take()
+                        .expect("the preceding workload is still running"),
+                );
+            },
+        )
+        .unwrap();
+        assert_eq!(second.waited_for, Some(WaitReason::Vram));
+        assert_eq!(second.others_reserved_mib, Some(0));
     }
 
     /// With 10000 MiB free and nothing allocated yet, two requests expecting 3000 MiB each fit
