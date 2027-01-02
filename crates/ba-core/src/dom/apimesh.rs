@@ -755,12 +755,25 @@ impl NativeEngine {
         values: &[[f32; 3]],
         from_vertices: bool,
     ) -> Result<()> {
-        let phase = super::file_phase("mesh.normals");
         let source = self.mesh_read(h)?;
+        self.store_encoded_corner_normals(h, &source, values, from_vertices)
+    }
+
+    /// Encode normals on the mesh columns an importer has just written.
+    pub fn mesh_set_import_normals(&mut self, h: Handle, values: &[[f32; 3]], from_vertices: bool) -> Result<()> {
+        let phase = super::file_phase("mesh.normals");
+        let source = self.document().mesh_for_normal_encoding(h.old())?;
+        let result = self.store_encoded_corner_normals(h, &source, values, from_vertices);
+        drop(phase);
+        result
+    }
+
+    fn store_encoded_corner_normals(
+        &mut self, h: Handle, source: &Mesh, values: &[[f32; 3]], from_vertices: bool,
+    ) -> Result<()> {
         let (normals, sharp) = source
             .encode_corner_normals(values, from_vertices)
             .map_err(invalid)?;
-        drop(phase);
         let values: Vec<_> = sharp.into_iter().map(i32::from).collect();
         self.transaction(|e| {
             e.mesh_set_packed_corner_normals(h, &normals)?;

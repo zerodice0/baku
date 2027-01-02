@@ -519,7 +519,7 @@ pub(super) fn create(
         kept.iter().flat_map(|&f| corners(f)).map(|c| values[c]).collect()
     };
     let vertex_count = data.locs.len();
-    import.engine.mesh_replace_owned(mesh, MeshGeometry {
+    let typed = import.engine.mesh_replace_owned_with_proof(mesh, MeshGeometry {
         positions: std::mem::take(&mut data.locs),
         edges,
         face_offsets: if kept.is_empty() { Vec::new() } else { (0..=kept.len() as i32).map(|f| f * 3).collect() },
@@ -598,9 +598,12 @@ pub(super) fn create(
 
     // Blender stores the point normals as short angles in the corner fans.
     if !data.normals.is_empty() && !kept.is_empty() {
-        import.engine.api_mesh_set_custom_normals(mesh, &data.normals, true)?;
+        import.engine.mesh_set_import_normals(mesh, &data.normals, true)?;
     }
     import.set_extras(mesh, &pymesh["extras"], &["targetNames"])?;
+    if typed && !kept.is_empty() && data.keys.is_empty() && data.custom.is_empty() {
+        import.written_meshes.push(ba_core::dom::WrittenMesh { mesh, typed, new: true });
+    }
     Ok((mesh, object))
 }
 

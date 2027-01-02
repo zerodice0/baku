@@ -8490,6 +8490,34 @@ impl PolygonFrame {
         })
     }
 
+    /// A checked triangle cage with one active armature changes only its point coordinates.
+    pub(crate) fn validate_imported_skin(&self, object: u64, mesh: ba_blend::Value<'_>, cache: &EvalCache) -> bool {
+        let Some(owner) = self.inputs.object(object) else { return false };
+        let [modifier] = owner.modifiers.as_slice() else { return false };
+        let count = |modern, legacy| mesh.field(modern).or_else(|| mesh.field(legacy)).map(|v| v.int(""));
+        let (Some(vertices), Some(faces), Some(corners)) = (
+            count("verts_num", "totvert"), count("faces_num", "totpoly"), count("corners_num", "totloop"),
+        ) else { return false };
+        if !self.warnings.is_empty() || mesh.ty() != "Mesh" || mesh.ptr("key") != 0 || mesh.ptr("adt") != 0
+            || owner.data != mesh.old() || self.inputs.vertex_parents.contains(&object)
+            || modifier.kind != "ARMATURE" || !eval::modifier_visible(&self.file, modifier)
+            || vertices <= 0 || faces <= 0 || faces.checked_mul(3) != Some(corners)
+        {
+            return false;
+        }
+        let dependencies = self.inputs.geometry_dependencies(&self.file, owner);
+        let sample = rigs::evaluate_geometry_for(
+            &self.file, &self.directory, self.inputs.source_stem.as_deref(), &self.inputs.objects,
+            self.inputs.frame, &dependencies, self.inputs.revision.map(|rev| (rev, &cache.3)),
+        );
+        let mut remaining = 64_000_000;
+        eval::charge(&mut remaining, (vertices.max(corners)) as usize).is_ok()
+            && sample.cache_warnings.is_empty() && sample.skins.get(&object).is_some_and(|positions| {
+                positions.len() == vertices as usize
+                    && positions.iter().flatten().copied().all(ba_blend::mesh::safe_local_position)
+            })
+    }
+
     pub(crate) fn mesh_cache_warnings(
         &self, objects: impl Iterator<Item = u64>, cache: &EvalCache, warnings: &mut Vec<String>,
     ) {
