@@ -1226,6 +1226,85 @@ fn first_mesh_mode_edit_keeps_geometry_deferred() -> Result<()> {
 }
 
 #[test]
+fn cold_scale_after_deleted_object_keeps_validation_frontier() -> Result<()> {
+    use crate::blend_bridge::EVAL_COUNTS;
+    let mut fixture = NativeEngine::from_bytes(&ResetSpec { factory: true, ..Default::default() }.encode()?)?;
+    let cube = fixture.find(Kind::Object, "Cube")?;
+    fixture.set_vec(cube, "scale", &[1.25, 1., 1.])?;
+    fixture.create_object("Removed", None)?;
+    let bytes = fixture.exact_save();
+    let open = |cold| {
+        let file = Blend::from_reader(std::io::Cursor::new(&bytes), usize::MAX)?;
+        NativeEngine::open_blend(file, std::path::Path::new("ColdSequence.blend"), None, None, cold)
+    };
+    let mut cold = open(true)?;
+    let mut warm = open(false)?;
+    for engine in [&mut cold, &mut warm] {
+        let light = engine.find(Kind::Object, "Light")?;
+        let cube = engine.find(Kind::Object, "Cube")?;
+        let empty = engine.find(Kind::Object, "Removed")?;
+        let command = |e: &mut NativeEngine, step| -> Result<()> {
+            let before = e.checkpoint();
+            e.defer_edit_no_flush(|e| {
+                match step {
+                    0 => e.set_vec(light, "location", &[1., 2., 3.])?,
+                    1 => e.set_str(cube, "name", "Scaled")?,
+                    2 => { e.remove_objects_unlinking(&[empty])?; }
+                    _ => {
+                        assert!(e.apply_mesh_object_transforms(&[cube], Some(cube), [false, false, true], true, false)?);
+                    }
+                }
+                Ok(())
+            })?;
+            e.validate_command_edits(&before)
+        };
+        EVAL_COUNTS.with(|counts| *counts.borrow_mut() = Default::default());
+        for step in 0..4 { command(engine, step)?; }
+        if engine.doc.cold_edit_basis {
+            assert_eq!(EVAL_COUNTS.with(|counts| counts.borrow().full_lowers), 0);
+        }
+    }
+    assert!(cold.doc.cold_edit_basis && cold.has_deferred_eval());
+    assert_eq!(cold.exact_save(), warm.exact_save());
+    cold.flush_deferred_eval()?;
+    warm.flush_deferred_eval()?;
+    assert_eq!(cold.snapshot().root(), warm.snapshot().root());
+    Ok(())
+}
+
+#[test]
+fn cold_explicit_position_update_reuses_cage_validation() -> Result<()> {
+    use crate::blend_bridge::EVAL_COUNTS;
+    let bytes = ResetSpec { factory: true, ..Default::default() }.encode()?;
+    let open = |cold| {
+        let file = Blend::from_reader(std::io::Cursor::new(&bytes), usize::MAX)?;
+        NativeEngine::open_blend(file, std::path::Path::new("ColdVertices.blend"), None, None, cold)
+    };
+    let mut engine = open(true)?;
+    let mut eager = open(false)?;
+    let cube = engine.find(Kind::Object, "Cube")?;
+    let eager_cube = eager.find(Kind::Object, "Cube")?;
+    for z in [1.5, 2.0] {
+        EVAL_COUNTS.with(|counts| *counts.borrow_mut() = Default::default());
+        let before = engine.checkpoint();
+        engine.defer_edit_no_flush(|e| e.mesh_set_float_row(cube, "vertices", "co", 0, &[1., 1., z]))?;
+        assert!(engine.update_local_position_viewport());
+        assert!(engine.object_authored_mesh_columns(cube, true)?.is_some());
+        engine.validate_command_edits(&before)?;
+        assert!(engine.has_deferred_eval());
+        if z == 2.0 {
+            assert_eq!(EVAL_COUNTS.with(|counts| counts.borrow().mesh_count_validations), 0);
+        }
+        eager.defer_edit_no_flush(|e| e.mesh_set_float_row(eager_cube, "vertices", "co", 0, &[1., 1., z]))?;
+        eager.flush_deferred_eval()?;
+    }
+    assert_eq!(engine.exact_save(), eager.exact_save());
+    engine.flush_deferred_eval()?;
+    assert_eq!(engine.snapshot().root(), eager.snapshot().root());
+    Ok(())
+}
+
+#[test]
 fn seeded_deferred_edits_match_cold_evaluation() -> Result<()> {
     // To replay one seed, set BA_EVAL_SEEDS to an inclusive range such as 28..28.
     let seeds = std::env::var("BA_EVAL_SEEDS").ok();

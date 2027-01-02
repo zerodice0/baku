@@ -869,7 +869,9 @@ fn mesh(args: Vec<HostValue>) -> Host {
                         run.touched = true;
                     }
                 }
-                e.flush_deferred_eval()?;
+                if calc_edges || !e.update_local_position_viewport() {
+                    e.flush_deferred_eval()?;
+                }
                 return Ok(HostValue::Undefined);
             }
             "validate" => {

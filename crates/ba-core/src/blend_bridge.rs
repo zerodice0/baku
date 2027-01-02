@@ -888,25 +888,54 @@ pub(crate) fn static_import_optics_valid(blend: &Blend<'_>, object: ba_blend::Va
     }
 }
 
-pub(crate) fn validate_cold_optics(blend: &Blend<'_>, object: ba_blend::Value<'_>, path: &Path) -> bool {
-    if static_import_optics_valid(blend, object) {
-        return true;
+#[derive(Default)]
+pub(crate) struct ColdOptics {
+    scene: Option<Scene>,
+    lights: HashSet<u64>,
+}
+
+impl ColdOptics {
+    pub(crate) fn validate(&mut self, blend: &Blend<'_>, object: ba_blend::Value<'_>, path: &Path) -> bool {
+        if static_import_optics_valid(blend, object) {
+            return true;
+        }
+        let Some(raw) = object.follow("data").filter(|raw| matches!(raw.ty(), "Light" | "Lamp") && !id_or_tree_has_adt(*raw))
+        else { return false; };
+        let Some(pose) = standalone_world_matrix(blend, object.old(), || true) else { return false; };
+        let Some(data) = blend.light(raw.old()) else { return false; };
+        let light = light([0; 16], &data, Mat4::from_cols_array(&pose));
+        if ![light.energy, light.size_x, light.size_y, light.radius].into_iter().all(|v| v.is_finite() && v >= 0.)
+            || !light.rgb.into_iter().chain([light.spot_angle, light.blend, light.sun_angle]).all(f32::is_finite)
+        {
+            return false;
+        }
+        let Some(tree) = raw.follow("nodetree").filter(|v| v.ty() == "bNodeTree") else { return true; };
+        // Light node lowering uses scene settings and the tree, not the
+        // emitter's placement. Validate each shared tree only once.
+        if self.lights.contains(&raw.old()) {
+            return true;
+        }
+        let scene = self.scene.get_or_insert_with(|| {
+            let (frame, subframe) = scene_frame(blend);
+            Scene { frame, subframe, ..Scene::default() }
+        });
+        let external = CacheInputCapture::begin(true);
+        let mut warnings = Vec::new();
+        let dir = path.parent().unwrap_or_else(|| Path::new("."));
+        let mut graph = ba_blend::material::NodeTree::from_value(tree);
+        if tree_has_object_tex_coord(&graph) {
+            return false;
+        }
+        animation::sample_node_tree(blend, tree, scene.frame as f32 + scene.subframe, &mut graph);
+        if !surface::light_graph_with_warnings(blend, &graph, scene, dir, &mut warnings)
+            .is_ok_and(|graph| graph.is_none_or(|graph| isolated_surface(&graph) && scene.resources.material(&graph).is_ok()))
+            || !warnings.is_empty() || !external.finish().is_empty()
+        {
+            return false;
+        }
+        self.lights.insert(raw.old());
+        true
     }
-    let Some(raw) = object.follow("data").filter(|raw| matches!(raw.ty(), "Light" | "Lamp") && !id_or_tree_has_adt(*raw))
-    else { return false; };
-    let Some(pose) = standalone_world_matrix(blend, object.old(), || true) else { return false; };
-    let Some(light) = blend.light(raw.old()) else { return false; };
-    let (frame, subframe) = scene_frame(blend);
-    let mut scene = Scene { frame, subframe, ..Scene::default() };
-    let external = CacheInputCapture::begin(true);
-    let mut warnings = Vec::new();
-    let dir = path.parent().unwrap_or_else(|| Path::new("."));
-    lower_light_with_context(blend, [0; 16], &light, Mat4::from_cols_array(&pose), &mut scene, dir, &mut warnings)
-        .is_ok_and(|light| {
-            [light.energy, light.size_x, light.size_y, light.radius].into_iter().all(|v| v.is_finite() && v >= 0.)
-                && light.rgb.into_iter().chain([light.spot_angle, light.blend, light.sun_angle]).all(f32::is_finite)
-        })
-        && warnings.is_empty() && external.finish().is_empty()
 }
 
 fn lower_light(
@@ -1274,6 +1303,26 @@ struct AuthoredCageEntries {
     shapes: Option<Arc<PolygonShapes>>,
 }
 
+impl CageProof {
+    fn validate_plain(&mut self, mesh: ba_blend::Value<'_>) -> bool {
+        if let Some(valid) = self.plain_render {
+            return valid;
+        }
+        #[cfg(test)]
+        EVAL_COUNTS.with(|counts| counts.borrow_mut().mesh_count_validations += 1);
+        let counts = mesh.file().validated_plain_mesh_counts(mesh);
+        self.set_plain(counts);
+        counts.is_some()
+    }
+
+    fn set_plain(&mut self, counts: Option<[usize; 4]>) {
+        self.plain_render = Some(counts.is_some());
+        if let Some(counts) = counts {
+            self.counts = Some(Some((counts, false)));
+        }
+    }
+}
+
 impl AuthoredCageEntries {
     fn proof(&mut self, old: u64, revision: u64) -> &mut CageProof {
         let proof = self.counts.entry(old).or_default();
@@ -1299,21 +1348,33 @@ impl EvalCache {
         })
     }
 
+    pub(crate) fn validated_plain_cage(&self, mesh: ba_blend::Value<'_>) -> bool {
+        let Some(revision) = mesh.file().id_revision(mesh.old()) else { return false; };
+        self.2.0.lock().unwrap_or_else(|error| error.into_inner())
+            .proof(mesh.old(), revision).validate_plain(mesh)
+    }
+
     fn plain_render_cages_valid(&self, file: &Blend<'_>) -> bool {
         let mut entries = self.2.0.lock().unwrap_or_else(|error| error.into_inner());
-        file.ids("ME").all(|mesh| {
-            let Some(revision) = file.id_revision(mesh.old()) else { return false; };
-            let proof = entries.proof(mesh.old(), revision);
-            if let Some(valid) = proof.plain_render {
-                return valid;
-            }
-            let counts = file.validated_plain_mesh_counts(mesh);
-            proof.plain_render = Some(counts.is_some());
-            if let Some(counts) = counts {
-                proof.counts = Some(Some((counts, false)));
-            }
-            counts.is_some()
-        })
+        file.ids("ME").all(|mesh| file.id_revision(mesh.old()).is_some_and(|rev| {
+            entries.proof(mesh.old(), rev).validate_plain(mesh)
+        }))
+    }
+
+    pub(crate) fn cached_plain_cage_counts(&self, mesh: ba_blend::Value<'_>) -> Option<[usize; 4]> {
+        let revision = mesh.file().id_revision(mesh.old())?;
+        let entries = self.2.0.lock().unwrap_or_else(|error| error.into_inner());
+        let proof = entries.counts.get(&mesh.old())?;
+        (proof.revision == revision && proof.plain_render == Some(true))
+            .then_some(proof.counts.flatten()?.0)
+    }
+
+    /// The row writer changed only a packed position to another bounded value.
+    pub(crate) fn preserve_plain_cage_counts(&self, mesh: ba_blend::Value<'_>, counts: [usize; 4]) {
+        if let Some(revision) = mesh.file().id_revision(mesh.old()) {
+            self.2.0.lock().unwrap_or_else(|error| error.into_inner())
+                .proof(mesh.old(), revision).set_plain(Some(counts));
+        }
     }
 
     /// Fill the same revision-keyed proof cache a scalar query uses. Rejected
@@ -3471,15 +3532,16 @@ fn isolated_material_graph(
     Ok((warnings.is_empty() && temp.assets.0.is_empty() && isolated_surface(&graph)).then_some(graph))
 }
 
-pub(crate) fn validate_cold_materials(blend: &Blend<'_>, path: &Path, owners: &im::HashSet<u64>) -> bool {
-    if owners.is_empty() {
+pub(crate) fn validate_cold_materials(blend: &Blend<'_>, path: &Path, owners: impl Iterator<Item = u64>) -> bool {
+    let mut owners = owners.peekable();
+    if owners.peek().is_none() {
         return true;
     }
     let external = CacheInputCapture::begin(true);
     let (frame, subframe) = scene_frame(blend);
     let mut temp = Scene { frame, subframe, ..Scene::default() };
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
-    owners.iter().all(|&owner| blend.get(owner).is_some_and(|raw| {
+    owners.all(|owner| blend.get(owner).is_some_and(|raw| {
         isolated_material_graph(blend, raw, &mut temp, dir, None)
             .is_ok_and(|graph| graph.is_some_and(|graph| temp.resources.material(&graph).is_ok()))
     })) && external.finish().is_empty()
