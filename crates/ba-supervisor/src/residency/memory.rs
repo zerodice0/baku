@@ -55,7 +55,7 @@ pub fn rss() -> Option<u64> {
 }
 
 #[cfg(target_os = "macos")]
-fn system() -> Option<(u64, u64)> {
+pub(crate) fn system() -> Option<(u64, u64)> {
     // mach_host_self returns a send right. Reuse one for the process lifetime.
     static HOST: std::sync::OnceLock<libc::mach_port_t> = std::sync::OnceLock::new();
     // SAFETY: the VM_INFO64 count is in integer_t units for this exact

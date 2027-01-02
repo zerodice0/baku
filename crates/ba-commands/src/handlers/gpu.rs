@@ -295,16 +295,14 @@ pub(crate) fn direct_worker_pid() -> Option<u32> {
     Some(DIRECT_WORKER.load(Ordering::SeqCst)).filter(|&pid| pid != 0)
 }
 
-/// This process's VRAM on every GPU (MiB), its directly driven Cycles worker's included: 0
-/// when NVML lists neither, None without NVML.
+/// This process's GPU memory, or footprint on unified memory, including its direct Cycles
+/// worker. Zero when neither is listed, None without a supported probe.
 fn own_vram_mib() -> Option<u64> {
-    ba_supervisor::vram::process_vram_mib().map(|by_pid| {
+    ba_supervisor::vram::processes_vram_mib(
         [Some(std::process::id()), direct_worker_pid()]
             .into_iter()
-            .flatten()
-            .filter_map(|pid| by_pid.get(&pid))
-            .sum()
-    })
+            .flatten(),
+    )
 }
 
 /// While the slot is held, read this process's VRAM every [`SAMPLE_EVERY`]: raise the stored
@@ -850,7 +848,7 @@ fn acquire_with(pending: Option<Settings>) -> Result<(), CommandError> {
         && !VRAM_UNKNOWN_WARNED.swap(true, Ordering::SeqCst)
     {
         let message = format!(
-            "Free VRAM could not be measured (GPU memory probe: {}; only NVIDIA via NVML is supported), so gpu_min_free_mib ({} MiB) is not checked before renders; GPU slots still apply.",
+            "Free GPU memory could not be measured (probe: {}), so gpu_min_free_mib ({} MiB) is not checked before renders; GPU slots still apply.",
             ba_supervisor::vram::backend().name(),
             settings.min_free_mib
         );
