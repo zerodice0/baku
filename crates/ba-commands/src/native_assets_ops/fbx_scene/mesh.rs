@@ -18,7 +18,7 @@ pub(super) fn import(import: &mut Import) -> DomResult<()> {
         import.check_budget()?;
         let data = import.new_data(Kind::Mesh, &source.element.name, "Mesh")?;
         assign_materials(import, data, source)?;
-        geometry(import, data, source)?;
+        let typed = geometry(import, data, source)?;
         import.custom_properties(data, &source.element.props)?;
         let decal = import.options.alpha_decals
             && source.materials.iter().any(|m| is_transparent(m));
@@ -62,6 +62,9 @@ pub(super) fn import(import: &mut Import) -> DomResult<()> {
                 import.place(node, object)?;
             }
         }
+        if typed && import.options.validate_meshes && import.engine.ptr(data, "key")?.is_none() {
+            import.written_meshes.push(ba_core::dom::WrittenMesh { mesh: data, typed, new: true });
+        }
     }
     Ok(())
 }
@@ -73,7 +76,7 @@ fn is_transparent(material: &ufbx::Material) -> bool {
         || material.fbx.transparency_color.texture.is_some()
 }
 
-fn geometry(import: &mut Import, data: Handle, source: &ufbx::Mesh) -> DomResult<()> {
+fn geometry(import: &mut Import, data: Handle, source: &ufbx::Mesh) -> DomResult<bool> {
     let too_large = || ShimError::value("a mesh is too large to import");
     if source.num_vertices > i32::MAX as usize || source.num_indices > i32::MAX as usize {
         return Err(too_large());
@@ -188,7 +191,7 @@ fn geometry(import: &mut Import, data: Handle, source: &ufbx::Mesh) -> DomResult
         Vec::new()
     };
     let edge_count = edges.len();
-    import.engine.mesh_replace_owned(data, MeshGeometry {
+    let typed = import.engine.mesh_replace_owned_with_proof(data, MeshGeometry {
         positions,
         edges,
         face_offsets,
@@ -256,10 +259,10 @@ fn geometry(import: &mut Import, data: Handle, source: &ufbx::Mesh) -> DomResult
                 let normal = source.vertex_normal.values[source.vertex_normal.indices[c] as usize];
                 turn.transform_vector3(vector(normal)).as_vec3().to_array()
             }).collect();
-            import.engine.api_mesh_set_custom_normals(data, &values, false)?;
+            import.engine.mesh_set_import_normals(data, &values, false)?;
         }
     }
-    Ok(())
+    Ok(typed)
 }
 
 /// `BKE_attribute_calc_unique_name` over one kind of layer.
@@ -325,23 +328,34 @@ fn shape_keys(import: &mut Import, data: Handle, object: Handle, source: &ufbx::
 fn vertex_groups(import: &mut Import, data: Handle, object: Handle, source: &ufbx::Mesh) -> DomResult<()> {
     let count = source.num_vertices;
     let mut groups: Vec<(String, Vec<i32>, Vec<f32>)> = Vec::new();
-    let mut slots: HashMap<(usize, u32), usize> = HashMap::new();
-    let mut by_name: HashMap<String, usize> = HashMap::new();
-    let mut set = |groups: &mut Vec<(String, Vec<i32>, Vec<f32>)>, name: &str, vertex: u32, weight: f64| {
-        let group = *by_name.entry(name.to_owned()).or_insert_with(|| {
-            groups.push((name.to_owned(), Vec::new(), Vec::new()));
-            groups.len() - 1
-        });
-        if vertex as usize >= count {
+    let mut slots = Vec::<rustc_hash::FxHashMap<u32, u32>>::new();
+    let mut by_name = HashMap::new();
+    let mut set = |name: &str, vertices: &[u32], weights: &[f64]| {
+        let rows = vertices.len().min(weights.len());
+        if rows == 0 {
             return;
         }
-        let weight = if weight.is_finite() { weight.clamp(0., 1.) as f32 } else { 0. };
-        match slots.get(&(group, vertex)) {
-            Some(&at) => groups[group].2[at] = weight,
-            None => {
-                slots.insert((group, vertex), groups[group].1.len());
-                groups[group].1.push(vertex as i32);
-                groups[group].2.push(weight);
+        let group = *by_name.entry(name.to_owned()).or_insert_with(|| {
+            let capacity = rows.min(count);
+            groups.push((name.to_owned(), Vec::with_capacity(capacity), Vec::with_capacity(capacity)));
+            slots.push(rustc_hash::FxHashMap::with_capacity_and_hasher(capacity, Default::default()));
+            groups.len() - 1
+        });
+        let (_, out_vertices, out_weights) = &mut groups[group];
+        for (&vertex, &weight) in vertices.iter().zip(weights) {
+            if vertex as usize >= count {
+                continue;
+            }
+            let weight = if weight.is_finite() { weight.clamp(0., 1.) as f32 } else { 0. };
+            match slots[group].entry(vertex) {
+                std::collections::hash_map::Entry::Occupied(entry) => {
+                    out_weights[*entry.get() as usize] = weight;
+                }
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    entry.insert(out_vertices.len() as u32);
+                    out_vertices.push(vertex as i32);
+                    out_weights.push(weight);
+                }
             }
         }
     };
@@ -357,9 +371,7 @@ fn vertex_groups(import: &mut Import, data: Handle, object: Handle, source: &ufb
                 .and_then(|bone| import.map.names.get(&id_of(bone)))
                 .cloned()
                 .unwrap_or_default();
-            for (&vertex, &weight) in cluster.vertices.iter().zip(cluster.weights.iter()) {
-                set(&mut groups, &name, vertex, weight);
-            }
+            set(&name, &cluster.vertices, &cluster.weights);
         }
     }
     let mut shape_groups = Vec::new();
@@ -375,12 +387,11 @@ fn vertex_groups(import: &mut Import, data: Handle, object: Handle, source: &ufb
                 continue;
             }
             let name = name_or(&shape.element.name, "Key").to_owned();
-            for (&vertex, &weight) in shape.offset_vertices.iter().zip(weights) {
-                set(&mut groups, &name, vertex, weight);
-            }
+            set(&name, &shape.offset_vertices, weights);
             shape_groups.push(name);
         }
     }
+    drop(slots);
     if groups.is_empty() {
         return Ok(());
     }

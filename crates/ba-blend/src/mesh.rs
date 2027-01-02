@@ -829,6 +829,11 @@ impl Blend<'_> {
         self.read_mesh(old, NormalPolicy::Explicit, true)
     }
 
+    /// Read just the geometry and sharp flags needed to encode a new corner-normal layer.
+    pub fn mesh_for_normal_encoding(&self, old: u64) -> Result<Mesh> {
+        self.read_mesh(old, NormalPolicy::Encode, false)
+    }
+
     /// Editable geometry without deform-vertex rows, for operations that read those on demand.
     pub fn mesh_for_weight_paint(&self, old: u64) -> Result<Mesh> {
         self.read_mesh(old, NormalPolicy::Explicit, false)
@@ -1252,6 +1257,7 @@ enum NormalPolicy {
     Derived,
     UnlessFlat,
     Explicit,
+    Encode,
 }
 
 fn extract_mesh<'a>(blend: &'a Blend<'a>, id: Value<'a>, normals: NormalPolicy, read_weights: bool) -> Result<Mesh> {
@@ -1308,9 +1314,18 @@ fn extract_mesh<'a>(blend: &'a Blend<'a>, id: Value<'a>, normals: NormalPolicy, 
     }
     let raw_faces_count = face_offsets.len().saturating_sub(1);
 
-    let material_indices = extract_material_indices(&attrs, raw_faces_count)?;
     let sharp_face = extract_sharp_faces(&attrs, raw_faces_count)?;
     let sharp_edge = extract_sharp_edges(&attrs, edges.len())?;
+    if matches!(normals, NormalPolicy::Encode) {
+        // Imported geometry already checked edge and face spans; do not decode
+        // UVs, weights or the normals that are about to be replaced.
+        return Ok(Mesh {
+            old, name, positions, edges, corner_verts, corner_edges, face_offsets,
+            sharp_face: sharp_face.into(), sharp_edge: sharp_edge.into(),
+            ..Default::default()
+        });
+    }
+    let material_indices = extract_material_indices(&attrs, raw_faces_count)?;
     let crease_edges = extract_crease(&attrs, "crease_edge", 1, edges.len())?;
     let crease_vertices = extract_crease(&attrs, "crease_vert", 0, positions.len())?;
 
@@ -1398,6 +1413,7 @@ fn extract_mesh<'a>(blend: &'a Blend<'a>, id: Value<'a>, normals: NormalPolicy, 
         NormalPolicy::UnlessFlat => raw_faces_count == 0 || sharp_face.len() != raw_faces_count
             || sharp_face.contains(&false),
         NormalPolicy::Explicit => false,
+        NormalPolicy::Encode => unreachable!("normal encoding only needs topology"),
     };
     let normals = if derive || custom_normals.is_some() {
         vertex_normals(&positions, &corner_verts, &face_offsets, custom_normals.as_ref())?

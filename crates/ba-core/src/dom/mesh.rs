@@ -2076,6 +2076,11 @@ impl NativeEngine {
     /// Install owned importer columns without copying their backing buffers.
     /// With `calc_edges`, keep Blender's `BKE_mesh_calc_edges` insertion order.
     pub fn mesh_replace_owned(&mut self, h: Handle, geometry: MeshGeometry, calc_edges: bool) -> Result<()> {
+        self.mesh_replace_owned_with_proof(h, geometry, calc_edges).map(|_| ())
+    }
+
+    /// Install mesh columns and return whether the writer proved their render invariants.
+    pub fn mesh_replace_owned_with_proof(&mut self, h: Handle, geometry: MeshGeometry, calc_edges: bool) -> Result<bool> {
         let mesh = self.mesh_target_write(h)?;
         let order = if calc_edges {
             EdgeOrder::PyData { partition_mask: calc_edges_partition_mask(&geometry) }
@@ -2083,7 +2088,9 @@ impl NativeEngine {
             EdgeOrder::FaceLoops
         };
         let plan = self.build_replace_plan(mesh, geometry, false, Vec::new(), false, GeometrySharing::None, order)?;
-        self.apply_plan(plan)
+        let typed = plan.topology_proof == Some(super::MeshTopologyProof::Typed);
+        self.apply_plan(plan)?;
+        Ok(typed)
     }
 
     /// Write geometry and material slots on a fresh mesh and its sole object,

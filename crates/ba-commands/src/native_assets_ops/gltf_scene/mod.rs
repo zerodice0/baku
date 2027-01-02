@@ -102,6 +102,7 @@ struct Import<'a> {
     bone_shape: Option<Handle>,
     meshes: HashMap<(usize, Option<usize>, Vec<u32>), Handle>,
     mesh_extra_ids: HashMap<usize, Handle>,
+    written_meshes: Vec<ba_core::dom::WrittenMesh>,
     materials: material::Materials,
     variants: Vec<i32>,
     /// The datablocks made for each glTF camera and light.
@@ -141,12 +142,14 @@ pub(crate) fn import(
                     bone_shape: None,
                     meshes: HashMap::new(),
                     mesh_extra_ids: HashMap::new(),
+                    written_meshes: Vec::new(),
                     materials: material::Materials::default(),
                     variants: Vec::new(),
                     cameras: HashMap::new(),
                     lights: HashMap::new(),
                 };
                 import.run(scene)?;
+                import.engine.record_imported_meshes(import.written_meshes);
                 Ok::<_, ShimError>(import.doc.warnings.into_inner())
             })
         })

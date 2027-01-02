@@ -957,6 +957,12 @@ impl NativeEngine {
     }
 
     pub(super) fn validate_cages_and_transforms(&self, owners: &mut Vec<u64>, transforms: &[u64]) -> bool {
+        self.validate_cages_and_transforms_impl(owners, transforms, false)
+    }
+
+    pub(super) fn validate_cages_and_transforms_impl(
+        &self, owners: &mut Vec<u64>, transforms: &[u64], imported: bool,
+    ) -> bool {
         if owners.is_empty() && transforms.is_empty() {
             return true;
         }
@@ -995,8 +1001,15 @@ impl NativeEngine {
         transforms.iter().all(|&owner| frame.has_finite_transform(owner))
             && owners.iter().all(|&owner| {
                 let Some(raw) = authored.get(owner) else { return false };
-                frame.has_finite_transform(owner)
-                    && (raw.int("type") == 0 || frame.mesh(owner, &mut warnings, None, &doc.eval_cache, false)
+                if !frame.has_finite_transform(owner) {
+                    return false;
+                }
+                let proven_skin = imported && raw.follow("data").is_some_and(|mesh| {
+                    doc.mesh_topology.as_ref().is_some_and(|proof| {
+                        proof.import_only && proof.meshes.get(&mesh.old()) == Some(&super::MeshTopologyProof::Typed)
+                    }) && frame.validate_imported_skin(owner, mesh, &doc.eval_cache)
+                });
+                (raw.int("type") == 0 || proven_skin || frame.mesh(owner, &mut warnings, None, &doc.eval_cache, false)
                         .is_some_and(|mesh| blend_bridge::EvalCache::cage_valid_without_lowering(&mesh)))
                     && warnings.is_empty()
             })

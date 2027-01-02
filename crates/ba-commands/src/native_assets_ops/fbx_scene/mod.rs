@@ -177,6 +177,7 @@ struct Import<'a> {
     /// Node matrices without pre- and post-rotations, when those are unused.
     worlds: HashMap<u32, DMat4>,
     map: Mapping,
+    written_meshes: Vec<ba_core::dom::WrittenMesh>,
     warnings: Vec<String>,
 }
 
@@ -245,9 +246,11 @@ pub(crate) fn import(
                     correction,
                     worlds: HashMap::new(),
                     map: Mapping::default(),
+                    written_meshes: Vec::new(),
                     warnings: Vec::new(),
                 };
                 import.run()?;
+                import.engine.record_imported_meshes(import.written_meshes);
                 Ok::<_, ShimError>(import.warnings)
             })
         })

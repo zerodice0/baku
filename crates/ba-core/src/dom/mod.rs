@@ -3717,7 +3717,7 @@ impl NativeEngine {
         // triangles or duplicating them into a render snapshot.
         added && meshes.par_iter().all(|&old| file.mesh_for_edit(old).is_ok_and(|mesh| {
             crate::blend_bridge::EvalCache::cage_valid_without_lowering(&mesh)
-        })) && self.validate_cages_and_transforms(&mut cages, &transforms)
+        })) && self.validate_cages_and_transforms_impl(&mut cages, &transforms, true)
     }
 
     /// Validate imported authored data at the command rollback point. Unknown

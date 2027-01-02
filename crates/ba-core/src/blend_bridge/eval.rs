@@ -176,7 +176,7 @@ impl super::LoadedBlend {
     }
 }
 
-fn charge(remaining: &mut usize, cost: usize) -> Result<()> {
+pub(super) fn charge(remaining: &mut usize, cost: usize) -> Result<()> {
     *remaining = remaining
         .checked_sub(cost)
         .context("scene modifier work limit")?;
