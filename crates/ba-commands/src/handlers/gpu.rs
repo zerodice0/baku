@@ -46,7 +46,7 @@ use ba_supervisor::gpu_slot::{self, AcquireError, Admission, SlotRequest, VramCh
 use serde_json::{Map, Value, json};
 use std::cell::RefCell;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -279,20 +279,16 @@ pub fn expected_peak_mib() -> u64 {
     }
 }
 
-/// The pid of the Cycles worker this process drives itself, 0 when there is none.
-static DIRECT_WORKER: AtomicU32 = AtomicU32::new(0);
-
-/// Record the Cycles worker this process drives itself, so status reports name it and its
-/// VRAM counts as this process's.
+/// Record the Cycles worker this process drives itself, so its memory counts as this process's.
 pub fn direct_worker(pid: Option<u32>) {
-    DIRECT_WORKER.store(pid.unwrap_or(0), Ordering::SeqCst);
+    ba_supervisor::residency::memory::set_worker_pid(pid);
     if let Some(state) = RENDERER.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
         state["worker_pid"] = json!(pid);
     }
 }
 
 pub(crate) fn direct_worker_pid() -> Option<u32> {
-    Some(DIRECT_WORKER.load(Ordering::SeqCst)).filter(|&pid| pid != 0)
+    ba_supervisor::residency::memory::worker_pid()
 }
 
 /// This process's GPU memory, or footprint on unified memory, including its direct Cycles

@@ -474,7 +474,7 @@ impl Lease {
             .unwrap_or_else(|| Duration::from_secs(self.config.idle_shutdown_secs));
         if self.permit.requested()
             || (!limit.is_zero() && idle >= limit)
-            || memory::retire(|| {
+            || retire_for_memory(|| {
                 if !self.advertised {
                     self.permit.idle(true);
                     self.advertised = true;
@@ -1752,6 +1752,14 @@ fn release_due(
     longest.then_some((missing, vram.is_some()))
 }
 
+fn retire_for_memory(oldest: impl FnOnce() -> bool) -> bool {
+    let Some(reason) = memory::retire(oldest) else {
+        return false;
+    };
+    crate::actor_support::log(&format!("retiring renderer for host memory: {reason}"));
+    true
+}
+
 /// Report render data given back since `started`, for [`release_due`]'s shortfall.
 fn released(before: Option<u64>, started: Instant, missing: u64, vram: bool) {
     let ms = started.elapsed().as_secs_f64() * 1000.0;
@@ -2155,7 +2163,7 @@ pub fn serve() -> Result<(), String> {
                     .unwrap_or_else(|| Duration::from_secs(replica.config.idle_shutdown_secs));
                 if permit.requested()
                     || (!idle.is_zero() && last.elapsed() >= idle)
-                    || memory::retire(|| permit.oldest_idle(replica.config.max_gpu_sessions))
+                    || retire_for_memory(|| permit.oldest_idle(replica.config.max_gpu_sessions))
                 {
                     break;
                 }
@@ -2185,7 +2193,7 @@ pub fn serve() -> Result<(), String> {
             // Back-to-back warm frames don't need a probe per frame.
             if ram_check.is_none_or(|t| t.elapsed() >= Duration::from_millis(IDLE_POLL_MS as u64)) {
                 ram_check = Some(last);
-                if memory::retire(|| {
+                if retire_for_memory(|| {
                     permit.idle(true);
                     advertised = true;
                     permit.oldest_idle(replica.config.max_gpu_sessions)
