@@ -1,7 +1,7 @@
 //! `fbx_import_anim.cc`: one action per animation layer, with a slot per
 //! animated object, camera, material and shape key block.
 use super::{Import, dmat, euler_xyz, id_of, inverse, name_or, trs};
-use ba_core::dom::{Handle, Kind, Result as DomResult, ShimError};
+use ba_core::dom::{BakedFcurveKeys, Handle, Kind, Result as DomResult, ShimError};
 use glam::{DMat4, Quat};
 use std::collections::{HashMap, HashSet};
 
@@ -215,13 +215,12 @@ fn transform_curves(
     Ok(())
 }
 
-fn write(import: &mut Import, bag: Handle, curves: &[Curve]) -> DomResult<()> {
+fn write(import: &mut Import, bag: Handle, curves: &[Curve], keys: &mut BakedFcurveKeys) -> DomResult<()> {
     if curves.is_empty() {
         return Ok(());
     }
     // Input keys are sorted and the bake initializes their handles.
-    import.engine.action_channelbag_fcurves_bake(bag, curves)?;
-    Ok(())
+    import.engine.action_channelbag_fcurves_bake_shared(bag, curves, keys)
 }
 
 /// The channelbag of `target` in `action`, which it starts playing unless it
@@ -255,6 +254,7 @@ fn new_action(import: &mut Import, name: &str) -> DomResult<(Handle, Handle)> {
 pub(super) fn import(import: &mut Import, fps: f64) -> DomResult<()> {
     let scene = import.scene;
     let offset = import.options.anim_offset;
+    let mut key_cache = BakedFcurveKeys::default();
     for stack in &scene.anim_stacks {
         for layer in &stack.layers {
             let animated = gather(import, layer)?;
@@ -324,12 +324,12 @@ pub(super) fn import(import: &mut Import, fps: f64) -> DomResult<()> {
                         curves.push((path, 0, String::new(), LINEAR, keys(prop, 0, fps, offset, |v| v / 100.)));
                     }
                 }
-                write(import, bag, &curves)?;
+                write(import, bag, &curves, &mut key_cache)?;
                 if !diffuse.is_empty()
                     && let Some(tree) = import.engine.node_tree(target)?
                 {
                     let bag = channelbag(import, action, strip, tree, "NODETREE")?;
-                    write(import, bag, &diffuse)?;
+                    write(import, bag, &diffuse, &mut key_cache)?;
                 }
             }
         }

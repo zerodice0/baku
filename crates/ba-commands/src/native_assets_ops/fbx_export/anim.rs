@@ -15,6 +15,7 @@ use std::collections::{HashMap, HashSet};
 
 /// FBX ticks per second.
 pub(super) const KTIME: f64 = 46_186_158_000.0;
+const ADT_NLA_SOLO_TRACK: i64 = 1 << 0;
 
 pub(super) struct Curve {
     pub item: String,
@@ -175,7 +176,9 @@ impl FastObject {
         }
         let raw = engine.value(owner.handle)?;
         let adt = engine.value(owner.adt)?;
-        if adt.ptr("nla_tracks.first") != 0 || adt.ptr("drivers.first") != 0 {
+        if adt.ptr("nla_tracks.first") != 0 || adt.ptr("drivers.first") != 0
+            || adt.int("flag") & ADT_NLA_SOLO_TRACK != 0
+        {
             return Ok(None);
         }
         let mut current = Some(owner.handle);

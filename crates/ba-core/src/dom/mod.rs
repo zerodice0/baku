@@ -28,6 +28,7 @@ mod screen_spaces;
 mod undo;
 pub use undo::SavedScene;
 mod animation;
+pub use animation::BakedFcurveKeys;
 pub mod transform;
 pub use animation::author::{AnimationEditorRequest, KeyFilter, KeySegmentEdit, KeyValueEdit, KeyframeMerge, KeyframeOffset, KeyframePaste, KeyframeValueOffset, NlaEditTime};
 mod bulk;
