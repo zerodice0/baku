@@ -2606,29 +2606,29 @@ impl NativeEngine {
     }
 
     fn plain_mesh_scene_candidate(blend: &Blend<'static>, allow_resolved_libraries: bool) -> bool {
-        let has_external_geometry = if allow_resolved_libraries {
-            blend.linked_ids().any(|id| blend.get(id.old).is_none_or(|v| v.ty() == "ID"))
-                || crate::blend_bridge::path_dependent_assets(blend)
-        } else {
-            crate::blend_bridge::path_dependent(blend)
-        };
         if blend.ids("ME").next().is_none()
             || ["AC", "KE", "AR", "PA"].into_iter().any(|code| blend.ids(code).next().is_some())
-            || has_external_geometry
-            || ["SC", "ME", "MA", "WO", "LA", "CA", "NT"].into_iter()
-                .flat_map(|code| blend.ids(code))
-                .any(|id| id.ptr("adt") != 0
-                    || id.follow("nodetree").is_some_and(|tree| tree.ptr("adt") != 0))
             || blend.ids("OB").any(|object| {
                 let ty = object.int("type");
                 !matches!(ty, 1 | 10 | 11) || object.ptr("adt") != 0 || object.ptr("parent") != 0
                     || object.ptr("modifiers.first") != 0 || object.ptr("constraints.first") != 0
                     || (ty == 1 && !object.follow("data").is_some_and(|data| data.ty() == "Mesh"))
             })
+            || ["SC", "ME", "MA", "WO", "LA", "CA", "NT"].into_iter()
+                .flat_map(|code| blend.ids(code))
+                .any(|id| id.ptr("adt") != 0
+                    || id.follow("nodetree").is_some_and(|tree| tree.ptr("adt") != 0))
         {
             return false;
         }
-        true
+        // Only eligible scenes need a scan for external file dependencies. In
+        // particular, each object added by a curve importer already disqualifies it.
+        if allow_resolved_libraries {
+            !blend.linked_ids().any(|id| blend.get(id.old).is_none_or(|v| v.ty() == "ID"))
+                && !crate::blend_bridge::path_dependent_assets(blend)
+        } else {
+            !crate::blend_bridge::path_dependent(blend)
+        }
     }
 
     /// Keep camera, materials, transforms and scene settings on the original

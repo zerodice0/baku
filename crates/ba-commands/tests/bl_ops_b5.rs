@@ -19,7 +19,6 @@ use ba_spec::SpecRegistry;
 use crate::support::{NativeEngine, shared_engine};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 /// Stock Blender: BA_STOCK_BLENDER, default ~/opt/blender/blender.
 fn stock_blender() -> Option<PathBuf> {
@@ -641,7 +640,7 @@ fn theirs(stock: &Path, dir: &Path, name: &str, fixture: Option<&Path>, py: &str
         "{PREAMBLE_PY}\nimport bpy\n{setup}\n{py}\nprint('BL_OPS_JSON ' + json.dumps(dump(), sort_keys=True))\n"
     );
     std::fs::write(&script, source).unwrap();
-    let out = Command::new(stock)
+    let out = crate::support::stock_command(stock)
         // A stock Blender loads its own libs: cargo test puts our no-Python libusd_ms
         // on LD_LIBRARY_PATH, which must not shadow the binary's own.
         .env_remove("LD_LIBRARY_PATH")
@@ -795,7 +794,7 @@ bpy.ops.wm.save_as_mainfile(filepath=BLEND)
         blend = json!(blend.to_string_lossy()),
     );
     std::fs::write(&script, source).unwrap();
-    let out = Command::new(stock)
+    let out = crate::support::stock_command(stock)
         // A stock Blender loads its own libs: cargo test puts our no-Python libusd_ms
         // on LD_LIBRARY_PATH, which must not shadow the binary's own.
         .env_remove("LD_LIBRARY_PATH")
@@ -1736,7 +1735,7 @@ print("B5META " + json.dumps(out, sort_keys=True))
         json!(BATCH_FIVE_IDS)
     );
     std::fs::write(&script, source).unwrap();
-    let out = Command::new(stock)
+    let out = crate::support::stock_command(stock)
         // A stock Blender loads its own libs: cargo test puts our no-Python libusd_ms
         // on LD_LIBRARY_PATH, which must not shadow the binary's own.
         .env_remove("LD_LIBRARY_PATH")
@@ -1998,7 +1997,7 @@ print('BL_OPS_JSON ' + json.dumps(out, sort_keys=True))
 "#,
     );
     std::fs::write(&script, source).unwrap();
-    let out = Command::new(&stock)
+    let out = crate::support::stock_command(&stock)
         .env_remove("LD_LIBRARY_PATH")
         .env_remove("BLENDER_SYSTEM_RESOURCES")
         .env_remove("BLENDER_SYSTEM_SCRIPTS")

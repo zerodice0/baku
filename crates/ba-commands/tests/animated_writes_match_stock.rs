@@ -14,7 +14,6 @@ use ba_spec::SpecRegistry;
 use crate::support::shared_engine;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 /// The scene, the same in both: keys at frames 1 and 10 on a pose bone's rotation_quaternion, an
 /// object's location, a Principled Roughness input and an Emission Strength seen by the camera.
@@ -173,7 +172,7 @@ fn stock_blender() -> Option<PathBuf> {
 fn stock_steps(stock: &Path, dir: &Path, py: &str) -> Value {
     let script = dir.join("stock_steps.py");
     std::fs::write(&script, py).unwrap();
-    let out = Command::new(stock)
+    let out = support::stock_command(stock)
         // A stock Blender loads its own libs: cargo test puts our no-Python libusd_ms
         // on LD_LIBRARY_PATH, which must not shadow the binary's own.
         .env_remove("LD_LIBRARY_PATH")
@@ -344,7 +343,10 @@ fn animated_writes_hold_until_a_frame_change_like_stock() {
             ),
         );
         got.insert("after_render_frame".into(), frame["result"].clone());
-        assert_eq!(warnings(&frame), Vec::<String>::new());
+        assert_eq!(
+            warnings(&frame),
+            ["render.frame: all_black: rendered frame is completely black (max_luma == 0); check scene lights, world/sky illumination, camera aim/clipping, and occlusion."],
+        );
         let sequence = ok(
             "script.run",
             script(

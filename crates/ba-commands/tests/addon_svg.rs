@@ -339,7 +339,7 @@ fn stock_dump_with(stock: &Path, dir: &Path, name: &str, svg: &Path, setup: &str
         json!(svg.to_string_lossy())
     );
     std::fs::write(&script, source).unwrap();
-    let out = Command::new(stock)
+    let out = crate::support::stock_command(stock)
         .env_remove("LD_LIBRARY_PATH")
         .env_remove("BLENDER_SYSTEM_RESOURCES")
         .env_remove("BLENDER_SYSTEM_SCRIPTS")
@@ -887,7 +887,7 @@ print("SVGMETA " + json.dumps({
 "#;
     let script = dir.join("metadata.py");
     std::fs::write(&script, metadata_py).unwrap();
-    let out = Command::new(&stock)
+    let out = crate::support::stock_command(&stock)
         .env_remove("LD_LIBRARY_PATH")
         .env_remove("BLENDER_SYSTEM_RESOURCES")
         .env_remove("BLENDER_SYSTEM_SCRIPTS")
@@ -980,7 +980,7 @@ fn operator_keyword_forms_match_stock() {
     );
     let script = dir.join("files_list.py");
     std::fs::write(&script, source).unwrap();
-    let out = Command::new(&stock)
+    let out = crate::support::stock_command(&stock)
         .env_remove("LD_LIBRARY_PATH")
         .env_remove("BLENDER_SYSTEM_RESOURCES")
         .env_remove("BLENDER_SYSTEM_SCRIPTS")
@@ -1060,7 +1060,7 @@ fn stock_import_times(
         json!(svg.to_string_lossy())
     );
     std::fs::write(&script, source).unwrap();
-    let out = Command::new(stock)
+    let out = crate::support::stock_command(stock)
         .env_remove("LD_LIBRARY_PATH")
         .env_remove("BLENDER_SYSTEM_RESOURCES")
         .env_remove("BLENDER_SYSTEM_SCRIPTS")

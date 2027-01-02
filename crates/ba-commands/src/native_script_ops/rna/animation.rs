@@ -1366,7 +1366,7 @@ pub(super) fn evaluate_tagged_actions(run: &mut Run<'_>) {
     }
 }
 
-fn capture_clobbered_on_eval(run: &mut Run<'_>, action: Option<u64>) {
+pub(in crate::native_script_ops) fn capture_clobbered_on_eval(run: &mut Run<'_>, action: Option<u64>) {
     // Keep unkeyed writes in the run's report even when evaluation replaces
     // them. An F-Curve update only re-evaluates users of its tagged Action.
     let engine = &*run.engine;

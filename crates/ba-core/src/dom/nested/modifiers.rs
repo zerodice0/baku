@@ -561,6 +561,7 @@ pub(super) fn init(e: &mut Edit<'_>, key: Key, kind_id: i32) -> Result<()> {
             floats_if(e, key, ty, "merge_dist", &[0.01_f32])?;
         }
 
+        21 => int_if(e, key, ty, "flag", (1 << 3) | (1 << 4) | (1 << 5))?,
         22 => super::physics_modifiers::cloth(e, key, None)?,
         23 => {
             e.floats(key, "time_x", &[-1000.])?;

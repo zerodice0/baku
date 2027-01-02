@@ -3352,6 +3352,29 @@ impl NativeEngine {
                 let transform = decompose_object_matrix(object, &local, rotation_mode)?;
                 return self.edit(move |e| write_object_transform(e, h.key, rotation_mode, transform));
             }
+            (Kind::Object, "empty_display_type") => {
+                let Some(Enum(field, types)) = mapping(v, path) else { unreachable!() };
+                let display = string()?;
+                let display = types.iter().find(|&&(name, _)| display == name)
+                    .map(|&(_, value)| value)
+                    .ok_or_else(|| ShimError::rna_type(format!("enum {display:?} not found")))?;
+                let image = v.int("type") == 0 && display == 8;
+                let old = v.ptr("iuser");
+                return self.edit(|e| {
+                    e.int(key, field, display)?;
+                    if image && old == 0 {
+                        let user = e.add(h.owner(), "ImageUser", 1)?;
+                        e.int(user, "flag", 1)?;
+                        e.int(user, "frames", 100)?;
+                        e.int(user, "sfra", 1)?;
+                        e.ptr(key, "iuser", user.old)?;
+                    } else if !image && old != 0 {
+                        e.ptr(key, "iuser", 0)?;
+                        e.delete(Key::data(h.owner(), old))?;
+                    }
+                    Ok(())
+                });
+            }
             (Kind::Object, "rotation_mode") => {
                 let Some(Enum(_, modes)) = mapping(v, path) else { unreachable!() };
                 let mode = string()?;

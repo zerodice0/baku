@@ -99,8 +99,10 @@ function __bl5_animated_properties(strip) {
 const __BL5_FLOAT_MAX = 1.7976931348623157e308;
 
 /* An operator that reports ERROR: bpy.ops raises RuntimeError with the report's message. */
-function __bl5_report_error(message) {
-  throw new Error(message);
+function __bl5_report_error(message, cancelled = false) {
+  const error = new Error(message);
+  if (cancelled) error.code = "OPERATOR_CANCELLED_WITH_REPORT";
+  throw error;
 }
 
 /* Python's str() for the values a custom property holds, with the property's own type deciding
@@ -408,7 +410,7 @@ function __bl5_assign_literal(item, name, node) {
 
 __bl_register("sequencer.crossfade_sounds", {
   poll: function (C) {
-    const editor = __bl5_sequencer(C);
+    const editor = (C.sequencer_scene ?? C.scene)?.sequence_editor;
     if (!editor) {
       return false;
     }
@@ -416,7 +418,8 @@ __bl_register("sequencer.crossfade_sounds", {
     return !!(strip && strip.type === "SOUND");
   },
   exec: function (C) {
-    const editor = __bl5_sequencer(C);
+    const scene = C.sequencer_scene ?? C.scene;
+    const editor = scene.sequence_editor;
     let strip1 = null;
     let strip2 = null;
     for (const strip of editor.strips) {
@@ -446,7 +449,6 @@ __bl_register("sequencer.crossfade_sounds", {
       strip2.keyframe_insert("volume", { frame: strip1.right_handle });
       strip2.volume = 0;
       strip2.keyframe_insert("volume", { frame: strip2.left_handle });
-      const scene = C.sequencer_scene;
       scene.frame_set(scene.frame_current, { subframe: scene.frame_subframe });
       return ["FINISHED"];
     }
@@ -603,7 +605,7 @@ __bl_register("sequencer.fades_add", {
     return !!__bl5_sequencer(C);
   },
   exec: function (C, D, p) {
-    const scene = C.scene;
+    const scene = C.sequencer_scene ?? C.scene;
     if (!scene.animation_data) {
       scene.animation_data_create();
     }
@@ -614,7 +616,7 @@ __bl_register("sequencer.fades_add", {
 
     let strips = __bl5_selected_strips(C);
     if (strips.length === 0) {
-      __bl5_report_error("No strips selected");
+      __bl5_report_error("No strips selected", true);
     }
 
     if (p.type === "CURSOR_TO" || p.type === "CURSOR_FROM") {
@@ -622,7 +624,7 @@ __bl_register("sequencer.fades_add", {
         return strip.left_handle < scene.frame_current && scene.frame_current < strip.right_handle;
       });
       if (strips.length === 0) {
-        __bl5_report_error("Current frame not within strip framerange");
+        __bl5_report_error("Current frame not within strip framerange", true);
       }
     }
 

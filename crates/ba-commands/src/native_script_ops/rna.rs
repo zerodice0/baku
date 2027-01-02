@@ -1791,21 +1791,21 @@ fn create(args: Vec<HostValue>) -> Host {
             RnaRef::Ids(kind) => run.engine.create(*kind, &text(&args, 1)?)?,
             RnaRef::Children(owner, key) => match key.as_str() {
                 "nodes" => {
+                    let tree = run.engine.value(*owner)?.string("idname");
                     let (idname, name) = match args.get(1) {
                         Some(options @ HostValue::Object(_)) => {
                             let idname = options.get("type").and_then(HostValue::as_str)
                                 .ok_or_else(|| ShimError::value("Nodes.new(type): type must be a string"))?;
-                            (idname.to_owned(), default_node_name(idname))
+                            (idname.to_owned(), default_node_name(tree, idname))
                         }
                         _ => {
                             let idname = text(&args, 1)?;
                             let name = optional_text(&args, 2)
-                                .unwrap_or_else(|| default_node_name(&idname));
+                                .unwrap_or_else(|| default_node_name(tree, &idname));
                             (idname, name)
                         }
                     };
                     // An unregistered type would be saved as an "undefined" node without sockets.
-                    let tree = run.engine.value(*owner)?.string("idname");
                     if matches!(tree, "ShaderNodeTree" | "CompositorNodeTree" | "GeometryNodeTree" | "TextureNodeTree")
                         && ba_core::dom::NativeEngine::blender_editor_node(tree, &idname).is_none()
                     {
@@ -3188,7 +3188,7 @@ fn snapshot_iterator_result<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<
     cx.call(fallback, Val::undefined(), &[])
 }
 
-fn default_node_name(idname: &str) -> String {
+fn default_node_name(tree: &str, idname: &str) -> String {
     if let Some(name) = geometry::name(idname).or_else(|| render::name(idname)) {
         return name.into();
     }
@@ -3222,7 +3222,9 @@ fn default_node_name(idname: &str) -> String {
         "ShaderNodeMath" => "Math".into(),
         "ShaderNodeVectorMath" => "Vector Math".into(),
         "ShaderNodeValue" => "Value".into(),
-        _ => idname.into(),
+        _ => ba_core::dom::NativeEngine::blender_editor_node(tree, idname)
+            .map_or(idname, |(name, _)| name)
+            .into(),
     }
 }
 

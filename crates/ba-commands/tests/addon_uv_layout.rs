@@ -286,7 +286,7 @@ impl<'a> Env<'a> {
         }
         let script = self.dir.join("fixtures.py");
         std::fs::write(&script, FIXTURES_PY).unwrap();
-        let output = Command::new(stock_blender())
+        let output = crate::support::stock_command(stock_blender())
             // Stock runs once per test: pin Python's hash seed so multi_svg/multi_eps text output
             // (set/dict iteration in the add-on) is 100% reproducible run to run.
             .env_remove("LD_LIBRARY_PATH")
@@ -328,7 +328,7 @@ impl<'a> Env<'a> {
         kwargs["filepath"] = json!(stock_out.to_string_lossy());
         kwargs["mode"] = json!(mode);
         let args = json!({"mode": mode, "filepath": stock_out.to_string_lossy(), "kwargs": kwargs});
-        let output = Command::new(stock_blender())
+        let output = crate::support::stock_command(stock_blender())
             .env_remove("LD_LIBRARY_PATH")
             .env_remove("DYLD_LIBRARY_PATH")
             .env_remove("BLENDER_SYSTEM_RESOURCES")
@@ -1046,7 +1046,7 @@ fn schema(engine: &mut NativeEngine) {
     // The live RNA, property for property.
     let script = env.dir.join("rna.py");
     std::fs::write(&script, RNA_PY).unwrap();
-    let output = Command::new(stock_blender())
+    let output = crate::support::stock_command(stock_blender())
         .env_remove("LD_LIBRARY_PATH")
         .env_remove("DYLD_LIBRARY_PATH")
         .env_remove("BLENDER_SYSTEM_RESOURCES")
@@ -1412,7 +1412,7 @@ for mode in ("PNG", "SVG", "EPS"):
 "#;
     let script = env.dir.join("timed.py");
     std::fs::write(&script, TIMED_PY).unwrap();
-    let output = Command::new(stock_blender())
+    let output = crate::support::stock_command(stock_blender())
         .env_remove("LD_LIBRARY_PATH")
         .env_remove("DYLD_LIBRARY_PATH")
         .env_remove("BLENDER_SYSTEM_RESOURCES")

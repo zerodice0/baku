@@ -12,7 +12,6 @@ use ba_spec::SpecRegistry;
 use crate::support::NativeEngine;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 const FRAMES: i32 = 6;
 
@@ -170,7 +169,7 @@ fn encode_mp4_matches_stock_blenders_movie() {
         "session.save",
         json!({"path": blend.to_string_lossy(), "copy": true}),
     );
-    let out = Command::new(&stock)
+    let out = support::stock_command(&stock)
         // A stock Blender loads its own libs: cargo test puts our no-Python libusd_ms
         // on LD_LIBRARY_PATH, which must not shadow the binary's own.
         .env_remove("LD_LIBRARY_PATH")

@@ -342,7 +342,7 @@ pub(super) const OPS: &[Op] = &[
     Op {
         id: "rigidbody.bake_to_keyframes",
         keys: &["frame_start", "frame_end", "step"],
-        poll: active_body,
+        poll: existing_body,
         run: keyframes,
     },
     Op {

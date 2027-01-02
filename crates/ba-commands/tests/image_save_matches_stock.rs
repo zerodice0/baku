@@ -16,7 +16,6 @@ use ba_spec::{SpecRegistry, validate_params};
 use crate::support::shared_engine;
 use serde_json::{Value, json};
 use std::path::Path;
-use std::process::Command;
 
 /// A UV sphere whose emission is its UVs at strength 4 (HDR), baked (EMIT) into Atlas, a float
 /// colour image, and its object-space normals baked (NORMAL) into NormalMap, a Non-Color float
@@ -195,7 +194,7 @@ fn image_save_writes_as_stock_save_render() {
         .cloned()
         .expect("image.save");
     let files = json!(FILES).to_string();
-    let out = Command::new(support::stock_blender().expect("stock Blender (BA_STOCK_BLENDER)"))
+    let out = support::stock_command(support::stock_blender().expect("stock Blender (BA_STOCK_BLENDER)"))
         .env_remove("LD_LIBRARY_PATH")
         .env_remove("DYLD_LIBRARY_PATH")
         .env_remove("DYLD_FALLBACK_LIBRARY_PATH")

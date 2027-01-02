@@ -2505,8 +2505,8 @@ pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
             "blank render: {stats:?}"
         );
 
-        // 4. Modifying master.blend on disk after linking must still fail closed
-        //    (and a subsequent program.run must not silently re-bless the changed file).
+        // 4. Growing master.blend after linking must report a size change even after
+        //    another program.run edits the scene without reloading the library.
         let mut bytes = std::fs::read(&master_path).unwrap();
         bytes.push(0);
         std::fs::write(&master_path, &bytes).unwrap();
@@ -2530,8 +2530,9 @@ pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
             .inputs
             .verify_libraries()
             .expect_err("modified master must fail closed");
+        assert_eq!(err.code, ErrorCode::InvalidState, "{err:?}");
         assert!(
-            err.message.contains("linked library changed or missing"),
+            err.message.contains("linked library changed size"),
             "unexpected error: {}",
             err.message
         );

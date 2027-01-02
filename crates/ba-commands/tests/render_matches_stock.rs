@@ -10,7 +10,6 @@ use ba_spec::SpecRegistry;
 use crate::support::NativeEngine;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 const SCENE: &str = r#"
 const sc = C.scene;
@@ -198,7 +197,7 @@ fn render_frame_matches_stock_blender() {
             json!({"path": blend.to_string_lossy(), "copy": true}),
         );
         let prefix = dir.join(format!("stock_{label}_"));
-        let out = Command::new(&stock)
+        let out = support::stock_command(&stock)
             // A stock Blender loads its own libs: cargo test puts our no-Python libusd_ms
             // on LD_LIBRARY_PATH, which must not shadow the binary's own.
             .env_remove("LD_LIBRARY_PATH")
@@ -249,7 +248,7 @@ fn render_frame_matches_stock_blender() {
                 "render.frame",
                 json!({"frame": 1, "file_format": "JPEG", "path": ours_jpg.to_string_lossy()}),
             );
-            Command::new(&stock)
+            support::stock_command(&stock)
                 // A stock Blender loads its own libs: cargo test puts our no-Python libusd_ms
                 // on LD_LIBRARY_PATH, which must not shadow the binary's own.
                 .env_remove("LD_LIBRARY_PATH")

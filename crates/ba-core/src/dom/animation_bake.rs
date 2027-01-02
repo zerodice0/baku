@@ -15,6 +15,9 @@ fn reset_baked_keys(e: &mut Edit<'_>, curves: &[Handle]) -> Result<()> {
     let endian = e.file.header().endian;
     for curve in curves {
         let raw = e.value(curve.key)?;
+        if raw.string(fcurve_path_field(raw.file())?).ends_with("\"]") {
+            continue;
+        }
         let total = raw.int("totvert").max(0) as usize;
         let points = Key::data(curve.owner(), raw.ptr("bezt"));
         if total == 0 { continue; }
@@ -452,11 +455,17 @@ impl NativeEngine {
             }
             Ok(())
         })();
-        let restore = if seek { self.frame_set_subframe(original.0, original.1) } else { Ok(()) };
+        // Stock restores the original frame before attaching the baked action.
+        // Even the direct sampler must end pending manual animation overrides.
+        let restore = if seek || result.is_ok() {
+            self.frame_set_subframe(original.0, original.1)
+        } else {
+            Ok(())
+        };
         result?;
         restore?;
         let mut baked = false;
-        for (object, subjects, _, _) in plan {
+        for (object, mut subjects, _, _) in plan {
             if subjects.iter().all(|s| s.channels.is_empty()) {
                 continue;
             }
@@ -473,7 +482,7 @@ impl NativeEngine {
                 None
             };
             let mut groups = Vec::new();
-            for subject in subjects {
+            for subject in &mut subjects {
                 if clear_constraints {
                     for constraint in self.constraints(subject.handle)? {
                         self.remove_constraint(subject.handle, constraint)?;
@@ -482,23 +491,26 @@ impl NativeEngine {
                 if clear_parents && subject.bone.is_none() {
                     self.set_ptr(object, "parent", None)?;
                 }
+                let group = if subject.bone.is_some() {
+                    self.value(subject.handle)?.string("name").to_owned()
+                } else {
+                    "Action Bake".to_owned()
+                };
                 let mut count = 0;
-                for (path, mut keys) in subject.channels {
-                    if clean {
+                for (path, keys) in &mut subject.channels {
+                    let custom = path.starts_with('[');
+                    let mut keys = std::mem::take(keys);
+                    if clean && !custom {
                         clean_keys(&mut keys);
                     }
                     if new_action.is_some() {
                         count += keys.first().map_or(0, |(_, values)| values.len());
                     }
-                    self.keyframes_insert(subject.handle, &path, &keys)?;
+                    self.keyframes_insert_with_group(subject.handle, path, &keys,
+                        custom, (custom && new_action.is_none()).then_some(group.as_str()))?;
                 }
                 if count != 0 {
-                    let name = if subject.bone.is_some() {
-                        self.value(subject.handle)?.string("name")
-                    } else {
-                        "Action Bake"
-                    };
-                    groups.push((name.to_owned(), count));
+                    groups.push((group, count));
                 }
             }
             if let Some(action) = new_action {
@@ -510,6 +522,24 @@ impl NativeEngine {
                 self.group_new_action_curves(bag, &groups)?;
                 let curves = self.collection_items(bag, "fcurves")?;
                 self.edit(|e| reset_baked_keys(e, &curves))?;
+            }
+            let frame = original.0 as f32 + original.1;
+            for subject in subjects {
+                let paths = ["location", rotation_path(subject.mode), "scale"];
+                for path in paths {
+                    if !subject.channels.contains_key(path) {
+                        continue;
+                    }
+                    let mut values = self.property_values(subject.handle, path)?;
+                    if let Some(sample) = self.animated_values_at(subject.handle, path, values.len(), frame)? {
+                        for (value, sample) in values.iter_mut().zip(sample) {
+                            if let Some(sample) = sample {
+                                *value = sample;
+                            }
+                        }
+                        self.set_animated_sample_for_keyframe(subject.handle, path, serde_json::json!(values))?;
+                    }
+                }
             }
         }
         Ok(baked)

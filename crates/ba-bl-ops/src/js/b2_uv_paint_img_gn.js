@@ -501,7 +501,7 @@ function __bl2_auto_align_nodes(tree) {
   const y_gap = 180;
   let output_node = null;
   for (const node of tree.nodes) {
-    if (node.type === "OUTPUT_MATERIAL" || node.type === "GROUP_OUTPUT") {
+    if (node.bl_idname === "ShaderNodeOutputMaterial" || node.bl_idname === "NodeGroupOutput") {
       output_node = node;
       break;
     }

@@ -2157,6 +2157,17 @@ impl NativeEngine {
         path: &str,
         keys: &[(f64, Vec<f32>)],
     ) -> Result<()> {
+        self.keyframes_insert_with_group(h, path, keys, false, None)
+    }
+
+    fn keyframes_insert_with_group(
+        &mut self,
+        h: Handle,
+        path: &str,
+        keys: &[(f64, Vec<f32>)],
+        bezier: bool,
+        group: Option<&str>,
+    ) -> Result<()> {
         if path.is_empty() || path.contains('\0') || path.len() > 4096 {
             return Err(ShimError::value("invalid animation data path"));
         }
@@ -2200,8 +2211,37 @@ impl NativeEngine {
             .collect();
         self.edit(move |e| {
             let mut container = prepared_container(e, &owner)?;
+            let first_new = container.curves.len();
             for (array_index, keys) in components.iter().enumerate() {
-                upsert_curve_keys(e, &mut container, &action_path, array_index as i32, keys, discrete, false)?;
+                let array_index = array_index as i32;
+                if bezier {
+                    let point = |&(frame, value): &(f32, f32)| KeyData {
+                        interpolation: if discrete { 0 } else { 2 },
+                        ..KeyData::new(frame, value)
+                    };
+                    if let Some(curve) = container.curves.iter_mut()
+                        .find(|curve| curve.path == action_path && curve_matches(curve.array_index, array_index))
+                    {
+                        for key in keys.iter().map(point) {
+                            insert_key(&mut curve.keys, key);
+                        }
+                        update_fcurve(e, container.namespace_owner, curve)?;
+                    } else {
+                        insert_curve_keys(e, &mut container, &action_path, array_index,
+                            keys.iter().map(point).collect(), false)?;
+                    }
+                } else {
+                    upsert_curve_keys(e, &mut container, &action_path, array_index, keys, discrete, false)?;
+                }
+            }
+            if let Some(group) = group
+                && container.layered && first_new < container.curves.len()
+            {
+                let curves = &container.curves[first_new..];
+                let count = curves.len();
+                let at = extend_channel_group(e, container.owner_key, first_new,
+                    curves.iter().map(|curve| curve.addr), group)?;
+                container.curves[at..].rotate_right(count);
             }
             finalize_container(e, &container)?;
             Ok(())

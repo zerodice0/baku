@@ -158,6 +158,13 @@ impl Canvas {
             return;
         }
         let src = [color[0], color[1], color[2], opacity];
+        let over_clear = [
+            Self::quantize(color[0] * opacity),
+            Self::quantize(color[1] * opacity),
+            Self::quantize(color[2] * opacity),
+            Self::quantize(opacity),
+        ];
+        let inclusive = [top_left(b, c), top_left(c, a), top_left(a, b)];
         for y in min_y..max_y as usize {
             let py = y as f64 + 0.5;
             for x in min_x..max_x as usize {
@@ -169,13 +176,18 @@ impl Canvas {
                 if e0 < 0.0 || e1 < 0.0 || e2 < 0.0 {
                     continue;
                 }
-                if (e0 == 0.0 && !top_left(b, c))
-                    || (e1 == 0.0 && !top_left(c, a))
-                    || (e2 == 0.0 && !top_left(a, b))
+                if (e0 == 0.0 && !inclusive[0])
+                    || (e1 == 0.0 && !inclusive[1])
+                    || (e2 == 0.0 && !inclusive[2])
                 {
                     continue;
                 }
-                self.blend(x, y, src);
+                let dst = &mut self.pixels.as_chunks_mut::<4>().0[y * self.width + x];
+                if *dst == [0; 4] {
+                    *dst = over_clear;
+                } else {
+                    self.blend(x, y, src);
+                }
             }
         }
     }

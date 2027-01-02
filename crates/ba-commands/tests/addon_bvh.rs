@@ -363,7 +363,7 @@ results['meta'] = {idname: op_meta(idname) for idname in ('import_anim.bvh', 'ex
 print('BVH_JSON ' + json.dumps(results, sort_keys=True))
 "#;
     std::fs::write(&script_path, format!("{header}{PY_DUMP}{tail}")).unwrap();
-    let out = Command::new(stock_blender())
+    let out = crate::support::stock_command(stock_blender())
         // A stock Blender loads its own libs: cargo test puts our no-Python libusd_ms on
         // LD_LIBRARY_PATH, which must not shadow the binary's own.
         .env_remove("LD_LIBRARY_PATH")
@@ -1062,7 +1062,7 @@ fn performance_run(engine: &mut NativeEngine) {
             out = out_stock.to_string_lossy()
         );
         std::fs::write(&script_path, script).unwrap();
-        let out = Command::new(stock_blender())
+        let out = crate::support::stock_command(stock_blender())
             .env_remove("LD_LIBRARY_PATH")
             .env_remove("BLENDER_SYSTEM_RESOURCES")
             .env_remove("BLENDER_SYSTEM_SCRIPTS")

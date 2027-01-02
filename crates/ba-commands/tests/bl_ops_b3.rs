@@ -28,7 +28,6 @@ use ba_spec::SpecRegistry;
 use crate::support::{NativeEngine, shared_engine};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 /// Stock Blender: BA_STOCK_BLENDER, default ~/opt/blender/blender.
 fn stock_blender() -> Option<PathBuf> {
@@ -552,15 +551,7 @@ fn theirs(stock: &Path, dir: &Path, name: &str, py: &str) -> Value {
         "{PREAMBLE_PY}\nimport bpy\nbpy.ops.wm.read_factory_settings(use_empty=True)\n{py}\nprint('BL_OPS_JSON ' + json.dumps(dump(), sort_keys=True))\n"
     );
     std::fs::write(&script, source).unwrap();
-    let out = Command::new(stock)
-        // A stock Blender loads its own libs: cargo test puts our no-Python libusd_ms
-        // on LD_LIBRARY_PATH, which must not shadow the binary's own.
-        .env_remove("LD_LIBRARY_PATH")
-        .env_remove("BLENDER_SYSTEM_RESOURCES")
-        .env_remove("BLENDER_SYSTEM_SCRIPTS")
-        .env_remove("BLENDER_SYSTEM_DATAFILES")
-        .env_remove("BLENDER_SYSTEM_PYTHON")
-        .env_remove("OCIO")
+    let out = crate::support::stock_command(stock)
         .args([
             "-b",
             "--factory-startup",
@@ -602,34 +593,6 @@ fn parity(
     got
 }
 
-/// A background session has no UI, so a port that needs the system datafiles gets them from
-/// BLENDER_SYSTEM_DATAFILES or BLENDER_SYSTEM_RESOURCES (falling back to stock Blender's
-/// ~/opt/blender/5.3/datafiles or ~/opt/baku/lib/5.3/datafiles).
-fn shipped_datafiles() -> PathBuf {
-    let fallback = std::env::var_os("HOME").and_then(|home| {
-        let home = PathBuf::from(home);
-        [
-            home.join("opt/blender/5.3/datafiles"),
-            home.join("opt/baku/lib/5.3/datafiles"),
-        ]
-        .into_iter()
-        .find(|cand| cand.is_dir())
-    });
-    let datafiles = match (
-        std::env::var_os("BLENDER_SYSTEM_DATAFILES").map(PathBuf::from),
-        std::env::var_os("BLENDER_SYSTEM_RESOURCES").map(PathBuf::from),
-    ) {
-        (Some(dir), _) => dir,
-        (None, Some(dir)) => dir.join("datafiles"),
-        (None, None) => fallback.unwrap_or_else(|| PathBuf::from("5.3/datafiles")),
-    };
-    assert!(
-        datafiles.is_dir(),
-        "the distribution's datafiles are not at {} (set BLENDER_SYSTEM_DATAFILES or BLENDER_SYSTEM_RESOURCES)",
-        datafiles.display()
-    );
-    datafiles
-}
 /// The JavaScript half of the dump, member for member the same as PREAMBLE_PY.
 const PREAMBLE_JS: &str = r#"
 const __case = {error: null, extra: null};
@@ -945,12 +908,17 @@ function dump() {
 #[test]
 fn batch_three_operators_match_stock_blender() {
     let Some(stock) = stock_blender() else { return; };
+    if !crate::support::in_fresh_process() {
+        return;
+    }
+    let datafiles = std::env::var_os("BLENDER_SYSTEM_DATAFILES").map(PathBuf::from)
+        .unwrap_or_else(|| crate::support::stock_datafiles(&stock));
+    assert!(datafiles.is_dir(), "Blender datafiles do not exist: {}", datafiles.display());
+    // This isolated test process is the only consumer of the override.
+    unsafe { std::env::set_var("BLENDER_SYSTEM_DATAFILES", datafiles) };
     let dir = std::env::temp_dir().join(format!("ba_bl_ops_b3_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    // Resolve (and assert) the distribution's datafiles: the operators read them from the
-    // environment, so nothing is linked or written into the target tree.
-    shipped_datafiles();
     shared_engine(move |eng| {
         let mut state = SessionState::new("teartest-bl-ops-b3");
         let mut cfg = BaConfig {
@@ -1040,7 +1008,7 @@ fn batch_three_operators_match_stock_blender() {
             "const gp = D.grease_pencils.new('GP');\nconst go = D.objects.new('GP', gp);\nC.scene.collection.objects.link(go);\ngp.layers.new('Only');\n_select(['GP'], 'GP');\nconst errors = {};\ntry { errors.above = bpy.ops.grease_pencil.relative_layer_mask_add({}); }\ncatch (error) { errors.above = String(error.message); }\n_box('A', [1.0, 1.0, 1.0]);\n_select(['A'], 'A');\ntry { bpy.ops.grease_pencil.relative_layer_mask_add({}); errors.mesh = 'ok'; }\ncatch (error) { const message = String(error && error.message); errors.mesh = message.indexOf('poll') >= 0 ? 'poll_failed' : message; }\n__case.error = errors;",
         );
         // The environment still names the distribution's datafiles: nothing was linked.
-        assert!(shipped_datafiles().is_dir());
+        assert!(std::env::var_os("BLENDER_SYSTEM_DATAFILES").is_some_and(|path| PathBuf::from(path).is_dir()));
     });
 }
 
@@ -1218,7 +1186,7 @@ print("BL_OPS_JSON " + json.dumps(out, sort_keys=True))
 "#,
     )
     .unwrap();
-    let out = Command::new(&stock)
+    let out = crate::support::stock_command(&stock)
         // A stock Blender loads its own libs: cargo test puts our no-Python libusd_ms
         // on LD_LIBRARY_PATH, which must not shadow the binary's own.
         .env_remove("LD_LIBRARY_PATH")
@@ -1397,7 +1365,7 @@ print("BL_OPS_JSON " + json.dumps(out, sort_keys=True))
 "#,
     )
     .unwrap();
-    let out = Command::new(&stock)
+    let out = crate::support::stock_command(&stock)
         // A stock Blender loads its own libs: cargo test puts our no-Python libusd_ms
         // on LD_LIBRARY_PATH, which must not shadow the binary's own.
         .env_remove("LD_LIBRARY_PATH")

@@ -9,7 +9,8 @@
 pub use ba_commands::NativeEngine;
 
 use serde_json::{Value, json};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 
 pub fn shared_engine<R>(f: impl FnOnce(&mut NativeEngine) -> R) -> R {
     let mut engine = NativeEngine::new().expect("NativeEngine::new");
@@ -61,6 +62,47 @@ pub fn stock_blender() -> Option<PathBuf> {
         .join("blender")
         .join(exe);
     path.is_file().then_some(path)
+}
+
+/// Use stock Blender's own resources and stable English RNA/operator messages.
+pub fn stock_command(stock: impl AsRef<Path>) -> Command {
+    let mut command = Command::new(stock.as_ref());
+    command
+        .env_remove("LD_LIBRARY_PATH")
+        .env_remove("DYLD_LIBRARY_PATH")
+        .env_remove("BLENDER_SYSTEM_RESOURCES")
+        .env_remove("BLENDER_SYSTEM_SCRIPTS")
+        .env_remove("BLENDER_SYSTEM_DATAFILES")
+        .env_remove("BLENDER_SYSTEM_PYTHON")
+        .env_remove("OCIO")
+        .env("LANG", "C")
+        .env("LC_ALL", "C");
+    command
+}
+
+/// Query Blender rather than assuming the executable and its resources share a directory.
+pub fn stock_datafiles(stock: &Path) -> PathBuf {
+    const MARKER: &str = "BA_STOCK_DATAFILES ";
+    let output = stock_command(stock)
+        .args([
+            "-b", "--factory-startup", "--python-exit-code", "1", "--python-expr",
+            "import bpy; print('BA_STOCK_DATAFILES ' + bpy.utils.system_resource('DATAFILES'))",
+        ])
+        .output()
+        .expect("query stock Blender's datafiles");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "cannot query stock Blender's datafiles: {stdout}{}",
+        String::from_utf8_lossy(&output.stderr),
+    );
+    let path = stdout
+        .lines()
+        .find_map(|line| line.strip_prefix(MARKER))
+        .map(PathBuf::from)
+        .expect("stock Blender did not report its datafiles");
+    assert!(path.is_dir(), "stock Blender's datafiles do not exist: {}", path.display());
+    path
 }
 
 /// Re-run the current test in its own OS process when invoked under plain `cargo test`

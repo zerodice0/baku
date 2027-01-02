@@ -1154,8 +1154,18 @@ fn chunks(count: usize) -> impl Iterator<Item = Range<usize>> {
     (0..count).step_by(CHUNK).map(move |start| start..(start + CHUNK).min(count))
 }
 
-fn push_int(out: &mut Vec<u8>, value: u64) {
-    out.extend_from_slice(itoa::Buffer::new().format(value).as_bytes());
+fn push_int(out: &mut Vec<u8>, mut value: u64) {
+    let mut digits = [0u8; 20];
+    let mut at = digits.len();
+    loop {
+        at -= 1;
+        digits[at] = b'0' + (value % 10) as u8;
+        value /= 10;
+        if value == 0 {
+            break;
+        }
+    }
+    out.extend_from_slice(&digits[at..]);
 }
 
 /// `value` with `DIGITS` decimals, rounded as `printf` rounds it: an `f32`
@@ -1170,18 +1180,15 @@ fn push_fixed<const DIGITS: u32>(out: &mut Vec<u8>, value: f32) {
     if value.is_sign_negative() {
         out.push(b'-');
     }
-    let mut buffer = itoa::Buffer::new();
-    let digits = buffer.format(scaled as u64).as_bytes();
-    let decimals = DIGITS as usize;
-    if digits.len() > decimals {
-        let (whole, fraction) = digits.split_at(digits.len() - decimals);
-        out.extend_from_slice(whole);
-        out.push(b'.');
-        out.extend_from_slice(fraction);
-    } else {
-        out.extend_from_slice(b"0.");
-        out.resize(out.len() + decimals - digits.len(), b'0');
-        out.extend_from_slice(digits);
+    let scaled = scaled as u64;
+    push_int(out, scaled / unit);
+    out.push(b'.');
+    let mut fraction = scaled % unit;
+    let start = out.len();
+    out.resize(start + DIGITS as usize, b'0');
+    for slot in out[start..].iter_mut().rev() {
+        *slot = b'0' + (fraction % 10) as u8;
+        fraction /= 10;
     }
 }
 

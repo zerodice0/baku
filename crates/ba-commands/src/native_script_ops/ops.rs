@@ -1664,8 +1664,13 @@ pub(super) fn call(args: Vec<HostValue>) -> Result<HostValue, HostValue> {
                     return Err(report);
                 }
             };
-            if status=="FINISHED" && matches!(op.as_str(),"clip.change_frame"|"screen.frame_jump"|"screen.frame_offset"|"screen.time_jump"|"screen.marker_jump"|"screen.keyframe_jump") {
-                replay_at_frame(run,previous);
+            if status == "FINISHED" {
+                if matches!(op.as_str(), "clip.change_frame" | "screen.frame_jump" | "screen.frame_offset" | "screen.time_jump" | "screen.marker_jump" | "screen.keyframe_jump") {
+                    replay_at_frame(run, previous);
+                } else if op == "nla.bake" {
+                    run.pending_actions.retain(|_, (_, tagged)| !*tagged);
+                    super::rna::animation::capture_clobbered_on_eval(run, None);
+                }
             }
             Ok(status)
         })()

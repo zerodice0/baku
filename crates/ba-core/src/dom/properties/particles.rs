@@ -291,7 +291,6 @@ pub(super) fn mapping(record: Record<'_>, name: &str) -> Option<Field> {
         ("ParticleSettings", "time_tweak") => Number("timetweak", 0., 100.),
         ("ParticleSettings", "subframes") => Int("subframes", 0, 1000),
         ("ParticleSettings", "use_adaptive_subframes") => Bit("time_flag", 1),
-        ("ParticleSettings", "use_unborn") => Bit("flag", 1 << 5),
         ("ParticleSettings", "use_dead") => Bit("flag", 1 << 6),
         ("ParticleSettings", "use_rotations") => Bit("flag", 1 << 9),
         ("ParticleSettings", "use_hair_bspline") => Bit("flag", 1 << 10),

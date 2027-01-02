@@ -1455,13 +1455,15 @@ impl<'a> Plan<'a> {
                     compatible_type(self.file.dna(), dna, b.sdna, &mut checked)?
                 };
                 let reloc = self.reloc.get(&i).filter(|reloc| !reloc.is_empty());
-                if i != owner && reloc.is_none() {
+                let clear_seed = node_identifier_padding(self.file.dna(), dna, b.sdna, sdna);
+                if i != owner && reloc.is_none() && clear_seed.is_none() {
                     let payload = self.file.shared_payload_at(i)
                         .ok_or(Error::Invalid("missing library data payload"))?;
                     out.emit(b.code, map[&i], sdna, b.count, payload)?;
                     continue;
                 }
                 let mut payload = self.file.payload(b).to_vec();
+                clear_node_identifier_padding(dna, sdna, &mut payload, clear_seed)?;
                 if let Some(reloc) = reloc {
                     for &(offset, dest) in reloc {
                         let addr = match dest {
@@ -2263,7 +2265,11 @@ pub(crate) fn compatible_type(
     if st.size != other.size || st.fields.len() != other.fields.len() {
         return Err(Error::Invalid("incompatible SDNA"));
     }
+    let seed_padding = node_identifier_padding(src, dst, sdna, target);
     for (a, b) in st.fields.iter().zip(&other.fields) {
+        if a.offset == b.offset && seed_padding == Some(a.offset) {
+            continue;
+        }
         if a.offset != b.offset
             || a.size != b.size
             || a.count != b.count
@@ -2281,6 +2287,43 @@ pub(crate) fn compatible_type(
     }
     Ok(target)
 }
+// Stock 5.3.1 uses these four bytes as padding; Baku's canonical schema has
+// the earlier node identifier cache in the same slot. Never import padding as
+// a live field or write a cache value into a destination's padding.
+fn node_identifier_padding(src: &Dna, dst: &Dna, source: usize, target: usize) -> Option<usize> {
+    if src.structure(source)?.name != "bNodeTree" || dst.structure(target)?.name != "bNodeTree" {
+        return None;
+    }
+    let find = |dna: &Dna, sdna, name, ty, count| {
+        dna.field(sdna, name)
+            .filter(|field| !field.pointer && field.size == 4 && field.count == count
+                && dna.type_name(field.ty) == ty)
+            .map(|field| field.offset)
+    };
+    let seed = |dna, sdna| find(dna, sdna, "next_node_identifier_seed", "int", 1);
+    let pad = |dna, sdna| find(dna, sdna, "_pad[4]", "char", 4);
+    if let Some(offset) = seed(src, source) {
+        (seed(dst, target).is_none() && pad(dst, target) == Some(offset)).then_some(offset)
+    } else if let Some(offset) = seed(dst, target) {
+        (pad(src, source) == Some(offset)).then_some(offset)
+    } else {
+        None
+    }
+}
+
+fn clear_node_identifier_padding(
+    dna: &Dna, sdna: usize, payload: &mut [u8], offset: Option<usize>,
+) -> Result<()> {
+    if let Some(offset) = offset {
+        let size = dna.structure(sdna).unwrap().size;
+        for row in payload.chunks_exact_mut(size) {
+            row.get_mut(offset..offset + 4)
+                .ok_or(Error::Invalid("invalid node identifier field"))?.fill(0);
+        }
+    }
+    Ok(())
+}
+
 fn read_ptr(bytes: &[u8], _width: usize, _e: Endian) -> u64 {
     u64::from_le_bytes(bytes.try_into().unwrap())
 }
@@ -3030,6 +3073,8 @@ pub fn reload_libraries_with(
                 } else {
                     compatible_type(source.dna(), dna, b.sdna, &mut checked)?
                 };
+                clear_node_identifier_padding(dna, sdna, &mut payload,
+                    node_identifier_padding(source.dna(), dna, b.sdna, sdna))?;
                 if let Some(reloc) = plan.reloc.get(&i) {
                     for &(offset, dest) in reloc {
                         let addr = match dest {
@@ -3183,6 +3228,8 @@ pub fn reload_libraries_with(
                 let owner_sdna =
                     compatible_type(source.dna(), dna, owner_block.sdna, &mut checked)?;
                 let mut owner_payload = source.payload(owner_block).to_vec();
+                clear_node_identifier_padding(dna, owner_sdna, &mut owner_payload,
+                    node_identifier_padding(source.dna(), dna, owner_block.sdna, owner_sdna))?;
                 if let Some(reloc) = plan.reloc.get(&src_owner) {
                     for &(offset, dest) in reloc {
                         let addr = match dest {
@@ -3542,6 +3589,8 @@ pub fn reload_libraries_with(
                     } else {
                         compatible_type(source.dna(), dna, b.sdna, &mut checked)?
                     };
+                    clear_node_identifier_padding(dna, sdna, &mut payload,
+                        node_identifier_padding(source.dna(), dna, b.sdna, sdna))?;
                     if let Some(reloc) = plan.reloc.get(&d) {
                         for &(offset, dest) in reloc {
                             let addr = match dest {

@@ -145,7 +145,7 @@ function __gpNodes(id, kind, group) {
   __member(p,"active",()=>__wrap(__gp("active",id,isGroup)),v=>__gp("set_active",id,v));
   __method(p,"new",(...args)=>{
     const [name,second,third]=__gpArgs(args,isGroup?["name","parent_group"]:["name","set_active","layer_group"]);
-    return __wrap(__gp("node_new",id,name??(isGroup?"GreasePencilLayerGroup":"GreasePencilLayer"),isGroup,isGroup?second:third,!isGroup&&!!second));
+    return __wrap(__gp("node_new",id,name??(isGroup?"GreasePencilLayerGroup":"GreasePencilLayer"),isGroup,isGroup?second:third,!isGroup&&(second===undefined||!!second)));
   });
   __method(p,"remove",(node,keep=false)=>__gp("node_remove",node,typeof keep==="object"?!!keep.keep_children:!!keep));
   __method(p,"move",(node,direction)=>__gp("node_move",node,direction));

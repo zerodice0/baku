@@ -16,7 +16,6 @@ use ba_spec::SpecRegistry;
 use crate::support::{NativeEngine, shared_engine};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::Instant;
 
 fn asset_export(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, ba_protocol::CommandError> {
@@ -53,7 +52,7 @@ fn stock_blender() -> Option<PathBuf> {
 /// Baku datafiles, and no inherited Blender resource overrides. Opening \`blend\` first then runs
 /// \`py\`. Returns stdout and stderr together.
 fn stock_python(stock: &Path, blend: Option<&Path>, py: &str) -> String {
-    let mut command = Command::new(stock);
+    let mut command = crate::support::stock_command(stock);
     for key in [
         "LD_LIBRARY_PATH",
         "DYLD_LIBRARY_PATH",
