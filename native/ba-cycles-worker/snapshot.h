@@ -2015,7 +2015,7 @@ static Settings populate(ccl::Scene &scene, Store &store, const fs::path &scratc
   const float fov = scene.camera->get_fov();
   float pre = fov, post = fov;
   if (camera_motion && camera_motion->lenses[0] == c.lens &&
-      scene.camera->get_camera_type() == CAMERA_PERSPECTIVE) {
+      scene.camera->get_camera_type() == ccl::CAMERA_PERSPECTIVE) {
     const float half_sensor = std::tan(0.5f * fov) * c.lens;
     pre = 2.0f * std::atan(half_sensor / camera_motion->lenses[1]);
     post = 2.0f * std::atan(half_sensor / camera_motion->lenses[2]);
