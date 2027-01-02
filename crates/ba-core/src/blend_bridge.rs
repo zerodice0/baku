@@ -3,7 +3,7 @@
 mod animation;
 pub(crate) use animation::eval_owner_channels;
 pub(crate) use animation::rna_world_with_holds;
-pub use animation::vse_audio_local_matrix;
+pub use animation::{ObjectTransformChannels, vse_audio_local_matrix};
 mod camera_light;
 mod closures;
 mod constraints;

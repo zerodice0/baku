@@ -791,6 +791,68 @@ return 1;
 }
 
 #[test]
+fn fbx_all_actions_reuses_samples_without_losing_object_transforms() {
+    shared_engine(|engine| {
+        let specs = SpecRegistry::load_all();
+        let names = HandlerRegistry::new().names();
+        let mut state = SessionState::new("test-fbx-sampled-takes");
+        let mut cfg = BaConfig::default();
+        let dir = tempfile::tempdir().unwrap();
+        engine.file_reset(64, 48, 4, 24).unwrap();
+        let mut ctx = make_ctx(engine, &mut state, &mut cfg, &specs, &names);
+        script_json(&mut ctx, r#"
+function add(name, y, end) {
+    const ob = D.objects.new(name, null);
+    C.scene.collection.objects.link(ob);
+    ob.animation_data_create();
+    const action = D.actions.new(name + "Move");
+    ob.animation_data.action = action;
+    ob.delta_location = [0,y,0];
+    ob.location = [0,0,0];
+    ob.keyframe_insert("location", {frame: 1});
+    ob.location = [end,0,0];
+    ob.keyframe_insert("location", {frame: 3});
+    return ob;
+}
+const parent = add("Parent", 1, 2);
+const child = add("Child", 3, 4);
+child.parent = parent;
+C.scene.frame_set(2);
+return 1;
+"#);
+        let path = dir.path().join("takes.fbx");
+        asset_export(&mut ctx, &json!({
+            "path": path, "format": "FBX",
+            "bake_anim_use_all_actions": true, "bake_anim_use_nla_strips": false,
+        })).unwrap();
+        let file = load_ufbx(&path);
+        assert_eq!(file.anim_stacks.len(), 4);
+        for (object, y) in [("Parent", 1.), ("Child", 3.)] {
+            for (action, x) in [("ParentMove", 2.), ("ChildMove", 4.)] {
+                let stack = file.anim_stacks.iter()
+                    .find(|s| s.element.name.as_ref() == format!("{object}|{action}")).unwrap();
+                let result = ufbx::evaluate_scene(&file, &stack.anim, stack.time_end, Default::default()).unwrap();
+                let target = result.nodes.iter().find(|n| n.element.name.as_ref() == object).unwrap();
+                let origin = if object == "Child" {
+                    let parent = target.parent.as_ref().unwrap();
+                    [parent.node_to_world.m03, parent.node_to_world.m13]
+                } else {
+                    [0.; 2]
+                };
+                let matrix = target.node_to_world;
+                assert_vec3(&format!("{object}|{action}"),
+                    [matrix.m03 - origin[0], matrix.m13 - origin[1], matrix.m23],
+                    [x, y, 0.], 1e-4);
+            }
+        }
+        assert_eq!(script_json(&mut ctx, r#"
+return [C.scene.frame_current, D.objects.get("Parent").animation_data.action.name,
+D.objects.get("Child").animation_data.action.name];
+"#), json!([2, "ParentMove", "ChildMove"]));
+    });
+}
+
+#[test]
 fn fbx_scenes_roundtrip_and_parity() {
     shared_engine(|engine| {
         let specs = SpecRegistry::load_all();

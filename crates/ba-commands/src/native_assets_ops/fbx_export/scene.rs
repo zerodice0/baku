@@ -176,6 +176,10 @@ impl Wrappers {
         self.poses.clear();
     }
 
+    pub fn cache_world(&mut self, object: usize, matrix: Mat4) {
+        self.world.insert(object, matrix);
+    }
+
     pub fn object(&mut self, engine: &NativeEngine, handle: Handle) -> Result<usize> {
         if let Some(&index) = self.by_handle.get(&handle.old()) {
             return Ok(index);

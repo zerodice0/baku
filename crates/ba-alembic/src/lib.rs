@@ -6,7 +6,7 @@ pub use subdivision::Subdivision;
 mod tests;
 mod writer;
 
-pub use ogawa::{Archive, MAX_FILE_BYTES, Object, Property, PropertyKind, metadata, read_file};
+pub use ogawa::{Archive, Object, Property, PropertyKind, metadata, read_file};
 pub use writer::{Encoder, ExportNode, Sampling, ShapeStream, UserProperty, UserValue, encode};
 
 use glam::{DMat4, DQuat, DVec3};
@@ -215,7 +215,8 @@ fn x_rotation(sign: f64) -> DMat4 {
 
 impl<'a> Archive<'a> {
     pub fn resolved(&self, mut object: Object<'a>) -> Result<Object<'a>> {
-        for _ in 0..32 {
+        let mut seen = std::collections::HashSet::new();
+        loop {
             if metadata(object.metadata, "isInstance") != Some("1") {
                 return Ok(object);
             }
@@ -227,9 +228,12 @@ impl<'a> Archive<'a> {
                     .ok_or(Error::Invalid("invalid instance source"))?,
             )
             .map_err(|_| Error::Invalid("invalid instance path"))?;
+            seen.try_reserve(1).map_err(|_| Error::Invalid("instance chain allocation failed"))?;
+            if !seen.insert(path) {
+                return Err(Error::Invalid("cyclic instance source"));
+            }
             object = self.object(path)?;
         }
-        Err(Error::Invalid("instance chain too deep"))
     }
     pub fn schema(&self, object: Object<'a>) -> Result<Option<Schema>> {
         Ok(Schema::from_metadata(self.resolved(object)?.metadata))
@@ -660,18 +664,21 @@ impl<'a> Archive<'a> {
             warnings,
         })
     }
-    fn uints(&self, p: Property<'a>, time: f64) -> Result<Vec<u32>> {
+    fn unsigned_words(&self, p: Property<'a>, time: f64) -> Result<&'a [[u8; 4]]> {
         if !matches!(p.pod, 5 | 6) || p.extent != 1 {
             return Err(Error::Invalid("incorrect integer array type"));
         }
-        let values: Vec<_> = self
-            .discrete(p, time)?
-            .chunks_exact(4)
-            .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
-            .collect();
-        if p.pod == 6 && values.iter().any(|&n| n > i32::MAX as u32) {
+        let words = self.discrete(p, time)?.as_chunks::<4>().0;
+        if p.pod == 6 && words.iter().any(|b| b[3] & 0x80 != 0) {
             return Err(Error::Invalid("negative index or count"));
         }
+        Ok(words)
+    }
+
+    fn uints(&self, p: Property<'a>, time: f64) -> Result<Vec<u32>> {
+        let words = self.unsigned_words(p, time)?;
+        let mut values = geometry_buffer(words.len())?;
+        values.extend(words.iter().copied().map(u32::from_le_bytes));
         Ok(values)
     }
     fn float_values(&self, p: Property<'a>, time: f64) -> Result<Vec<f32>> {
@@ -727,33 +734,24 @@ impl<'a> Archive<'a> {
         let stride = width * extent;
         let expanded;
         let raw = if let Some(indices) = indices {
-            let indices = self.uints(indices, time)?;
-            let bytes = indices
-                .len()
-                .checked_mul(stride)
-                .filter(|n| *n <= 64 << 20)
-                .ok_or(Error::Invalid(
-                    "expanded geometry parameter exceeds size limit",
-                ))?;
-            let row = |i: u32| {
-                let start = (i as usize)
+            let indices = self.unsigned_words(indices, time)?;
+            let bytes = indices.len().checked_mul(stride)
+                .ok_or(Error::Invalid("expanded geometry parameter size overflow"))?;
+            let row = |&i: &[u8; 4]| {
+                let start = (u32::from_le_bytes(i) as usize)
                     .checked_mul(stride)
                     .ok_or(Error::Invalid("geometry parameter index overflow"))?;
-                raw.get(start..start.saturating_add(stride))
+                raw.get(start..).and_then(|tail| tail.get(..stride))
                     .ok_or(Error::Invalid("geometry parameter index out of range"))
             };
             if entry.pod == 10 {
-                let mut values = Vec::new();
-                values.try_reserve_exact(bytes / width)
-                    .map_err(|_| Error::Invalid("geometry parameter allocation failed"))?;
+                let mut values = geometry_buffer(bytes / width)?;
                 for i in indices {
                     values.extend(row(i)?.as_chunks::<4>().0.iter().copied().map(f32::from_le_bytes));
                 }
                 return Ok(Attribute { name, scope, interpretation, extent: entry.extent, values: Values::Floats(values) });
             }
-            let mut out = Vec::new();
-            out.try_reserve_exact(bytes)
-                .map_err(|_| Error::Invalid("geometry parameter allocation failed"))?;
+            let mut out = geometry_buffer(bytes)?;
             for i in indices {
                 out.extend_from_slice(row(i)?);
             }
@@ -763,19 +761,25 @@ impl<'a> Archive<'a> {
             raw
         };
         let values = match entry.pod {
-            0 => Values::Booleans(raw.iter().map(|&b| b != 0).collect()),
-            10 => Values::Floats(
-                raw.chunks_exact(4)
-                    .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
-                    .collect(),
-            ),
-            11 => Values::Floats(
-                raw.chunks_exact(8)
-                    .map(|b| f64::from_le_bytes(b.try_into().unwrap()) as f32)
-                    .collect(),
-            ),
+            0 => {
+                let mut out = geometry_buffer(raw.len())?;
+                out.extend(raw.iter().map(|&b| b != 0));
+                Values::Booleans(out)
+            }
+            10 => {
+                let rows = raw.as_chunks::<4>().0;
+                let mut out = geometry_buffer(rows.len())?;
+                out.extend(rows.iter().copied().map(f32::from_le_bytes));
+                Values::Floats(out)
+            }
+            11 => {
+                let rows = raw.as_chunks::<8>().0;
+                let mut out = geometry_buffer(rows.len())?;
+                out.extend(rows.iter().map(|&b| f64::from_le_bytes(b) as f32));
+                Values::Floats(out)
+            }
             pod => {
-                let mut out = Vec::with_capacity(raw.len() / width);
+                let mut out = geometry_buffer(raw.len() / width)?;
                 for b in raw.chunks_exact(width) {
                     let v = match pod {
                         1 => i32::from(b[0]),
@@ -807,6 +811,13 @@ impl<'a> Archive<'a> {
             values,
         })
     }
+}
+
+fn geometry_buffer<T>(len: usize) -> Result<Vec<T>> {
+    let mut out = Vec::new();
+    out.try_reserve_exact(len)
+        .map_err(|_| Error::Invalid("geometry parameter allocation failed"))?;
+    Ok(out)
 }
 
 fn triples(raw: &[u8]) -> impl Iterator<Item = [f32; 3]> + '_ {

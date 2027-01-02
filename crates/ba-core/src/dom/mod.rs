@@ -28,6 +28,7 @@ mod screen_spaces;
 mod undo;
 pub use undo::SavedScene;
 mod animation;
+pub use animation::BakedFcurveKeys;
 pub mod transform;
 pub use animation::author::{AnimationEditorRequest, KeyFilter, KeySegmentEdit, KeyValueEdit, KeyframeMerge, KeyframeOffset, KeyframePaste, KeyframeValueOffset, NlaEditTime};
 mod bulk;
@@ -4332,6 +4333,15 @@ impl NativeEngine {
         }
         prev
     }
+    /// Whether frame sampling can use authored channels without extension writes.
+    pub fn can_sample_authored_frames(&self) -> bool {
+        !self.doc.has_frame_bindings()
+            && self.doc.pending_writes.is_empty()
+            && self.doc.pending_bind.is_none()
+            && self.doc.pending_frame.is_none()
+            && self.doc.pending_studio_props.is_empty()
+    }
+
     pub fn frame_set(&mut self, frame: i32) -> Result<()> {
         self.frame_set_subframe(frame, 0.)
     }

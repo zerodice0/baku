@@ -8,7 +8,7 @@ use ba_protocol::CommandError;
 use glam::Mat4;
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     path::{Path, PathBuf},
     time::Instant,
 };
@@ -37,7 +37,11 @@ struct Plan {
     items: Vec<Item>,
     warnings: Vec<String>,
     time_range: Option<(f64, f64)>,
-    visits: usize,
+}
+
+enum Visit<'a> {
+    Enter(Object<'a>, Option<usize>, bool),
+    Leave(Option<usize>, usize),
 }
 impl Plan {
     fn read(archive: &Archive<'_>, scale: f64, fps: f64) -> ba_alembic::Result<Self> {
@@ -45,9 +49,46 @@ impl Plan {
             items: Vec::new(),
             warnings: Vec::new(),
             time_range: archive.time_range(),
-            visits: 0,
         };
-        plan.visit(archive, archive.top(), "", None, false, scale, fps, 0)?;
+        let mut stack = vec![Visit::Enter(archive.top(), None, false)];
+        let mut ancestors = HashSet::new();
+        let mut path = String::new();
+        let allocation = |_| ba_alembic::Error::Invalid("archive hierarchy allocation failed");
+        while let Some(visit) = stack.pop() {
+            match visit {
+                Visit::Enter(object, parent, hidden) => {
+                    let id = object.group_id();
+                    if let Some(id) = id {
+                        ancestors.try_reserve(1)
+                            .map_err(|_| ba_alembic::Error::Invalid("archive ancestry allocation failed"))?;
+                        if !ancestors.insert(id) {
+                            return Err(ba_alembic::Error::Invalid("cyclic object hierarchy"));
+                        }
+                    }
+                    let len = path.len();
+                    if !object.name.is_empty() {
+                        path.try_reserve(object.name.len().checked_add(1)
+                            .ok_or(ba_alembic::Error::Invalid("object path length overflow"))?)
+                            .map_err(allocation)?;
+                        path.push('/');
+                        path.push_str(object.name);
+                    }
+                    let (parent, hidden, folded, children) = plan.visit(archive, object, &path, parent, hidden, scale, fps)?;
+                    stack.try_reserve(children.len().checked_add(1)
+                        .ok_or(ba_alembic::Error::Invalid("archive hierarchy length overflow"))?)
+                        .map_err(allocation)?;
+                    stack.push(Visit::Leave(id, len));
+                    stack.extend(children.into_iter().rev().filter(|child| folded != Some(child.name))
+                        .map(|child| Visit::Enter(child, parent, hidden)));
+                }
+                Visit::Leave(id, len) => {
+                    if let Some(id) = id {
+                        ancestors.remove(&id);
+                    }
+                    path.truncate(len);
+                }
+            }
+        }
         Ok(plan)
     }
     fn visit<'a>(
@@ -59,14 +100,7 @@ impl Plan {
         hidden: bool,
         scale: f64,
         fps: f64,
-        depth: usize,
-    ) -> ba_alembic::Result<()> {
-        self.visits += 1;
-        if depth > 128 || self.visits >= 1 << 20 || path.len() >= 4096 {
-            return Err(ba_alembic::Error::Invalid(
-                "archive hierarchy exceeds the import limit",
-            ));
-        }
+    ) -> ba_alembic::Result<(Option<usize>, bool, Option<&'a str>, Vec<Object<'a>>)> {
         let children = archive.children(object)?;
         let schema = archive.schema(object)?;
         let hidden = archive.hidden(object, 0.)?.unwrap_or(hidden);
@@ -138,7 +172,7 @@ impl Plan {
                 Some(i)
             }
             None if path.is_empty() => parent,
-            Some(Schema::FaceSet) => return Ok(()),
+            Some(Schema::FaceSet) => return Ok((parent, hidden, None, Vec::new())),
             _ => {
                 self.warnings.push(format!(
                     "Object '{path}': unsupported Alembic schema '{}'",
@@ -147,21 +181,7 @@ impl Plan {
                 parent
             }
         };
-        for child in children {
-            if folded != Some(child.name) {
-                self.visit(
-                    archive,
-                    child,
-                    &format!("{path}/{}", child.name),
-                    next_parent,
-                    hidden,
-                    scale,
-                    fps,
-                    depth + 1,
-                )?;
-            }
-        }
-        Ok(())
+        Ok((next_parent, hidden, folded, children))
     }
 }
 fn visibility_keys(
@@ -176,11 +196,8 @@ fn visibility_keys(
         stack.push(o);
         let samples = a.visibility_sample_times(o)?;
         let stop = samples.is_empty() && a.hidden(o, 0.)?.is_some();
-        if times.len() + samples.len() > 1 << 19 {
-            return Err(ba_alembic::Error::Invalid(
-                "too many animated visibility samples",
-            ));
-        }
+        times.try_reserve(samples.len())
+            .map_err(|_| ba_alembic::Error::Invalid("visibility sample allocation failed"))?;
         times.extend(samples);
         if stop {
             break;
@@ -530,9 +547,6 @@ fn import_path(
     let _ = flag(params, "validate_meshes", false)?; // Index/length validation is unconditional for memory safety.
     let parse_error =
         |e: ba_alembic::Error| failed(format!("Cannot import '{}': {e}", path.display()));
-    if std::fs::metadata(&path).is_ok_and(|meta| meta.len() > ba_alembic::MAX_FILE_BYTES) {
-        return Err(parse_error(ba_alembic::Error::Invalid("archive exceeds the size limit")));
-    }
     let io = ba_core::dom::file_phase("alembic.read");
     let bytes = ctx.files.read_input(&path)?;
     drop(io);

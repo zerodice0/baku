@@ -7,9 +7,9 @@
 //! blend bridge, so every edit here is real `.blend` animation data.
 
 use super::{Edit, Handle, Key, Kind, NativeEngine, Result, ShimError, unique_name};
-use ba_blend::{Blend, Endian, Value};
+use ba_blend::{Blend, Endian, Value, codec::BlockPayload};
 use rayon::prelude::*;
-use std::collections::HashSet;
+use std::{borrow::Borrow, collections::HashSet, hash::{Hash, Hasher}};
 
 #[path = "animation_author.rs"]
 pub(super) mod author;
@@ -650,6 +650,38 @@ fn render_curve_flags(path: &str) -> i64 {
         "render.motion_blur_position" => INTEGER | DISCRETE,
         "cycles.samples" => INTEGER,
         _ => 0,
+    }
+}
+
+/// Reuse immutable BezTriple bytes while appending a batch of independent curves.
+#[derive(Default)]
+pub struct BakedFcurveKeys(HashSet<SharedKeyBytes>);
+
+#[derive(PartialEq)]
+struct SharedKeyBytes(BlockPayload);
+
+impl Eq for SharedKeyBytes {}
+
+impl Borrow<[u8]> for SharedKeyBytes {
+    fn borrow(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl Hash for SharedKeyBytes {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.0[..].hash(state);
+    }
+}
+
+impl BakedFcurveKeys {
+    fn share(&mut self, bytes: Vec<u8>) -> BlockPayload {
+        if let Some(keys) = self.0.get(bytes.as_slice()) {
+            return keys.0.clone();
+        }
+        let keys = BlockPayload::from(bytes);
+        self.0.insert(SharedKeyBytes(keys.clone()));
+        keys
     }
 }
 
@@ -2426,6 +2458,26 @@ impl NativeEngine {
         bag: Handle,
         curves: &[(String, i32, String, u8, Vec<[f32; 2]>)],
     ) -> Result<Vec<Handle>> {
+        self.bake_channelbag_fcurves(bag, curves, None)?
+            .into_iter().map(|key| self.handle(key)).collect()
+    }
+
+    pub fn action_channelbag_fcurves_bake_shared(
+        &mut self,
+        bag: Handle,
+        curves: &[(String, i32, String, u8, Vec<[f32; 2]>)],
+        keys: &mut BakedFcurveKeys,
+    ) -> Result<()> {
+        self.bake_channelbag_fcurves(bag, curves, Some(keys))?;
+        Ok(())
+    }
+
+    fn bake_channelbag_fcurves(
+        &mut self,
+        bag: Handle,
+        curves: &[(String, i32, String, u8, Vec<[f32; 2]>)],
+        mut key_cache: Option<&mut BakedFcurveKeys>,
+    ) -> Result<Vec<Key>> {
         if self.value(bag)?.ty() != "ActionChannelBag" {
             return Err(ShimError::invalid("expected an ActionChannelBag"));
         }
@@ -2436,12 +2488,14 @@ impl NativeEngine {
             return Err(ShimError::value("invalid F-Curve data"));
         }
         self.writable(bag)?;
-        let keys = self.edit(|e| {
+        self.edit(|e| {
+            let owner = bag.owner();
             let mut all = bag.key.value(e.file).map_or_else(
                 |_| Vec::new(),
                 |value| value_addr_array(e.file, value, "fcurve_array", "fcurve_array_num"),
             );
-            let mut created = Vec::with_capacity(curves.len());
+            let keep_handles = key_cache.is_none();
+            let mut created = Vec::with_capacity(if keep_handles { curves.len() } else { 0 });
             for (path, index, group, interpolation, points) in curves {
                 // Constant keys keep no handles; the rest take automatic ones.
                 let auto = *interpolation != 0;
@@ -2456,7 +2510,16 @@ impl NativeEngine {
                         ..KeyData::new(frame, value)
                     })
                     .collect();
-                let curve = create_fcurve(e, bag.owner(), path, *index, &data)?.key;
+                let curve = if let Some(cache) = key_cache.as_deref_mut().filter(|_| !data.is_empty()) {
+                    let path_field = fcurve_path_field(e.file)?;
+                    let (layout, payload) = encode_bezts(
+                        || bez_layout(e.file), e.file.header().endian, &data, true, false, true,
+                    )?;
+                    let keys = e.add_shared_data(owner, layout.sdna, data.len(), cache.share(payload))?;
+                    write_new_fcurve(e, owner, path, path_field, *index, data.len(), keys.old)?
+                } else {
+                    create_fcurve(e, owner, path, *index, &data)?
+                }.key;
                 if group.is_empty() {
                     all.push(curve.old);
                 } else {
@@ -2464,12 +2527,13 @@ impl NativeEngine {
                     let at = extend_channel_group(e, bag.key, all.len(), std::iter::once(curve.old), name)?;
                     all.insert(at, curve.old);
                 }
-                created.push(curve);
+                if keep_handles {
+                    created.push(curve);
+                }
             }
-            write_ptr_array(e, bag.owner(), bag.key, "fcurve_array", "fcurve_array_num", &all)?;
+            write_ptr_array(e, owner, bag.key, "fcurve_array", "fcurve_array_num", &all)?;
             Ok(created)
-        })?;
-        keys.into_iter().map(|key| self.handle(key)).collect()
+        })
     }
     /// Insert cubic Hermite vector keys with derivatives per frame.
     pub fn cubic_vector_keys(
@@ -4541,6 +4605,48 @@ mod tests {
     fn action_curves(engine: &NativeEngine, slot: i32) -> Vec<ba_blend::rig::FCurve> {
         let action = engine.document().actions().next().expect("action exists");
         action.slot_fcurves(slot).cloned().collect()
+    }
+
+    #[test]
+    fn shared_baked_keys_save_identically_and_edit_independently() -> Result<()> {
+        fn add_curves(engine: &mut NativeEngine, mut cache: Option<&mut BakedFcurveKeys>) -> Result<Vec<Handle>> {
+            let mut handles = Vec::new();
+            for name in ["First", "Second"] {
+                let action = engine.create(Kind::Action, name)?;
+                let slot = engine.action_slot_new(action, "OBJECT", name)?;
+                let layer = engine.action_layer_new(action, "Layer")?;
+                let strip = engine.action_strip_new(layer, "KEYFRAME")?;
+                let bag = engine.action_channelbag(strip, slot, true)?.unwrap();
+                let curves = [("location".into(), 0, "Object".into(), 1, vec![[1., 2.], [5., -1.], [9., 0.]])];
+                if let Some(keys) = cache.as_deref_mut() {
+                    engine.action_channelbag_fcurves_bake_shared(bag, &curves, keys)?;
+                    let bag = engine.value(bag)?;
+                    let keys = value_addr_array(bag.file(), bag, "fcurve_array", "fcurve_array_num");
+                    handles.push(engine.handle(Key::data(action.owner(), keys[0]))?);
+                } else {
+                    handles.extend(engine.action_channelbag_fcurves_bake(bag, &curves)?);
+                }
+            }
+            Ok(handles)
+        }
+        let mut plain = NativeEngine::new()?;
+        let mut shared = NativeEngine::from_bytes(plain.exact_save())?;
+        let controls = add_curves(&mut plain, None)?;
+        let mut cache = BakedFcurveKeys::default();
+        let curves = add_curves(&mut shared, Some(&mut cache))?;
+        let [a, b] = [shared.value(curves[0])?, shared.value(curves[1])?];
+        assert_ne!(a.ptr("bezt"), b.ptr("bezt"));
+        assert!(std::ptr::eq(a.data("bezt").unwrap(), b.data("bezt").unwrap()));
+        assert_eq!(plain.exact_save(), shared.exact_save());
+
+        let original = plain.fcurve_keyframe_points_get_co(controls[1])?;
+        let edited = [1., 2., 5., 8., 9., 0.];
+        plain.fcurve_keyframe_points_set_co(controls[0], &edited)?;
+        shared.fcurve_keyframe_points_set_co(curves[0], &edited)?;
+        assert_eq!(shared.fcurve_keyframe_points_get_co(curves[0])?, edited);
+        assert_eq!(shared.fcurve_keyframe_points_get_co(curves[1])?, original);
+        assert_eq!(plain.exact_save(), shared.exact_save());
+        Ok(())
     }
 
     #[test]
