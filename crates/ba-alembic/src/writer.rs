@@ -95,6 +95,38 @@ pub struct ShapeStream {
     tracks: Vec<Track>,
     face_sets: BTreeMap<String, Vec<Stored>>,
 }
+
+impl ShapeStream {
+    fn next_index(&self) -> Result<usize> {
+        if self.samples >= 1 << 19 {
+            return Err(Error::Invalid("invalid number of samples"));
+        }
+        Ok(self.samples)
+    }
+
+    /// Append references to the last sample without reading or encoding its geometry again.
+    /// Returns false if the stream has no samples yet.
+    pub fn repeat_last(&mut self) -> Result<bool> {
+        if self.next_index()? == 0 {
+            return Ok(false);
+        }
+        fn repeat(tracks: &mut [Track]) {
+            for track in tracks {
+                match &mut track.body {
+                    Body::Group(children) => repeat(children),
+                    Body::Sample { sampled: true, data, .. } => data.push(*data.last().unwrap()),
+                    Body::Sample { .. } => {}
+                }
+            }
+        }
+        repeat(&mut self.tracks);
+        for data in self.face_sets.values_mut() {
+            data.push(*data.last().unwrap());
+        }
+        self.samples += 1;
+        Ok(true)
+    }
+}
 struct Writer<W> {
     out: W,
     pos: u64,
@@ -287,10 +319,7 @@ impl<W: Write + Seek> Writer<W> {
         Ok(())
     }
     fn push(&mut self, stream: &mut ShapeStream, geometry: &Geometry) -> Result<()> {
-        let index = stream.samples;
-        if index >= 1 << 19 {
-            return Err(Error::Invalid("invalid number of samples"));
-        }
+        let index = stream.next_index()?;
         let (shape, properties) = match geometry {
             Geometry::Mesh(m) => (Shape::Mesh { subd: m.subd }, mesh_props(&[m], 2, self.pack_uv)?),
             Geometry::Curves(c) => (Shape::Curves, curve_props(&[c], 2)?),

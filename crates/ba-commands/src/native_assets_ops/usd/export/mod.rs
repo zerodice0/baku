@@ -1206,12 +1206,13 @@ pub(in super::super) fn export(
         }
         len
     };
+    drop(layer);
     drop(encode);
     let publish = ba_core::dom::file_phase("usd.publish");
     ctx.files.publish(outputs)?;
     drop(publish);
     let mut warnings = std::mem::take(&mut state.warnings);
-    scene::append_warnings(&mut warnings, ctx.engine.warnings());
+    scene::append_warnings(&mut warnings, ctx.engine.cached_evaluation_warnings());
     let mut result = json!({
         "path": path,
         "format": "usd",

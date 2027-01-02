@@ -303,8 +303,12 @@ impl<'a> FanTopology<'a> {
         let center = self.point(start);
         let direction = |i| normalize(sub(self.point(i), center));
         let mut sum = [0.; 3];
+        let mut outgoing = direction(self.next(start));
         for &i in fan {
-            let angle = corner_angle(dot(direction(self.prev(i)), direction(self.next(i))));
+            let incoming = direction(self.prev(i));
+            let angle = corner_angle(dot(incoming, outgoing));
+            // Links cross the incoming edge, which is outgoing on the next face.
+            outgoing = incoming;
             let n = self.faces[self.owner[i] as usize];
             for k in 0..3 {
                 sum[k] += n[k] * angle;

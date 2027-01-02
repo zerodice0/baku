@@ -880,6 +880,16 @@ impl NativeEngine {
         Ok(blend_bridge::eval::curve_edit_deformation(&file,object.old(),dir)?)
     }
 
+    /// Whether an export can reuse authored mesh samples across frame changes.
+    pub fn object_polygon_export_is_static(&self, object: Handle) -> Result<bool> {
+        let object = self.value(object)?;
+        Ok(!self.doc.has_frame_bindings() && self.doc.stacks.is_empty()
+            && object.ptr("id.lib") == 0 && object.ptr("modifiers.first") == 0 && object.ptr("particlesystem.first") == 0
+            && object.follow("data").is_some_and(|mesh| {
+                mesh.ty() == "Mesh" && mesh.ptr("id.lib") == 0 && mesh.ptr("key") == 0 && mesh.ptr("adt") == 0
+            }))
+    }
+
     /// Extract the object-local polygon cage used by Object.to_mesh and conversion.
     pub fn object_polygon_mesh(&self, object: Handle, evaluated: bool, warnings: &mut Vec<String>) -> Result<Option<ba_blend::mesh::Mesh>> {
         self.object_polygon_mesh_and_slots(object, evaluated, warnings, None)

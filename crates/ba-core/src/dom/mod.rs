@@ -3017,12 +3017,12 @@ impl NativeEngine {
     /// Start an export that reads sampled transforms and polygon cages, not the render graph.
     pub fn prepare_polygon_export(&mut self) -> Result<()> {
         if !self.doc.dirty || self.has_live_observers() || !self.doc.stacks.is_empty()
-            || self.save_needs_evaluation()
-            || *self.doc.lazy.polygon_path_dependent.get_or_init(|| blend_bridge::polygon_path_dependent(self.document()))
+            || self.doc.has_frame_bindings() || self.save_needs_evaluation()
+            || *self.doc.lazy.polygon_path_dependent.get_or_init(|| crate::blend_bridge::polygon_path_dependent(self.document()))
         {
             return self.depsgraph_update();
         }
-        self.prepare_evaluated_view(true)
+        Ok(())
     }
 
     pub fn flush_deferred_eval(&mut self) -> Result<()> {
@@ -3148,6 +3148,16 @@ impl NativeEngine {
     }
     pub fn warnings(&self) -> &[String] {
         self.doc.evaluation().unwrap_or(&self.doc).evaluated().warnings()
+    }
+
+    /// Warnings already available without expanding the current scene.
+    pub fn cached_evaluation_warnings(&self) -> &[String] {
+        let doc = if self.doc.dirty {
+            self.doc.lazy.flushed.get().map(Arc::as_ref)
+        } else {
+            Some(&self.doc)
+        };
+        doc.map_or(&[], |doc| doc.evaluated().warnings())
     }
     /// The evaluated BSG1 entity id of the authored scene object named `name`,
     /// distinct from any synthetic instance copies sharing that name.

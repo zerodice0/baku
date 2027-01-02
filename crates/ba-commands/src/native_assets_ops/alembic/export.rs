@@ -547,6 +547,8 @@ fn collect<W: Write + Seek>(
         }
         nodes.push(node);
     }
+    let steady_meshes = entries.iter().map(|entry| engine.object_polygon_export_is_static(entry.object))
+        .collect::<DomResult<Vec<_>>>()?;
     let mut worlds = Vec::<DMat4>::with_capacity(entries.len());
     // An unchanged frame needs a fresh graph only for evaluated inputs:
     // modifiers may read external caches even when the frame does not move.
@@ -564,7 +566,7 @@ fn collect<W: Write + Seek>(
             engine.prepare_polygon_export()?;
         }
         worlds.clear();
-        for (entry, node) in entries.iter().zip(nodes.iter_mut()) {
+        for ((entry, node), &steady_mesh) in entries.iter().zip(&mut nodes).zip(&steady_meshes) {
             let object = entry.object;
             if x {
                 let world = match entry.dupli {
@@ -589,6 +591,9 @@ fn collect<W: Write + Seek>(
             }
             if g && node.instance.is_none() {
                 let encode_failed = |e: ba_alembic::Error| ShimError::invalid(e.to_string());
+                if steady_mesh && node.stream.repeat_last().map_err(encode_failed)? {
+                    continue;
+                }
                 let mut extra = Vec::new();
                 if let Some(geometry) = sample(
                     engine,

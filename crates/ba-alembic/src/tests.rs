@@ -25,6 +25,34 @@ fn sampling() -> Sampling {
 }
 
 #[test]
+fn repeated_alembic_shape_reuses_bytes_without_changing_sample_tracks() -> Result<()> {
+    let geometry = Geometry::Mesh(Mesh {
+        positions: vec![[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]],
+        indices: vec![0, 1, 2],
+        counts: vec![3],
+        uv: Some(Attribute {
+            name: "UV".into(),
+            extent: 2,
+            scope: Scope::FaceVarying,
+            interpretation: "vector".into(),
+            values: Values::Floats(vec![0., 0., 1., 0., 0., 1.]),
+        }),
+        face_sets: vec![("Surface".into(), vec![0])],
+        ..Default::default()
+    });
+    let mut node = node("Surface", None, vec![DMat4::IDENTITY], Vec::new());
+    let mut writer = Encoder::new(std::io::Cursor::new(Vec::new()), true)?;
+    writer.push(&mut node.stream, &geometry)?;
+    assert!(node.stream.repeat_last()?);
+    let (encoded, _) = writer.finish(vec![node.clone()], sampling(), sampling())?;
+    node.stream = Default::default();
+    node.shapes = vec![geometry.clone(), geometry];
+    let expected = encode(vec![node], sampling(), sampling(), true)?;
+    assert_eq!(encoded.into_inner(), expected);
+    Ok(())
+}
+
+#[test]
 fn parity_alembic_stock_hierarchy_topology_and_attributes() -> Result<()> {
     // Blender 5.3.1 fixture: Parent keys (x,z-angle) = (0,0),(2,0.2),(5,0.5),
     // Cam local location (1,2,3); corner 2 of Surface deforms from z=0 to z=2.
