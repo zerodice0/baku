@@ -2196,6 +2196,14 @@ impl NativeEngine {
                 return Ok(columns);
             }
             let file = self.document();
+            if self.has_unevaluated_edits_only()
+                && let Some(columns) = self.doc.lazy.cold_validated.get()
+                    .and_then(|proof| proof.animated.get(&object.old()))
+                    .and_then(|sample| sample.world)
+                && self.active_scene_shows(object.old())
+            {
+                return Ok(columns);
+            }
             if self.doc.cold_edit_basis && self.value(object)?.ptr("parent") != 0
                 && self.has_unevaluated_edits_only() && !self.doc.has_frame_bindings()
                 && !super::rig_constraints::tracking_has_pending(file)

@@ -4050,6 +4050,11 @@ fn scene_frame(blend: &Blend<'_>) -> (i32, f32) {
     (frame, scene.float("r.subframe"))
 }
 
+pub(crate) fn scene_sample_time(blend: &Blend<'_>) -> (i32, u32) {
+    let (frame, subframe) = scene_frame(blend);
+    (frame, subframe.to_bits())
+}
+
 fn frame_bits(blend: &Blend<'_>) -> (u32, u32) {
     let (frame, subframe) = scene_frame(blend);
     let frame_bits = (frame as f32).to_bits();
@@ -4956,42 +4961,37 @@ pub(crate) fn materials_frame_stable(blend: &Blend<'_>) -> bool {
     true
 }
 
-/// Validate the new sample without constructing entities for unanimated IDs.
-pub(crate) fn validate_cold_animation(
-    blend: &Blend<'_>, animated: &HashSet<u64>,
-) -> bool {
-    if animated.is_empty() {
-        return true;
-    }
-    if blend.objects_with_any_pointer(["parent"]).any(|raw| animated.contains(&raw.ptr("parent"))) {
-        return false;
-    }
-    let input = eval_plan::ActionInputs::read(blend);
+#[derive(Clone, Copy)]
+pub(crate) struct ColdObjectSample {
+    pub(crate) action: u64,
+    pub(crate) world: Option<[f32; 16]>,
+}
+
+/// Validate and retain the sampled transform without constructing entities.
+pub(crate) fn sample_cold_object(
+    blend: &Blend<'_>, old: u64, input: &eval_plan::ActionInputs,
+) -> Option<ColdObjectSample> {
+    let raw = blend.get_id(old)?;
+    let action = eval_plan::transform_action(blend, raw, &input.actions)?;
+    let mut object = blend.object(old)?;
     let (frame, subframe) = scene_frame(blend);
     let mut ancestors = HashMap::new();
     let mut warnings = Vec::new();
-    animated.iter().all(|&old| {
-        let Some(raw) = blend.get(old) else { return false; };
-        let Some(adt) = raw.follow("adt") else { return false; };
-        let Some(action) = input.actions.iter().find(|action| action.old == adt.ptr("action")) else { return false; };
-        // A transform action can leave all authored geometry unchanged.
-        // Unrecognized channels, NLA and linked actions need the regular sampler.
-        if adt.ptr("nla_tracks.first") != 0 || action.all_fcurves().any(|curve| {
-            !crate::dom::eval::is_transform_animation_path(&curve.rna_path)
-        }) {
-            return false;
-        }
-        let Some(mut object) = blend.object(old) else { return false; };
-        if !matches!(raw.int("type"), 0 | 1) || !object.modifiers.is_empty()
-            || !sample_statically_parented(blend, &mut object, frame as f32 + subframe, &mut ancestors,
-                &mut warnings, (input.actions.as_slice(), input.stacks.as_ref()))
-        {
-            return false;
-        }
-        let world = Mat4::from_cols_array_2d(&object.matrix_world);
-        let det = world.determinant();
-        world.is_finite() && det.is_finite() && det != 0.
-    })
+    if !matches!(raw.int("type"), 0 | 1) || !object.modifiers.is_empty()
+        || !sample_statically_parented(blend, &mut object, frame as f32 + subframe, &mut ancestors,
+            &mut warnings, (&input.actions, &input.stacks))
+    {
+        return None;
+    }
+    let transform = matrix(world_transform(&object));
+    let det = transform.determinant();
+    if !transform.is_finite() || !det.is_finite() || det == 0. {
+        return None;
+    }
+    // Curve paths and vertex parents use more than the ancestor matrices.
+    let world = (raw.int("partype") & 15 == 0 && ancestors.values().all(|parent| parent.object_type != 2))
+        .then(|| transform.to_cols_array().map(|x| if x == 0. { 0. } else { x }));
+    Some(ColdObjectSample { action, world })
 }
 
 pub(crate) fn cold_stack_independent(blend: &Blend<'_>, old: u64) -> bool {

@@ -667,8 +667,17 @@ struct LazyDoc {
     row_dependencies: Arc<OnceLock<Option<Vec<u64>>>>,
     row_validation: Arc<OnceLock<bool>>,
     topology_validation: OnceLock<bool>,
-    cold_validated: OnceLock<()>,
+    cold_validated: OnceLock<ColdValidation>,
     viewport_modifiers: Arc<OnceLock<Option<ViewportModifierReads>>>,
+}
+
+#[derive(Clone, Default)]
+struct ColdValidation {
+    stable_shading: bool,
+    /// All object animation bindings have been discovered, not just edits.
+    frame_scope: bool,
+    /// The verified action and world matrix for this revision's sampled time.
+    animated: im::HashMap<u64, crate::blend_bridge::ColdObjectSample>,
 }
 
 type ViewportModifierReads = HashMap<u64, (eval::PolygonRead, Vec<Option<Handle>>)>;
@@ -3762,7 +3771,8 @@ impl NativeEngine {
         let previous = before.blend();
         // The full journals also drive later reads, so validating a command
         // must not consume them. Use the certified checkpoint as the frontier.
-        let touched: Option<HashSet<_>> = before.lazy.cold_validated.get().and_then(|()| {
+        let prior = before.lazy.cold_validated.get();
+        let touched: Option<HashSet<_>> = prior.and_then(|_| {
             file.touched_owners_since(previous).map(Iterator::collect)
                 .or_else(|| file.owner_revision_changes(previous).map(|owners| owners.into_iter().collect()))
         });
@@ -3771,14 +3781,8 @@ impl NativeEngine {
         }
         let changed = |old| touched.as_ref().is_none_or(|owners| owners.contains(&old));
         let previous_edits = touched.as_ref().and(before.local_edits.as_ref());
-        let changes_frame_or_shading = touched.as_ref().is_none_or(|owners| owners.iter().any(|&old| {
-            let new = file.get_id(old);
-            let old = previous.get_id(old);
-            [new, old].into_iter().flatten().any(|id| matches!(id.ty(), "Material" | "bNodeTree" | "bAction"))
-                || [new, old].into_iter().flatten().any(|id| id.ty() == "Scene")
-                    && new.map(|id| (id.int("r.cfra"), id.float("r.subframe").to_bits()))
-                        != old.map(|id| (id.int("r.cfra"), id.float("r.subframe").to_bits()))
-        }));
+        let prior = touched.as_ref().and(prior);
+        let mut proof = prior.cloned().unwrap_or_default();
         let mut cages = Vec::new();
         let world_valid = |old| {
             use glam::Mat4;
@@ -3818,30 +3822,49 @@ impl NativeEngine {
         let Some(edits) = &doc.local_edits else {
             // A certified mode-only write retains the plan revision but
             // drops evaluated document copies containing the old view state.
-            return doc.plan_rev == before.plan_rev || (doc.mesh_rows.is_some() || doc.mesh_topology.is_some())
+            let valid = doc.plan_rev == before.plan_rev || (doc.mesh_rows.is_some() || doc.mesh_topology.is_some())
                 && file.objects_with_modifiers().all(|object| {
                     crate::blend_bridge::cold_stack_independent(file, object.old())
                         && (!checked.contains(&object.ptr("data"))
                             || crate::blend_bridge::validate_cold_stack(file, object.old(), &doc.eval_cache))
                 });
+            if valid {
+                let _ = doc.lazy.cold_validated.set(ColdValidation::default());
+            }
+            return valid;
         };
         use crate::blend_bridge;
-        if !edits.child_links.is_empty() || edits.kind == LocalEditKind::Pose
-            || (changes_frame_or_shading && !blend_bridge::materials_frame_stable(file))
+        // A material owns its embedded tree; a free tree may instead be shared
+        // by a light or world. Only the first kind has a local shader proof.
+        let uncertain_shading = touched.as_ref().is_some_and(|owners| owners.iter().any(|&old| {
+            [file, previous].into_iter().filter_map(|file| file.get_id(old))
+                .any(|id| id.ty() == "bNodeTree")
+        }));
+        if !edits.child_links.is_empty() || edits.kind == LocalEditKind::Pose || uncertain_shading
+            || (!proof.stable_shading && !blend_bridge::materials_frame_stable(file))
             || !blend_bridge::validate_cold_materials(file, &doc.path, edits.material_owners.iter().copied()
-                .filter(|&old| changes_frame_or_shading || changed(old)
+                .filter(|&old| changed(old)
                     || previous_edits.is_none_or(|edits| !edits.material_owners.contains(&old))))
         {
             return false;
         }
+        proof.stable_shading = true;
         if edits.keyframes.iter().any(|&old| {
             file.get(old).and_then(|object| object.follow("adt")).and_then(|adt| adt.follow("action"))
                 .is_none_or(|action| action.int("id.us") > 1)
         }) {
             return false;
         }
-        let mut animated = std::collections::HashSet::new();
-        if edits.frame_changed && changes_frame_or_shading {
+        let time_changed = edits.frame_changed && (prior.is_none()
+            || blend_bridge::scene_sample_time(file) != blend_bridge::scene_sample_time(previous));
+        let discover_animation = edits.frame_changed && !proof.frame_scope;
+        let mut animated = HashSet::new();
+        if edits.frame_changed && (discover_animation || touched.as_ref().is_some_and(|owners| {
+            owners.iter().filter_map(|&old| file.get_id(old)).any(|id| {
+                matches!(id.ty(), "Scene" | "Camera" | "Light" | "Lamp" | "World")
+                    && (id.ptr("adt") != 0 || id.follow("nodetree").is_some_and(|tree| tree.ptr("adt") != 0))
+            })
+        })) {
             // Shape keys are excluded by the authored scope. Mesh IDs are
             // not sampled by the channel evaluator.
             if ["SC", "CA", "LA", "WO"].iter().flat_map(|code| file.ids(code))
@@ -3849,7 +3872,20 @@ impl NativeEngine {
             {
                 return false;
             }
+        }
+        if discover_animation {
             animated.extend(file.objects_with_any_pointer(["adt"]).map(|v| v.old()));
+            proof.frame_scope = true;
+        }
+        for (&old, sample) in &proof.animated {
+            if time_changed || changed(old) || changed(sample.action) {
+                animated.insert(old);
+            }
+        }
+        if proof.frame_scope && let Some(touched) = &touched {
+            animated.extend(touched.iter().copied().filter(|&old| {
+                file.get_id(old).is_some_and(|id| id.ty() == "Object" && id.ptr("adt") != 0)
+            }));
         }
         if edits.meshes.iter().any(|&old| {
             (changed(old) || previous_edits.is_none_or(|edits| !edits.meshes.contains(&old))) && !mesh_valid(old)
@@ -3858,8 +3894,9 @@ impl NativeEngine {
         }
         let mut optics = blend_bridge::ColdOptics::default();
         let mut placements = HashSet::new();
+        let mut validated = HashSet::new();
         for &old in &edits.owners {
-            if !changed(old) && !changes_frame_or_shading && previous_edits.is_some_and(|edits| edits.owners.contains(&old)) {
+            if !changed(old) && previous_edits.is_some_and(|edits| edits.owners.contains(&old)) {
                 continue;
             }
             let Some(object) = file.get(old) else {
@@ -3878,7 +3915,16 @@ impl NativeEngine {
             if object.ty() != "Object" || !matches!(object.int("type"), 0 | 1 | 10 | 11) {
                 return false;
             }
-            placements.insert(old);
+            validated.insert(old);
+            if prior.is_none() || previous.get_id(old).is_none_or(|before| {
+                before.ptr("parent") != object.ptr("parent") || before.int("partype") != object.int("partype")
+                    || before.ptr("data") != object.ptr("data")
+                    || before.string("parsubstr") != object.string("parsubstr")
+                    || before.field("parentinv").map(|v| v.bytes()) != object.field("parentinv").map(|v| v.bytes())
+                    || ba_blend::scene::local_matrix(before) != ba_blend::scene::local_matrix(object)
+            }) {
+                placements.insert(old);
+            }
             if object.ptr("adt") != 0 {
                 animated.insert(old);
             } else if !world_valid(old) {
@@ -3896,11 +3942,33 @@ impl NativeEngine {
         }
         if !placements.is_empty() && file.objects_with_any_pointer(["parent"]).any(|v| {
             let parent = v.ptr("parent");
-            placements.contains(&parent) && (!placements.contains(&v.old()) || file.get_id(parent).is_none())
+            placements.contains(&parent) && (!validated.contains(&v.old()) || file.get_id(parent).is_none())
         })
-            || !blend_bridge::validate_cold_animation(file, &animated)
         {
             return false;
+        }
+        // A newly animated parent needs a full child search. For an existing
+        // sample, only new/changed Object records can introduce such an edge.
+        if touched.as_ref().is_some_and(|owners| owners.iter().filter_map(|&old| file.get_id(old))
+            .any(|object| object.ty() == "Object" && proof.animated.contains_key(&object.ptr("parent"))))
+            || animated.iter().any(|&old| !proof.animated.contains_key(&old))
+                && file.objects_with_any_pointer(["parent"]).any(|object| {
+                    let parent = object.ptr("parent");
+                    animated.contains(&parent) && !proof.animated.contains_key(&parent)
+                })
+        {
+            return false;
+        }
+        if !animated.is_empty() {
+            let inputs = doc.eval_cache.actions(file);
+            for old in animated {
+                if file.get_id(old).is_none_or(|id| id.ty() != "Object" || id.ptr("adt") == 0) {
+                    proof.animated.remove(&old);
+                    continue;
+                }
+                let Some(sample) = blend_bridge::sample_cold_object(file, old, &inputs) else { return false; };
+                proof.animated.insert(old, sample);
+            }
         }
         // A modified mesh can be consumed by an otherwise untouched stack.
         for object in file.objects_with_modifiers() {
@@ -3914,7 +3982,11 @@ impl NativeEngine {
         }
         cages.sort_unstable();
         cages.dedup();
-        cages.into_iter().all(|old| blend_bridge::validate_cold_stack(file, old, &doc.eval_cache))
+        if !cages.into_iter().all(|old| blend_bridge::validate_cold_stack(file, old, &doc.eval_cache)) {
+            return false;
+        }
+        let _ = doc.lazy.cold_validated.set(proof);
+        true
     }
 
     /// Validate at the command boundary while its rollback point is still
@@ -3933,10 +4005,7 @@ impl NativeEngine {
             && !Arc::ptr_eq(&self.doc.lazy, &checkpoint.document.lazy)
             && self.has_deferred_eval()
             && !(imported && self.can_defer_imported_additions(&checkpoint.document))
-            && !(self.doc.cold_edit_basis && self.can_defer_cold_local_edit(&checkpoint.document) && {
-                let _ = self.doc.lazy.cold_validated.set(());
-                true
-            })
+            && !(self.doc.cold_edit_basis && self.can_defer_cold_local_edit(&checkpoint.document))
             && !self.can_defer_frame_render(&checkpoint.document)
             && !self.can_defer_armature_geometry(&checkpoint.document)
             && (self.doc.cold_edit_basis || (!self.validate_small_local_topology()?

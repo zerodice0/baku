@@ -1273,6 +1273,96 @@ fn cold_scale_after_deleted_object_keeps_validation_frontier() -> Result<()> {
 }
 
 #[test]
+fn cold_world_reads_reuse_validated_frame_and_key_samples() -> Result<()> {
+    let bytes = ResetSpec { factory: true, ..Default::default() }.encode()?;
+    let mut fixture = NativeEngine::from_bytes(&bytes)?;
+    let cube = fixture.find(Kind::Object, "Cube")?;
+    fixture.set_vec(cube, "location", &[2., 0., 0.])?;
+    fixture.keyframe_insert(cube, "location", 0, Some(1.))?;
+    fixture.set_vec(cube, "location", &[5., 0., 0.])?;
+    fixture.keyframe_insert(cube, "location", 0, Some(20.))?;
+    let bytes = fixture.exact_save();
+    let open = |cold| {
+        let file = Blend::from_reader(std::io::Cursor::new(&bytes), usize::MAX)?;
+        NativeEngine::open_blend(file, std::path::Path::new("ColdAnimation.blend"), None, None, cold)
+    };
+    let mut cold = open(true)?;
+    let mut eager = open(false)?;
+    let cold_cube = cold.find(Kind::Object, "Cube")?;
+    let eager_cube = eager.find(Kind::Object, "Cube")?;
+    let mut last = None;
+    for i in 0..10 {
+        for (engine, cube) in [(&mut cold, cold_cube), (&mut eager, eager_cube)] {
+            let before = engine.checkpoint();
+            engine.defer_edit_no_flush(|e| {
+                if i < 5 {
+                    e.frame_set_subframe(2 + i, 0.25)?;
+                } else {
+                    e.keyframe_insert(cube, "location", 0, Some(f64::from(i - 3)))?;
+                }
+                Ok(())
+            })?;
+            engine.validate_command_edits(&before)?;
+        }
+        let columns = cold.object_world_matrix(cold_cube)?;
+        eager.flush_deferred_eval()?;
+        assert_eq!(columns, eager.object_world_matrix(eager_cube)?, "edit {i}");
+        assert!(cold.doc.lazy.transforms.get().is_none(), "edit {i} solved the entire transform frame");
+        assert!(cold.has_deferred_eval(), "edit {i} published a render graph");
+        assert_eq!(cold.exact_save(), eager.exact_save(), "edit {i}");
+        if i < 5 {
+            assert_ne!(last.replace(columns), Some(columns));
+        }
+    }
+    cold.flush_deferred_eval()?;
+    assert_eq!(cold.snapshot().root(), eager.snapshot().root());
+    Ok(())
+}
+
+#[test]
+fn cold_mesh_rewire_checks_vertex_parent_consumers() -> Result<()> {
+    let mut fixture = NativeEngine::from_bytes(&ResetSpec { factory: true, ..Default::default() }.encode()?)?;
+    let cube = fixture.find(Kind::Object, "Cube")?;
+    let mesh = fixture.ptr(cube, "data")?.unwrap();
+    let replacement = fixture.copy_id(mesh)?;
+    fixture.mesh_set_float_row(replacement, "vertices", "co", 0, &[4., 1., 1.])?;
+    let mesh_name = fixture.value(replacement)?.id_name().to_owned();
+    let child = fixture.create_object("Vertex Child", None)?;
+    fixture.set_ptr(child, "parent", Some(cube))?;
+    fixture.set_json(child, "parent_type", json!("VERTEX"))?;
+    fixture.set_json(child, "parent_vertices", json!([0, 1, 2]))?;
+    let bytes = fixture.exact_save();
+    let open = |cold| {
+        let file = Blend::from_reader(std::io::Cursor::new(&bytes), usize::MAX)?;
+        NativeEngine::open_blend(file, std::path::Path::new("ColdVertexParent.blend"), None, None, cold)
+    };
+    let mut cold = open(true)?;
+    let mut eager = open(false)?;
+    for engine in [&mut cold, &mut eager] {
+        let light = engine.find(Kind::Object, "Light")?;
+        let before = engine.checkpoint();
+        engine.defer_edit_no_flush(|e| e.set_vec(light, "location", &[1., 2., 3.]))?;
+        engine.validate_command_edits(&before)?;
+    }
+    assert!(cold.has_deferred_eval());
+    let eager_child = eager.find(Kind::Object, "Vertex Child")?;
+    let original = eager.object_world_matrix(eager_child)?;
+    for engine in [&mut cold, &mut eager] {
+        let cube = engine.find(Kind::Object, "Cube")?;
+        let replacement = engine.find(Kind::Mesh, &mesh_name)?;
+        let before = engine.checkpoint();
+        engine.defer_edit_no_flush(|e| e.set_ptr(cube, "data", Some(replacement)))?;
+        engine.validate_command_edits(&before)?;
+    }
+    assert!(!cold.has_deferred_eval());
+    let world = cold.object_world_matrix(cold.find(Kind::Object, "Vertex Child")?)?;
+    assert_ne!(world, original);
+    assert_eq!(world, eager.object_world_matrix(eager_child)?);
+    assert_eq!(cold.exact_save(), eager.exact_save());
+    Ok(())
+}
+
+#[test]
 fn cold_explicit_position_update_reuses_cage_validation() -> Result<()> {
     use crate::blend_bridge::EVAL_COUNTS;
     let bytes = ResetSpec { factory: true, ..Default::default() }.encode()?;
