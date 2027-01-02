@@ -1308,6 +1308,16 @@ fn cold_world_reads_reuse_validated_frame_and_key_samples() -> Result<()> {
         eager.flush_deferred_eval()?;
         assert_eq!(columns, eager.object_world_matrix(eager_cube)?, "edit {i}");
         assert!(cold.doc.lazy.transforms.get().is_none(), "edit {i} solved the entire transform frame");
+        let copy = cold.apidata_evaluated_copy(cold.view_layer()?, None)?;
+        let expected = eager.apidata_evaluated_copy(eager.view_layer()?, None)?;
+        assert_eq!(copy.object_world_matrix(cold_cube)?, expected.object_world_matrix(eager_cube)?);
+        assert!(copy.doc.lazy.transforms.get().is_none(), "edit {i} solved the entire evaluated transform frame");
+        let (_, mesh_columns) = copy.object_authored_mesh_columns(cold_cube, true)?.unwrap();
+        let (_, expected_columns) = expected.object_authored_mesh_columns(eager_cube, true)?.unwrap();
+        assert_eq!(mesh_columns.read_words("positions", Some((0, 3))),
+            expected_columns.read_words("positions", Some((0, 3))));
+        assert_eq!(copy.object_polygon_count_columns(cold_cube)?.unwrap().columns,
+            expected.object_polygon_count_columns(eager_cube)?.unwrap().columns);
         assert!(cold.has_deferred_eval(), "edit {i} published a render graph");
         assert_eq!(cold.exact_save(), eager.exact_save(), "edit {i}");
         if i < 5 {

@@ -888,13 +888,19 @@ pub(crate) fn static_import_optics_valid(blend: &Blend<'_>, object: ba_blend::Va
     }
 }
 
-#[derive(Default)]
 pub(crate) struct ColdOptics {
     scene: Option<Scene>,
-    lights: HashSet<u64>,
+    lights: im::HashSet<u64>,
 }
 
 impl ColdOptics {
+    pub(crate) fn new(lights: im::HashSet<u64>) -> Self {
+        Self { scene: None, lights }
+    }
+
+    pub(crate) fn into_lights(self) -> im::HashSet<u64> {
+        self.lights
+    }
     pub(crate) fn validate(&mut self, blend: &Blend<'_>, object: ba_blend::Value<'_>, path: &Path) -> bool {
         if static_import_optics_valid(blend, object) {
             return true;

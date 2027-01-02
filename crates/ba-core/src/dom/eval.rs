@@ -807,6 +807,9 @@ impl NativeEngine {
             return Ok(None);
         };
         if self.has_deferred_eval() && self.doc.lazy.flushed.get().is_none()
+            && !(evaluated && self.doc.lazy.cold_validated.get().is_some()
+                && self.transaction_pending_link.is_none() && self.doc.stacks.is_empty()
+                && value.ptr("modifiers.first") == 0 && self.doc.eval_cache.validated_plain_cage(mesh))
             && !self.can_defer_graph_render()
         {
             // The eager reader still diagnoses any invalid, unvalidated edit.
@@ -2414,6 +2417,41 @@ fn modifier_input_patch(
     Some((key, offset, bytes))
 }
 
+const CHANNEL_OWNER_CODES: [&str; 7] = ["SC", "OB", "CA", "LA", "MA", "WO", "NT"];
+
+pub(super) fn is_channel_owner(code: &str, id: ba_blend::Value<'_>) -> bool {
+    id.ptr("adt") != 0 || matches!(code, "MA" | "WO" | "LA")
+        && id.follow("nodetree").is_some_and(|tree| tree.ty() == "bNodeTree" && tree.ptr("adt") != 0)
+}
+
+fn visit_channel_owners(file: &ba_blend::Blend<'_>, mut visit: impl FnMut(&str, ba_blend::Value<'_>)) {
+    for code in CHANNEL_OWNER_CODES {
+        if code == "OB" {
+            for id in file.objects_with_any_pointer(["adt"]) {
+                visit(code, id);
+            }
+        } else {
+            for id in file.ids(code).filter(|&id| is_channel_owner(code, id)) {
+                visit(code, id);
+            }
+        }
+    }
+}
+
+pub(super) fn channel_owners(file: &ba_blend::Blend<'_>) -> Vec<([u8; 2], u64)> {
+    let mut owners = Vec::new();
+    visit_channel_owners(file, |code, id| {
+        owners.push(([code.as_bytes()[0], code.as_bytes()[1]], id.old()));
+    });
+    owners
+}
+
+pub(super) fn channel_owner_at(file: &ba_blend::Blend<'_>, old: u64) -> Option<[u8; 2]> {
+    let block = file.id_block_meta(old)?;
+    let code = CHANNEL_OWNER_CODES.into_iter().find(|code| block.code[..2] == *code.as_bytes())?;
+    is_channel_owner(code, file.get_id(old)?).then(|| [block.code[0], block.code[1]])
+}
+
 fn collect_channel_patches(
     file: &ba_blend::Blend<'static>,
     adt_owners: Option<&[([u8; 2], u64)]>,
@@ -2570,17 +2608,7 @@ fn collect_channel_patches(
             }
         }
     } else {
-        for code in ["SC", "OB", "CA", "LA", "MA", "WO", "NT"] {
-            if code == "OB" {
-                for id in file.objects_with_any_pointer(["adt"]) {
-                    process_id(code, id);
-                }
-            } else {
-                for id in file.ids(code) {
-                    process_id(code, id);
-                }
-            }
-        }
+        visit_channel_owners(file, process_id);
     }
     if patches.is_empty() && flags.is_empty() {
         return None;

@@ -323,8 +323,8 @@ pub(super) struct DomCache {
 
 #[derive(Default)]
 struct CacheInner {
-    collections: HashMap<Key, Arc<CollectionData>>,
-    views: HashMap<Key, Arc<ViewData>>,
+    collections: im::HashMap<Key, Arc<CollectionData>>,
+    views: im::HashMap<Key, Arc<ViewData>>,
     // Once loaded, membership changes are indexed by object without visiting
     // unrelated IDs or decoding their pointer fields.
     object_collections_complete: bool,
@@ -427,6 +427,18 @@ fn view_data(
 }
 
 impl DomCache {
+    fn fork_topology(&self) -> Self {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        Self {
+            inner: Mutex::new(CacheInner {
+                collections: inner.collections.clone(),
+                views: inner.views.clone(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
     fn reset(&self) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.collections.clear();
@@ -678,6 +690,9 @@ struct ColdValidation {
     frame_scope: bool,
     /// The verified action and world matrix for this revision's sampled time.
     animated: im::HashMap<u64, crate::blend_bridge::ColdObjectSample>,
+    shader_lights: im::HashSet<u64>,
+    /// Raw AnimData ownership is independent of the current frame sample.
+    channel_owners: Arc<OnceLock<Vec<([u8; 2], u64)>>>,
 }
 
 type ViewportModifierReads = HashMap<u64, (eval::PolygonRead, Vec<Option<Handle>>)>;
@@ -2068,8 +2083,13 @@ impl Document {
             let doc = materialized.as_ref().unwrap_or(self);
             let actions = doc.eval_cache.actions_for_rev(doc.plan_rev);
             let owners = doc.eval_cache.adt_owners_for_rev(doc.plan_rev);
+            let owners = owners.as_deref().or_else(|| {
+                doc.lazy.cold_validated.get().map(|proof| {
+                    proof.channel_owners.get_or_init(|| eval::channel_owners(doc.blend())).as_slice()
+                })
+            });
             let sampled = eval::compute_channel_patches_blend(
-                doc.blend(), owners.as_deref(), Some(&doc.driver_state),
+                doc.blend(), owners, Some(&doc.driver_state),
                 actions.as_ref().map(|(actions, stacks)| (actions.as_slice(), stacks.as_ref())),
             )?;
             Ok(sampled.or_else(|| materialized.map(|doc| doc.blend().clone_shared())))
@@ -2719,9 +2739,18 @@ impl NativeEngine {
         }
         copy.doc.original = None;
         copy.project_state = self.project_state.clone();
-        copy.doc.cache = Arc::new(DomCache::default());
+        // Current graph copies have identical collection and Base topology,
+        // even if RNA channel patches changed evaluated visibility. Private
+        // graph writes get their own indexes on mutation. An older checkpoint
+        // cannot borrow topology indexes that may now describe another edit.
+        copy.doc.cache = Arc::new(if copy.doc.doc_generation == self.doc.doc_generation {
+            copy.doc.cache.fork_topology()
+        } else {
+            DomCache::default()
+        });
         copy.doc.lazy = Arc::new(LazyDoc {
             sampled_channels: OnceLock::from(Ok(None)),
+            cold_validated: copy.doc.lazy.cold_validated.clone(),
             transforms: Arc::clone(&copy.doc.lazy.transforms),
             polygon_frame: Arc::clone(&copy.doc.lazy.polygon_frame),
             viewport_modifiers: Arc::clone(&copy.doc.lazy.viewport_modifiers),
@@ -3783,6 +3812,18 @@ impl NativeEngine {
         let previous_edits = touched.as_ref().and(before.local_edits.as_ref());
         let prior = touched.as_ref().and(prior);
         let mut proof = prior.cloned().unwrap_or_default();
+        if let Some(owners) = touched.as_ref() {
+            if owners.iter().any(|&old| eval::channel_owner_at(file, old) != eval::channel_owner_at(previous, old)) {
+                proof.channel_owners = Arc::default();
+            }
+            // Lights share the certified shader only across Object-only
+            // writes: data, node inputs and the render settings are unchanged.
+            if !proof.shader_lights.is_empty() && owners.iter().any(|&old| {
+                [file, previous].into_iter().any(|file| file.get_id(old).is_none_or(|id| id.ty() != "Object"))
+            }) {
+                proof.shader_lights.clear();
+            }
+        }
         let mut cages = Vec::new();
         let world_valid = |old| {
             use glam::Mat4;
@@ -3892,7 +3933,7 @@ impl NativeEngine {
         }) {
             return false;
         }
-        let mut optics = blend_bridge::ColdOptics::default();
+        let mut optics = blend_bridge::ColdOptics::new(std::mem::take(&mut proof.shader_lights));
         let mut placements = HashSet::new();
         let mut validated = HashSet::new();
         for &old in &edits.owners {
@@ -3985,6 +4026,7 @@ impl NativeEngine {
         if !cages.into_iter().all(|old| blend_bridge::validate_cold_stack(file, old, &doc.eval_cache)) {
             return false;
         }
+        proof.shader_lights = optics.into_lights();
         let _ = doc.lazy.cold_validated.set(proof);
         true
     }
