@@ -1528,15 +1528,11 @@ function __script_op(id, context, data, kw, override) {
         saved = [JSON.stringify(__record_repeat_arg(kw ?? {})), __native_table_override(context, data, override) ?? "{}"];
       } catch (_) { /* A non-serializable operator invocation can run but cannot be repeated. */ }
     }
-    const out = __blops_call(id, context, data, kw, override);
+    // A reported CANCELLED result did return normally before the report was raised.
+    const out = __blops_call(id, context, data, kw, override, () => { done = true; });
     finished = record && __op_finished(out);
     done = true;
     return out;
-  } catch (error) {
-    // Blender preserves explicit CANCELLED results; an error report is thrown to the caller
-    // after the operator returns. Other exceptions still roll back the operator.
-    done = error?.code === "OPERATOR_CANCELLED_WITH_REPORT";
-    throw error;
   } finally {
     if (finished && saved !== null) __host.opend(done, id, saved[0], saved[1]);
     else __host.opend(done);

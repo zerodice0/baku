@@ -73,7 +73,7 @@ mod noise_geometry;
 #[path = "nonmesh.rs"]
 pub(super) mod nonmesh;
 #[path = "osd_limit.rs"]
-mod osd_limit;
+pub(super) mod osd_limit;
 #[path = "alembic_subd.rs"]
 pub(super) mod alembic_subd;
 pub(crate) use alembic_subd::{coarse_limit_coordinates,coarse_limit_positions};

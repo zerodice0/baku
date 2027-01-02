@@ -70,12 +70,10 @@ impl Level {
     }
 }
 
-fn build_level0(cage: &Cage) -> Option<Level> {
-    let nv = cage.vertex_count();
+fn build_level0(faces: Vec<Vec<u32>>, nv: usize, linear_boundary: bool) -> Option<Level> {
     if nv == 0 {
         return None;
     }
-    let faces: Vec<Vec<u32>> = cage.topology.faces().map(<[u32]>::to_vec).collect();
     if faces.is_empty() {
         return None;
     }
@@ -133,14 +131,14 @@ fn build_level0(cage: &Cage) -> Option<Level> {
     // Closed manifold check: every edge shared by 2 oppositely oriented faces,
     // and every vertex has a single closed 1-ring (or loose unreferenced vertex? decline).
     for ef in &edge_faces {
-        if ef.len() != 2 {
+        if ef.len() != 2 && !(linear_boundary && ef.len() == 1) {
             return None;
         }
     }
     for v in 0..nv {
         let nf = vert_faces[v].len();
         let ne = vert_edges[v].len();
-        if nf != ne || nf < 3 {
+        if !(nf == ne && nf >= 3 || linear_boundary && ne == nf + 1) {
             return None;
         }
     }
@@ -161,7 +159,9 @@ fn build_level0(cage: &Cage) -> Option<Level> {
     };
     // Verify every vertex has a valid single closed oriented 1-ring.
     for v in 0..nv as u32 {
-        order_interior_ring(&lvl, v)?;
+        if lvl.vert_faces[v as usize].len() == lvl.vert_edges[v as usize].len() {
+            order_interior_ring(&lvl, v)?;
+        }
     }
     Some(lvl)
 }
@@ -206,7 +206,7 @@ fn order_interior_ring(lvl: &Level, v: u32) -> Option<(Vec<u32>, Vec<u32>)> {
     (f == start_f).then_some((ring_edges, ring_faces))
 }
 
-fn subdivide_uniform(parent: &Level) -> Option<Level> {
+fn subdivide_uniform(parent: &Level, linear_boundary: bool) -> Option<Level> {
     let v_num = parent.nv;
     let f_num = parent.faces.len();
     let e_num = parent.edges.len();
@@ -225,19 +225,27 @@ fn subdivide_uniform(parent: &Level) -> Option<Level> {
     let mut ep_st = Vec::with_capacity(e_num);
     for (e, &[a, b]) in parent.edges.iter().enumerate() {
         let ef = &parent.edge_faces[e];
-        if ef.len() != 2 {
-            return None;
-        }
         let mut st = Stencil::default();
-        st.add(&parent.stencils[a as usize], 0.25);
-        st.add(&parent.stencils[b as usize], 0.25);
-        st.add(&fp_st[ef[0] as usize], 0.25);
-        st.add(&fp_st[ef[1] as usize], 0.25);
+        if linear_boundary && ef.len() == 1 {
+            st.add(&parent.stencils[a as usize], 0.5);
+            st.add(&parent.stencils[b as usize], 0.5);
+        } else {
+            let &[first, second] = ef.as_slice() else { return None; };
+            st.add(&parent.stencils[a as usize], 0.25);
+            st.add(&parent.stencils[b as usize], 0.25);
+            st.add(&fp_st[first as usize], 0.25);
+            st.add(&fp_st[second as usize], 0.25);
+        }
         ep_st.push(st);
     }
 
     let mut vp_st = Vec::with_capacity(v_num);
     for v in 0..v_num as u32 {
+        let vi = v as usize;
+        if linear_boundary && parent.vert_faces[vi].len() + 1 == parent.vert_edges[vi].len() {
+            vp_st.push(parent.stencils[vi].clone());
+            continue;
+        }
         let (re, rf) = order_interior_ring(parent, v)?;
         let n = rf.len() as f32;
         let inv_n2 = 1.0f32 / (n * n);
@@ -322,7 +330,7 @@ fn subdivide_uniform(parent: &Level) -> Option<Level> {
                     }
                 }
             }
-            if ef.len() != 2 {
+            if ef.len() != 2 && !(linear_boundary && ef.len() == 1) {
                 return None;
             }
             c_edge_faces.push(ef);
@@ -790,14 +798,14 @@ fn corner_offset(corner: u32) -> (u32, u32) {
 fn compile(coarse: &Cage, mesh: &Cage, levels: u32, quality: u32, max_depth: usize) -> Option<Plan> {
     // Preserve the original dimension and overflow limits.
     4usize.checked_pow(quality)?.checked_mul(coarse.topology.indices.len())?;
-    let l0 = build_level0(coarse)?;
+    let l0 = build_level0(coarse.topology.faces().map(<[u32]>::to_vec).collect(), coarse.vertex_count(), false)?;
     let has_non_quad = l0.faces.iter().any(|f| f.len() != 4);
     let q = quality as usize + usize::from(has_non_quad);
     let depth = q.min(max_depth);
     let mut lvls = Vec::with_capacity(depth + 1);
     lvls.push(l0);
     for d in 0..depth {
-        lvls.push(subdivide_uniform(&lvls[d])?);
+        lvls.push(subdivide_uniform(&lvls[d], false)?);
     }
     let vcount = mesh.vertex_count();
     let per_corner = 4usize.checked_pow(levels - 1)?;
@@ -856,6 +864,155 @@ fn compile(coarse: &Cage, mesh: &Cage, levels: u32, quality: u32, max_depth: usi
         }
     }
     samples.iter().all(Option::is_some).then_some(Plan { controls, samples })
+}
+
+// Match regular face-varying patches with linear boundaries. The patch depth is
+// chosen on the geometry cage, but the control points come from the UV chart.
+// The OpenSubdiv CPU evaluator fuses both the stencil and patch accumulations.
+pub(in crate::blend_bridge) fn project_linear_boundary_fvar<const N: usize>(
+    geometry: &Topology, faces: Vec<Vec<u32>>, coarse: &[[f32; N]], levels: u32, quality: u32,
+) -> Option<Vec<[f32; N]>> {
+    let charts = build_level0(faces, coarse.len(), true)?;
+    let mut valence = vec![0u32; geometry.indices.iter().copied().max()? as usize + 1];
+    for &v in &geometry.indices {
+        valence[v as usize] += 1;
+    }
+    let quality = quality as usize;
+    let depth = quality.min(levels as usize + 1);
+    let mut tables = Vec::with_capacity(depth + 1);
+    tables.push(charts);
+    for d in 0..depth {
+        tables.push(subdivide_uniform(&tables[d], true)?);
+    }
+    let mut controls: Vec<Vec<Option<[f32; N]>>> =
+        tables.iter().map(|table| vec![None; table.nv]).collect();
+    let per_corner = 4usize.checked_pow(levels - 1)?;
+    let span = 1u32.checked_shl(levels)?;
+    let inv_max = 1.0 / span as f32;
+    let side = span as usize + 1;
+    let mut samples = vec![None; side.checked_mul(side)?];
+    let mut out = Vec::with_capacity(geometry.indices.len().checked_mul(per_corner)?.checked_mul(4)?);
+    for (face, vertices) in geometry.faces().enumerate() {
+        samples.fill(None);
+        let fv: [u32; 4] = vertices.try_into().ok()?;
+        let extraordinary = fv.iter().enumerate().fold(0u8, |mask, (i, &v)| {
+            mask | (u8::from(valence[v as usize] != 4) << i)
+        });
+        for loop_index in 0..4 {
+            for ordinal in 0..per_corner {
+                let mut start = loop_index;
+                let (mut x, mut y) = corner_offset(start);
+                for step in (0..levels - 1).rev() {
+                    start = (start + ((ordinal >> (2 * step)) & 3) as u32) & 3;
+                    let (dx, dy) = corner_offset(start);
+                    (x, y) = (2 * x + dx, 2 * y + dy);
+                }
+                for pos in 0..4 {
+                     let (dx, dy) = corner_offset(start + pos);
+                     let sample = &mut samples[(y + dy) as usize * side + (x + dx) as usize];
+                     if let Some(value) = *sample {
+                         out.push(value);
+                         continue;
+                     }
+                     let (mut s, mut t) = ((x + dx) as f32 * inv_max, (y + dy) as f32 * inv_max);
+                    let (mut d, mut patch, mut irregular) = (0, face, extraordinary);
+                    while irregular != 0 && d < depth {
+                        let (cx, cy) = (usize::from(s >= 0.5), usize::from(t >= 0.5));
+                        let k = [0, 1, 3, 2][2 * cy + cx];
+                        (s, t) = (2.0 * s - cx as f32, 2.0 * t - cy as f32);
+                        patch = tables[d].child_face_offsets[patch] + k;
+                        irregular &= 1 << k;
+                        d += 1;
+                    }
+                     if irregular != 0 && (s == 0.0 || s == 1.0) && (t == 0.0 || t == 1.0) {
+                         let corner = [0, 1, 3, 2][2 * usize::from(t == 1.0) + usize::from(s == 1.0)];
+                         let vertex = tables[d].faces[patch][corner] as usize;
+                         if irregular & (1 << corner) != 0
+                             && tables[d].vert_faces[vertex].len() == 2
+                             && tables[d].vert_edges[vertex].len() == 3
+                         {
+                             // A Gregory endpoint on a pinned UV boundary returns the
+                             // authored corner, not the weight of a mirrored B-spline.
+                             let value = *coarse.get(vertex)?;
+                             *sample = Some(value);
+                             out.push(value);
+                             continue;
+                         }
+                     }
+                     let (ids, boundary) = gather_boundary_patch(&tables[d], patch)?;
+                    let w = boundary_patch_weights(s, t, boundary);
+                    let mut value = [0.0; N];
+                    for (id, weight) in ids.into_iter().zip(w) {
+                        if weight == 0.0 { continue; }
+                        let id = id?;
+                        let control = controls[d][id].get_or_insert_with(|| {
+                            let st = &tables[d].stencils[id];
+                            let mut value = [0.0; N];
+                            for (&vertex, &weight) in st.ids.iter().zip(&st.w) {
+                                for (acc, component) in value.iter_mut().zip(coarse[vertex as usize]) {
+                                    *acc = weight.mul_add(component, *acc);
+                                }
+                            }
+                            value
+                        });
+                        for (acc, &component) in value.iter_mut().zip(control.iter()) {
+                            *acc = weight.mul_add(component, *acc);
+                        }
+                    }
+                    *sample = Some(value);
+                    out.push(value);
+                }
+            }
+        }
+    }
+    Some(out)
+}
+
+fn gather_boundary_patch(lvl: &Level, face: usize) -> Option<([Option<usize>; 16], u8)> {
+    let &[a, b, c, d] = lvl.faces[face].as_slice() else { return None; };
+    for v in [a, b, c, d] {
+        let vi = v as usize;
+        let f = lvl.vert_faces[vi].len();
+        let e = lvl.vert_edges[vi].len();
+        if !((f == 4 && e == 4) || (f <= 2 && e == f + 1)) { return None; }
+    }
+    let mut ids = [None; 16];
+    for (i, v) in [(5, a), (6, b), (10, c), (9, d)] {
+        ids[i] = Some(v as usize);
+    }
+    let mut boundary = 0;
+    for (side, (outer, inner, diagonal)) in [(1, 2, 0), (7, 11, 3), (14, 13, 15), (8, 4, 12)]
+        .into_iter().enumerate()
+    {
+        if let Some((next, k)) = opp_quad(lvl, face, side) {
+            ids[outer] = Some(lvl.faces[next][(k + 2) % 4] as usize);
+            ids[inner] = Some(lvl.faces[next][(k + 3) % 4] as usize);
+            if let Some((far, j)) = opp_quad(lvl, next, (k + 1) % 4) {
+                ids[diagonal] = Some(lvl.faces[far][(j + 3) % 4] as usize);
+            }
+        } else {
+            boundary |= 1 << side;
+        }
+    }
+    Some((ids, boundary))
+}
+
+fn boundary_patch_weights(s: f32, t: f32, boundary: u8) -> [f32; 16] {
+    let (ws, wt) = (eval_bspline_1d(s), eval_bspline_1d(t));
+    let mut weights = std::array::from_fn(|i| ws[i % 4] * wt[i / 4]);
+    for (side, (from, to, subtract, step)) in [(0, 4, 8, 1), (3, 2, 1, 4), (12, 8, 4, 1), (0, 1, 2, 4)]
+        .into_iter().enumerate()
+    {
+        if boundary & (1 << side) == 0 { continue; }
+        for i in 0..4 {
+            let i = i * step;
+            let w = weights[from + i];
+            weights[subtract + i] -= w;
+            weights[to + i] += 2.0 * w;
+            weights[from + i] = 0.0;
+        }
+    }
+    weights
 }
 
 struct PlanKey {

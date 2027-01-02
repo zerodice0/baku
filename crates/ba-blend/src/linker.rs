@@ -1455,15 +1455,14 @@ impl<'a> Plan<'a> {
                     compatible_type(self.file.dna(), dna, b.sdna, &mut checked)?
                 };
                 let reloc = self.reloc.get(&i).filter(|reloc| !reloc.is_empty());
-                let clear_seed = node_identifier_padding(self.file.dna(), dna, b.sdna, sdna);
-                if i != owner && reloc.is_none() && clear_seed.is_none() {
+                let layout = library_layout(self.file.dna(), dna, b.sdna, sdna);
+                if i != owner && reloc.is_none() && layout == LibraryLayout::Identical {
                     let payload = self.file.shared_payload_at(i)
                         .ok_or(Error::Invalid("missing library data payload"))?;
                     out.emit(b.code, map[&i], sdna, b.count, payload)?;
                     continue;
                 }
                 let mut payload = self.file.payload(b).to_vec();
-                clear_node_identifier_padding(dna, sdna, &mut payload, clear_seed)?;
                 if let Some(reloc) = reloc {
                     for &(offset, dest) in reloc {
                         let addr = match dest {
@@ -1480,6 +1479,7 @@ impl<'a> Plan<'a> {
                         );
                     }
                 }
+                layout.convert(dna, sdna, &mut payload)?;
                 if i == owner {
                     let source = self.name(owner)?;
                     let name = if library == 0 {
@@ -2262,22 +2262,38 @@ pub(crate) fn compatible_type(
         return Ok(target);
     }
     let other = dst.structure(target).unwrap();
-    if st.size != other.size || st.fields.len() != other.fields.len() {
-        return Err(Error::Invalid("incompatible SDNA"));
+    let layout = library_layout(src, dst, sdna, target);
+    let remove = if let LibraryLayout::RemoveAssetWebpage(offset) = layout { Some(offset) } else { None };
+    let insert = if let LibraryLayout::InsertAssetWebpage(offset) = layout { Some(offset) } else { None };
+    if st.size + 8 * usize::from(insert.is_some()) != other.size + 8 * usize::from(remove.is_some())
+        || st.fields.len() + usize::from(insert.is_some()) != other.fields.len() + usize::from(remove.is_some())
+    {
+        return Err(Error::IncompatibleSdnaField {
+            structure: st.name.clone(),
+            source_member: format!("{} bytes", st.size),
+            destination_member: format!("{} bytes", other.size),
+        });
     }
-    let seed_padding = node_identifier_padding(src, dst, sdna, target);
-    for (a, b) in st.fields.iter().zip(&other.fields) {
-        if a.offset == b.offset && seed_padding == Some(a.offset) {
+    let source = st.fields.iter().filter(|field| remove != Some(field.offset));
+    let destination = other.fields.iter().filter(|field| insert != Some(field.offset));
+    for (a, b) in source.zip(destination) {
+        if a.offset == b.offset && layout == LibraryLayout::NodeIdentifierPadding(a.offset) {
             continue;
         }
-        if a.offset != b.offset
+        let source_offset = a.offset - 8 * usize::from(remove.is_some_and(|offset| a.offset > offset));
+        let destination_offset = b.offset - 8 * usize::from(insert.is_some_and(|offset| b.offset > offset));
+        if source_offset != destination_offset
             || a.size != b.size
             || a.count != b.count
             || a.pointer != b.pointer
             || src.field_name(a) != dst.field_name(b)
             || src.type_name(a.ty) != dst.type_name(b.ty)
         {
-            return Err(Error::Invalid("incompatible SDNA field"));
+            return Err(Error::IncompatibleSdnaField {
+                structure: st.name.clone(),
+                source_member: src.field_name(a).to_owned(),
+                destination_member: dst.field_name(b).to_owned(),
+            });
         }
         if !a.pointer
             && let Some(sub) = src.find(src.type_name(a.ty))
@@ -2311,17 +2327,81 @@ fn node_identifier_padding(src: &Dna, dst: &Dna, source: usize, target: usize) -
     }
 }
 
-fn clear_node_identifier_padding(
-    dna: &Dna, sdna: usize, payload: &mut [u8], offset: Option<usize>,
-) -> Result<()> {
-    if let Some(offset) = offset {
-        let size = dna.structure(sdna).unwrap().size;
-        for row in payload.chunks_exact_mut(size) {
-            row.get_mut(offset..offset + 4)
-                .ok_or(Error::Invalid("invalid node identifier field"))?.fill(0);
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LibraryLayout {
+    Identical,
+    NodeIdentifierPadding(usize),
+    InsertAssetWebpage(usize),
+    RemoveAssetWebpage(usize),
+}
+
+fn library_layout(src: &Dna, dst: &Dna, source: usize, target: usize) -> LibraryLayout {
+    match src.structure(source).map(|st| st.name.as_str()) {
+        Some("bNodeTree") => node_identifier_padding(src, dst, source, target)
+            .map_or(LibraryLayout::Identical, LibraryLayout::NodeIdentifierPadding),
+        Some("AssetMetaData") => {
+            let webpage = |dna: &Dna, ty| dna.field(ty, "webpage")
+                .filter(|f| f.pointer && f.size == 8 && f.count == 1 && dna.type_name(f.ty) == "char")
+                .map(|f| f.offset);
+            match (webpage(src, source), webpage(dst, target)) {
+                (Some(offset), None) => LibraryLayout::RemoveAssetWebpage(offset),
+                (None, Some(offset)) => LibraryLayout::InsertAssetWebpage(offset),
+                _ => LibraryLayout::Identical,
+            }
         }
+        _ => LibraryLayout::Identical,
     }
-    Ok(())
+}
+
+impl LibraryLayout {
+    fn convert(self, dst: &Dna, ty: usize, payload: &mut Vec<u8>) -> Result<()> {
+        if self == Self::Identical { return Ok(()); }
+        let size = dst.structure(ty).unwrap().size;
+        let source_size = match self {
+            Self::InsertAssetWebpage(_) => size - 8,
+            Self::RemoveAssetWebpage(_) => size + 8,
+            _ => size,
+        };
+        if !payload.len().is_multiple_of(source_size) {
+            return Err(Error::Invalid("incompatible SDNA payload size"));
+        }
+        let count = payload.len() / source_size;
+        match self {
+            Self::NodeIdentifierPadding(offset) => {
+                for row in payload.chunks_exact_mut(size) {
+                    row[offset..offset + 4].fill(0);
+                }
+            }
+            Self::InsertAssetWebpage(offset) => {
+                payload.resize(count * size, 0);
+                for row in (0..count).rev() {
+                    let src = row * source_size;
+                    let dst = row * size;
+                    payload.copy_within(src + offset..src + source_size, dst + offset + 8);
+                    payload.copy_within(src..src + offset, dst);
+                    payload[dst + offset..dst + offset + 8].fill(0);
+                }
+            }
+            Self::RemoveAssetWebpage(offset) => {
+                for row in 0..count {
+                    let src = row * source_size;
+                    let dst = row * size;
+                    payload.copy_within(src..src + offset, dst);
+                    payload.copy_within(src + offset + 8..src + source_size, dst + offset);
+                }
+                payload.truncate(count * size);
+            }
+            Self::Identical => {}
+        }
+        Ok(())
+    }
+}
+
+// Preferences also copy typed records between independent SDNA tables.
+pub(crate) fn convert_compatible_payload(
+    src: &Dna, dst: &Dna, source: usize, target: usize, payload: &mut Vec<u8>,
+) -> Result<()> {
+    library_layout(src, dst, source, target).convert(dst, target, payload)
 }
 
 fn read_ptr(bytes: &[u8], _width: usize, _e: Endian) -> u64 {
@@ -3073,8 +3153,6 @@ pub fn reload_libraries_with(
                 } else {
                     compatible_type(source.dna(), dna, b.sdna, &mut checked)?
                 };
-                clear_node_identifier_padding(dna, sdna, &mut payload,
-                    node_identifier_padding(source.dna(), dna, b.sdna, sdna))?;
                 if let Some(reloc) = plan.reloc.get(&i) {
                     for &(offset, dest) in reloc {
                         let addr = match dest {
@@ -3091,6 +3169,7 @@ pub fn reload_libraries_with(
                         );
                     }
                 }
+                convert_compatible_payload(source.dna(), dna, b.sdna, sdna, &mut payload)?;
                 if i == src_owner {
                     let src_name = plan.name(src_owner)?;
                     write_text_field(dna, sdna, &mut payload, "id.name", src_name)?;
@@ -3228,8 +3307,6 @@ pub fn reload_libraries_with(
                 let owner_sdna =
                     compatible_type(source.dna(), dna, owner_block.sdna, &mut checked)?;
                 let mut owner_payload = source.payload(owner_block).to_vec();
-                clear_node_identifier_padding(dna, owner_sdna, &mut owner_payload,
-                    node_identifier_padding(source.dna(), dna, owner_block.sdna, owner_sdna))?;
                 if let Some(reloc) = plan.reloc.get(&src_owner) {
                     for &(offset, dest) in reloc {
                         let addr = match dest {
@@ -3246,6 +3323,8 @@ pub fn reload_libraries_with(
                         );
                     }
                 }
+
+                convert_compatible_payload(source.dna(), dna, owner_block.sdna, owner_sdna, &mut owner_payload)?;
 
                 // Preserve existing local override ID name if present.
                 let local_name = existing
@@ -3589,8 +3668,6 @@ pub fn reload_libraries_with(
                     } else {
                         compatible_type(source.dna(), dna, b.sdna, &mut checked)?
                     };
-                    clear_node_identifier_padding(dna, sdna, &mut payload,
-                        node_identifier_padding(source.dna(), dna, b.sdna, sdna))?;
                     if let Some(reloc) = plan.reloc.get(&d) {
                         for &(offset, dest) in reloc {
                             let addr = match dest {
@@ -3607,6 +3684,7 @@ pub fn reload_libraries_with(
                             );
                         }
                     }
+                    convert_compatible_payload(source.dna(), dna, b.sdna, sdna, &mut payload)?;
                     emit_block(
                         out,
                         b.code,

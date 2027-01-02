@@ -38,7 +38,7 @@ function __bl5_has(value, name) {
 }
 
 function __bl5_sequencer(C) {
-  const scene = C.scene;
+  const scene = C.sequencer_scene ?? C.scene;
   return scene ? scene.sequence_editor : null;
 }
 
@@ -99,10 +99,8 @@ function __bl5_animated_properties(strip) {
 const __BL5_FLOAT_MAX = 1.7976931348623157e308;
 
 /* An operator that reports ERROR: bpy.ops raises RuntimeError with the report's message. */
-function __bl5_report_error(message, cancelled = false) {
-  const error = new Error(message);
-  if (cancelled) error.code = "OPERATOR_CANCELLED_WITH_REPORT";
-  throw error;
+function __bl5_report_error(message) {
+  throw new Error(message);
 }
 
 /* Python's str() for the values a custom property holds, with the property's own type deciding
@@ -616,7 +614,7 @@ __bl_register("sequencer.fades_add", {
 
     let strips = __bl5_selected_strips(C);
     if (strips.length === 0) {
-      __bl5_report_error("No strips selected", true);
+      return __bl_cancel_with_report("No strips selected");
     }
 
     if (p.type === "CURSOR_TO" || p.type === "CURSOR_FROM") {
@@ -624,7 +622,7 @@ __bl_register("sequencer.fades_add", {
         return strip.left_handle < scene.frame_current && scene.frame_current < strip.right_handle;
       });
       if (strips.length === 0) {
-        __bl5_report_error("Current frame not within strip framerange", true);
+        return __bl_cancel_with_report("Current frame not within strip framerange");
       }
     }
 

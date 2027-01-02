@@ -697,9 +697,8 @@ impl NativeEngine {
                     m.transform_point3(Vec3::from_array(b.arm_tail)),
                 );
                 let pre = Mat3::from_cols_array_2d(&b.bone_mat);
-                let (local_head, local_tail, pre) = if let Some((tail_parent, rot_parent)) = parent
-                {
-                    let inverse: Mat3 = rot_parent;
+                let (local_head, local_tail, pre) = if let Some((tail_parent, inverse, _, _)) = parent {
+                    let inverse: Mat3 = inverse;
                     (
                         inverse * (head - tail_parent),
                         inverse * (tail - tail_parent),
@@ -708,13 +707,21 @@ impl NativeEngine {
                 } else {
                     (head, tail, rot3 * pre)
                 };
-                let zero = vec_roll_to_mat3(local_tail - local_head, 0.).transpose();
-                let relative = zero * pre;
+                let direction = local_tail - local_head;
+                let zero = Mat3::from_cols_array(&Self::bone_rest_matrix(direction.to_array(), 0.0));
+                let relative = zero.inverse() * pre;
                 let roll = relative.z_axis.x.atan2(relative.z_axis.z);
-                let local = vec_roll_to_mat3(local_tail - local_head, roll);
-                let mut world =
-                    Mat4::from_mat3(parent.map_or(local, |(_, inv)| inv.transpose() * local));
-                world.w_axis = head.extend(1.);
+                let local = Mat3::from_cols_array(&Self::bone_rest_matrix(direction.to_array(), roll));
+                let length = direction.length();
+                let mut offset = local_head;
+                let mut world = Mat4::from_mat3(local);
+                if let Some((_, _, parent_world, parent_length)) = parent {
+                    offset.y += parent_length;
+                    world.w_axis = offset.extend(1.0);
+                    world = ba_anim::rig::matrix::mul_m4_m4m4(parent_world, world);
+                } else {
+                    world.w_axis = offset.extend(1.0);
+                }
                 let (_, world_roll) = axis_roll(Mat3::from_mat4(world), None);
                 let props = ["rad_head", "rad_tail", "dist", "xwidth", "zwidth"]
                     .map(|f| (f, e.value(key).map(|b| b.float(f) * scale)));
@@ -731,15 +738,16 @@ impl NativeEngine {
                 }
                 e.floats(key, "roll", &[roll])?;
                 e.floats(key, "arm_roll", &[world_roll])?;
-                e.floats(key, "length", &[(local_tail - local_head).length()])?;
+                e.floats(key, "length", &[length])?;
                 e.floats(key, "bone_mat", &local.to_cols_array())?;
                 e.floats(key, "arm_mat", &world.to_cols_array())?;
-                pending.extend(
-                    b.children
-                        .iter()
-                        .copied()
-                        .map(|j| (j, Some((tail, Mat3::from_mat4(world).transpose())))),
-                );
+                if !b.children.is_empty() {
+                    let inverse = ba_anim::rig::matrix::invert_m4_m4(world)
+                        .ok_or_else(|| ShimError::invalid("singular armature bone matrix"))?;
+                    pending.extend(b.children.iter().map(|&j| {
+                        (j, Some((tail, Mat3::from_mat4(inverse), world, length)))
+                    }));
+                }
             }
             Ok(())
         })

@@ -245,13 +245,8 @@ impl NativeEngine {
         let clear_parents = flags & 32 != 0;
         let current = flags & 64 != 0;
         let clean = flags & 128 != 0;
-        if clear_parents && !visual && bake_object {
-            return Err(ShimError::unsupported(
-                "clearing parents during NLA bake requires visual_keying",
-            ));
-        }
         let original = (self.frame(), self.subframe());
-        let mut seek = visual || bake_pose;
+        let mut seek = visual || bake_pose || (clear_parents && bake_object);
         let mut plan = Vec::new();
         for &object in objects {
             let raw = self.value(object)?;
@@ -329,7 +324,7 @@ impl NativeEngine {
                     } else {
                         Vec::new()
                     };
-                    let parent = if visual && !clear_parents {
+                    let parent = if bake_object && (visual || clear_parents) {
                         self.ptr(*object, "parent")?
                     } else {
                         None
@@ -344,7 +339,7 @@ impl NativeEngine {
                             String::new()
                         };
                         let mut values = Vec::new();
-                        if !visual {
+                        if !visual && !(clear_parents && subject.bone.is_none()) {
                             for (i, path) in ["location", rotation_path(subject.mode), "scale"]
                                 .into_iter()
                                 .enumerate()
@@ -400,29 +395,28 @@ impl NativeEngine {
                         ba_anim::action::Values::new()
                     };
                     for (subject, (prefix, raw_values)) in subjects.iter_mut().zip(raw_channels) {
-                        let matrix = if visual {
-                            if let Some(index) = subject.bone {
-                                Some(
-                                    rig.as_ref()
-                                        .unwrap()
-                                        .pose()
-                                        .bone_local(index, &pose, pose[index])
-                                        .map_err(|e| ShimError::value(e.to_string()))?,
-                                )
+                        let matrix = if let Some(index) = subject.bone {
+                            if visual {
+                                Some(rig.as_ref().unwrap().pose().bone_local(index, &pose, pose[index])
+                                    .map_err(|e| ShimError::value(e.to_string()))?)
                             } else {
-                                let world = from_json(self.get_json(*object, "matrix_world")?)?;
-                                if let Some(parent) = parent {
-                                    let parent_inv = self.value(*object)?.floats::<16>("parentinv");
-                                    let parent = from_json(self.get_json(parent, "matrix_world")?)?;
-                                    let parent_inv = if parent_inv == [0.; 16] {
-                                        Mat4::IDENTITY
-                                    } else {
-                                        Mat4::from_cols_array(&parent_inv)
-                                    };
-                                    Some(inverse(parent * parent_inv)? * world)
-                                } else {
-                                    Some(world)
-                                }
+                                None
+                            }
+                        } else if visual {
+                            let world = from_json(self.get_json(*object, "matrix_world")?)?;
+                            if !clear_parents && let Some(parent) = parent {
+                                let parent = from_json(self.get_json(parent, "matrix_world")?)?;
+                                Some(inverse(parent)? * world)
+                            } else {
+                                Some(world)
+                            }
+                        } else if clear_parents {
+                            let basis = from_json(self.get_json(*object, "matrix_basis")?)?;
+                            if let Some(parent) = parent {
+                                let parent = from_json(self.get_json(parent, "matrix_world")?)?;
+                                Some(parent * basis)
+                            } else {
+                                Some(basis)
                             }
                         } else {
                             None
@@ -500,7 +494,7 @@ impl NativeEngine {
                 for (path, keys) in &mut subject.channels {
                     let custom = path.starts_with('[');
                     let mut keys = std::mem::take(keys);
-                    if clean && !custom {
+                    if clean {
                         clean_keys(&mut keys);
                     }
                     if new_action.is_some() {

@@ -49,6 +49,8 @@ pub type Result<T> = std::result::Result<T, Error>;
 pub enum Error {
     #[error("invalid blend: {0}")]
     Invalid(&'static str),
+    #[error("invalid blend: incompatible SDNA {structure}: source member {source_member}, destination member {destination_member}")]
+    IncompatibleSdnaField { structure: String, source_member: String, destination_member: String },
     #[error("linked library '{path}': {source}")]
     LinkedLibrary { path: String, source: Box<Error> },
     #[error(transparent)]

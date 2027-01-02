@@ -1,5 +1,4 @@
 use super::{DMat3, DVec3, EulerRot, Handle, NativeEngine, ShimError};
-use ba_anim::rig::matrix::{invert_m4_m4, mul_m4_m4m4};
 use ba_protocol::{CommandError, ErrorCode};
 use glam::{Mat4, Vec3};
 use std::collections::HashMap;
@@ -15,6 +14,42 @@ pub(super) fn euler_order(order: &str) -> Option<EulerRot> {
         "ZYX" => EulerRot::ZYX,
         _ => return None,
     })
+}
+
+// The stock add-on uses Python mathutils, not Blender's SIMD rig matrix helpers.
+// Matrix @ Matrix rounds products to float, then sums them in double precision.
+fn mathutils_mul(a: Mat4, b: Mat4) -> Mat4 {
+    let a = a.to_cols_array_2d();
+    let b = b.to_cols_array_2d();
+    Mat4::from_cols_array_2d(&std::array::from_fn(|col| {
+        std::array::from_fn(|row| {
+            (f64::from(a[0][row] * b[col][0]) + f64::from(a[1][row] * b[col][1])
+                + f64::from(a[2][row] * b[col][2]) + f64::from(a[3][row] * b[col][3])) as f32
+        })
+    }))
+}
+
+// Matrix.inverted() divides the scalar adjugate by the scalar determinant.
+fn mathutils_inverse(matrix: Mat4) -> Option<Mat4> {
+    const OTHER: [[usize; 3]; 4] = [[1, 2, 3], [0, 2, 3], [0, 1, 3], [0, 1, 2]];
+    let m = matrix.to_cols_array_2d();
+    let adj: [[f32; 4]; 4] = std::array::from_fn(|col| {
+        std::array::from_fn(|row| {
+            let [i, j, k] = OTHER[row];
+            let [x, y, z] = OTHER[col];
+            let minor = m[i][x] * (m[j][y] * m[k][z] - m[k][y] * m[j][z])
+                - m[i][y] * (m[j][x] * m[k][z] - m[k][x] * m[j][z])
+                + m[i][z] * (m[j][x] * m[k][y] - m[k][x] * m[j][y]);
+            if (col + row) % 2 == 0 { minor } else { -minor }
+        })
+    });
+    let det = m[0][0] * adj[0][0] + m[0][1] * adj[1][0]
+        + m[0][2] * adj[2][0] + m[0][3] * adj[3][0];
+    if det == 0.0 || !det.is_finite() {
+        return None;
+    }
+    let inverse = Mat4::from_cols_array_2d(&adj.map(|column| column.map(|v| v / det)));
+    inverse.is_finite().then_some(inverse)
 }
 
 pub(super) fn compatible_euler(matrix: DMat3, order: EulerRot, prev: DVec3) -> DVec3 {
@@ -212,7 +247,7 @@ pub(super) fn write(
             head: Vec3::from_array(head),
             tail: Vec3::from_array(tail),
             rest,
-            inverse_rest: invert_m4_m4(rest).ok_or_else(|| invalid("Singular BVH bone rest matrix"))?,
+            inverse_rest: mathutils_inverse(rest).ok_or_else(|| invalid("Singular BVH bone rest matrix"))?,
             order,
             rotation,
             skip_position: parent.is_some() && (connected || options.root_transform_only),
@@ -284,15 +319,15 @@ pub(super) fn write(
                 .ok_or_else(|| invalid("Missing evaluated pose bone"))?;
             let transform = if let Some(parent) = b.parent {
                 let parent = &bones[parent];
-                let inverse_pose = invert_m4_m4(poses[parent.name.as_str()])
+                let inverse_pose = mathutils_inverse(poses[parent.name.as_str()])
                     .ok_or_else(|| invalid("Singular BVH parent pose matrix"))?;
-                mul_m4_m4m4(mul_m4_m4m4(parent.rest, inverse_pose), p)
+                mathutils_mul(mathutils_mul(parent.rest, inverse_pose), p)
             } else {
                 p
             };
-            let transform = mul_m4_m4m4(transform, b.inverse_rest);
-            let transform = mul_m4_m4m4(
-                mul_m4_m4m4(Mat4::from_translation(-b.head), transform),
+            let transform = mathutils_mul(transform, b.inverse_rest);
+            let transform = mathutils_mul(
+                mathutils_mul(Mat4::from_translation(-b.head), transform),
                 Mat4::from_translation(b.head),
             );
             if !b.skip_position {

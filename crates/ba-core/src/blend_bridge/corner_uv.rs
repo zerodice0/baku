@@ -340,8 +340,6 @@ fn subsurf_fvar<const N: usize>(
     let corner_sharpness: Vec<_> = if point_creases.is_empty() { Vec::new() } else {
         fvar_v3d.iter().map(|&v| sharpness(point_creases.get(v as usize).copied().unwrap_or(0.0))).collect()
     };
-    let orig_vals = cur_vals.clone();
-    let mut cur_offsets = src.face_offsets.clone();
 
     // Pin disconnected fans (bow-ties) and, for uv_smooth in 2..=3, 3D vertices
     // where >= 3 UV charts meet (junctions / darts).
@@ -356,7 +354,7 @@ fn subsurf_fvar<const N: usize>(
             i
         }
         let mut halves: HashMap<(u32, u32), usize> = HashMap::new();
-        for pair in cur_offsets.windows(2) {
+        for pair in src.face_offsets.windows(2) {
             let start = pair[0] as usize;
             let face = &cur_indices[start..pair[1] as usize];
             let m = face.len();
@@ -381,7 +379,35 @@ fn subsurf_fvar<const N: usize>(
                 pins[fv as usize] = true;
             }
         }
+        if uv_smooth == 4 && point_creases.iter().all(|&crease| crease == 0.0)
+            && edge3d_info.values().all(|&(count, balance)| count == 2 && balance == 0)
+            && src.face_offsets.windows(2).all(|pair| pair[1] - pair[0] == 4)
+        {
+            // A single authored value can belong to several disconnected UV
+            // fans. They share the value, not the patch's control topology.
+            let mut split = HashMap::new();
+            let faces = cur_indices.chunks_exact(4).enumerate().map(|(face, corners)| {
+                corners.iter().enumerate().map(|(i, &fv)| {
+                    if !pins[fv as usize] { return fv; }
+                    let fan = root(&mut parent, face * 4 + i);
+                    if seen[fv as usize] == Some(fan) { return fv; }
+                    *split.entry((fv, fan)).or_insert_with(|| {
+                        let id = cur_vals.len() as u32;
+                        cur_vals.push(cur_vals[fv as usize]);
+                        id
+                    })
+                }).collect()
+            }).collect();
+            if let Some(values) = super::eval::osd_limit::project_linear_boundary_fvar(
+                src, faces, &cur_vals, levels, quality,
+            ) {
+                return Ok(values);
+            }
+            cur_vals.truncate(orig_fv);
+        }
     }
+    let orig_vals = cur_vals.clone();
+    let mut cur_offsets = src.face_offsets.clone();
     if matches!(uv_smooth, 2 | 3) {
         for (fv, &v3d) in fvar_v3d.iter().enumerate() {
             if v3d_charts.get(&v3d).copied().unwrap_or(0) >= 3 {

@@ -10,7 +10,7 @@ use crate::native_assets_ops::files::{FileHost, Output};
 use crate::native_script_ops::HostIoCall;
 use ba_core::dom::{Handle, Kind, NativeEngine, ShimError, file_phase};
 use ba_protocol::{CommandError, ErrorCode};
-use glam::{DMat3, DMat4, DQuat, DVec3, EulerRot, Mat3, Vec3};
+use glam::{DMat3, DMat4, DQuat, DVec3, EulerRot, Mat3, Mat4, Quat, Vec3};
 #[cfg(feature = "script")]
 use serde_json::Value;
 use serde_json::json;
@@ -308,10 +308,6 @@ struct ImportOptions<'a> {
     extend_scene: bool,
 }
 
-fn bone_orientation(vector: Vec3) -> Mat3 {
-    Mat3::from_cols_array(&NativeEngine::bone_rest_matrix(vector.to_array(), 0.0))
-}
-
 /// Import BVH text directly into `engine` as a rigged, animated Armature.
 #[allow(clippy::too_many_arguments)]
 pub fn import_bvh_str(
@@ -361,8 +357,6 @@ fn import_clip(engine: &mut NativeEngine, text: &str, name: &str, options: Impor
     let _prepare_phase = file_phase("bvh.prepare");
     let axis = axis_conversion(options.forward, options.up)
         .map_err(|e| CommandError::new(ErrorCode::ValidationError, e))?;
-    let (x, y, z) = DQuat::from_mat4(&axis).to_euler(EulerRot::XYZ);
-    let convert = Mat3::from_euler(EulerRot::XYZ, x as f32, y as f32, z as f32);
     if !options.scale.is_finite() || options.scale <= 0.0 {
         return Err(CommandError::new(ErrorCode::ValidationError, "BVH requires a positive global scale"));
     }
@@ -453,18 +447,17 @@ fn import_clip(engine: &mut NativeEngine, text: &str, name: &str, options: Impor
                 if connected {
                     source_head = tails[node.parent.unwrap()];
                 }
-                let head = convert * source_head;
-                let tail = convert * source_tail;
-                let original = bone_orientation(source_tail - source_head);
-                let relative = bone_orientation(tail - head).transpose() * convert * original;
-                let roll = relative.z_axis.x.atan2(relative.z_axis.z);
-                let bone = engine.create_bone_with_roll(data, &node.name, head.to_array(), tail.to_array(),
-                    node.parent.map(|p| bones[p]), roll)?;
+                let bone = engine.create_bone_with_roll(
+                    data, &node.name, source_head.to_array(), source_tail.to_array(),
+                    node.parent.map(|p| bones[p]), 0.0,
+                )?;
                 if connected {
                     engine.set_edit_bone_use_connect(bone, true)?;
                 }
                 bones.push(bone);
-                rest.push(original.as_dmat3());
+                rest.push(Mat3::from_mat4(Mat4::from_cols_array(
+                    &engine.value(bone)?.floats("arm_mat"),
+                )).as_dmat3());
             }
             let pose = engine.ensure_object_pose(object)?.ok_or_else(|| ShimError::missing("missing BVH pose"))?;
             let channels = engine.collection_items(pose, "bones")?;
@@ -537,6 +530,13 @@ fn import_clip(engine: &mut NativeEngine, text: &str, name: &str, options: Impor
                 let _phase = file_phase("bvh.groups");
                 engine.action_channelbag_append_sampled_groups(bag, &groups, true)?;
             }
+            // Blender keys the source-space bones, then assigns the axis matrix
+            // to an Euler object and applies its rotation. The f32 quaternion
+            // round-trip matters even for a right angle.
+            let orientation = Mat3::from_quat(Quat::from_mat3(&Mat3::from_mat4(axis.as_mat4())));
+            let [x, y, z] = ba_anim::constraints::rotation_matrix_to_euler(orientation, 1, None);
+            let rotation = Mat3::from_euler(EulerRot::ZYX, z, y, x);
+            engine.api_armature_transform(data, Mat4::from_mat3(rotation))?;
             engine.select(&[object], Some(object))?;
             vec![engine.value(object)?.id_name().to_owned()]
         };

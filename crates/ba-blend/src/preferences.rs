@@ -218,7 +218,12 @@ impl UserPreferences {
                 record.bytes[offset..end].copy_from_slice(&mapped.to_le_bytes()[..source.header.pointer_size]);
             }
             if record.header.sdna != 0 {
-                record.header.sdna = compatible_type(&source.dna,&self.dna,record.header.sdna,&mut checked)?;
+                let source_sdna = record.header.sdna;
+                let target_sdna = compatible_type(&source.dna, &self.dna, source_sdna, &mut checked)?;
+                crate::linker::convert_compatible_payload(
+                    &source.dna, &self.dna, source_sdna, target_sdna, &mut record.bytes)?;
+                record.header.sdna = target_sdna;
+                record.header.len = record.bytes.len();
             }
             record.header.old = addresses[&addr];
             self.order.push(record.header.old);

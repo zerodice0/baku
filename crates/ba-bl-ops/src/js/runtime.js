@@ -326,7 +326,11 @@ function __bl_poll(id, C, D, override_) {
   return !!impl.poll(ctx, D);
 }
 
-function __bl_call(id, C, D, kwargs, override_) {
+function __bl_cancel_with_report(message) {
+  return { cancelled_report: message };
+}
+
+function __bl_call(id, C, D, kwargs, override_, keep_cancelled) {
   const impl = __bl_impls.get(id);
   if (impl === undefined) {
     throw new Error("bl_ops: '" + id + "' is not registered");
@@ -358,18 +362,26 @@ function __bl_call(id, C, D, kwargs, override_) {
   const ctx = __bl_context(C, override_);
   const active = spec.object_mode && ctx === C && __bl_active(C);
   const mode = active && active.mode;
+  let status;
   if (!__bl_switchable(mode) || !active.visible_get() || !__bl_bpy_().ops.object.mode_set.poll()) {
-    return __bl_execute(id, impl, ctx, D, props, given);
+    status = __bl_execute(id, impl, ctx, D, props, given);
+  } else {
+    const uid = active.session_uid;
+    const set = mode => __bl_bpy_().ops.object.mode_set({mode, toggle: false});
+    try {
+      set("OBJECT");
+      status = __bl_execute(id, impl, __bl_context(C, override_), D, props, given);
+    } finally {
+      const current = __bl_active(C);
+      if (current && current.session_uid === uid && current.mode === "OBJECT" && __bl_bpy_().ops.object.mode_set.poll()) set(mode);
+    }
   }
-  const uid = active.session_uid;
-  const set = mode => __bl_bpy_().ops.object.mode_set({mode, toggle: false});
-  try {
-    set("OBJECT");
-    return __bl_execute(id, impl, __bl_context(C, override_), D, props, given);
-  } finally {
-    const current = __bl_active(C);
-    if (current && current.session_uid === uid && current.mode === "OBJECT" && __bl_bpy_().ops.object.mode_set.poll()) set(mode);
+  const report = status.cancelled_report;
+  if (report !== undefined) {
+    keep_cancelled?.();
+    throw new Error(report);
   }
+  return status;
 }
 
 function __bl_execute(id, impl, ctx, D, props, given) {

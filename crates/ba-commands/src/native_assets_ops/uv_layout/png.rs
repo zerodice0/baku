@@ -264,12 +264,10 @@ impl Canvas {
     /// final rename.
     fn save(&mut self, path: &Path) -> Result<()> {
         for pixel in self.pixels.as_chunks_mut::<4>().0 {
-            let alpha = f64::from(pixel[3]);
-            if alpha > 0.0 {
+            let alpha = u32::from(pixel[3]);
+            if alpha != 0 {
                 for channel in &mut pixel[..3] {
-                    let value = f64::from(*channel) / alpha * 255.0;
-                    let rounded = (value + 0.5).floor();
-                    *channel = if rounded >= 255.0 { 255 } else { rounded as u8 };
+                    *channel = ((u32::from(*channel) * 255 + alpha / 2) / alpha).min(255) as u8;
                 }
             } else {
                 pixel[..3].fill(0);

@@ -917,8 +917,8 @@ fn batch_five_operators_match_stock_blender() {
         case(
             "sequencer_polls_empty",
             None,
-            "with seq_ctx():\n    RESULT = [run_op(bpy.ops.sequencer.fades_add), run_op(bpy.ops.sequencer.fades_clear),\n              run_op(bpy.ops.sequencer.crossfade_sounds), run_op(bpy.ops.sequencer.split_multicam),\n              run_op(bpy.ops.sequencer.deinterlace_selected_movies)]",
-            "RESULT = [run(bpy.ops.sequencer.fades_add), run(bpy.ops.sequencer.fades_clear),\n  run(bpy.ops.sequencer.crossfade_sounds), run(bpy.ops.sequencer.split_multicam),\n  run(bpy.ops.sequencer.deinterlace_selected_movies)];",
+            "bpy.context.scene.sequence_editor_create()\nwith seq_ctx():\n    RESULT = [run_op(bpy.ops.sequencer.fades_add), run_op(bpy.ops.sequencer.fades_clear),\n              run_op(bpy.ops.sequencer.crossfade_sounds), run_op(bpy.ops.sequencer.split_multicam),\n              run_op(bpy.ops.sequencer.deinterlace_selected_movies)]",
+            "C.scene.sequence_editor_create();\nRESULT = [run(bpy.ops.sequencer.fades_add), run(bpy.ops.sequencer.fades_clear),\n  run(bpy.ops.sequencer.crossfade_sounds), run(bpy.ops.sequencer.split_multicam),\n  run(bpy.ops.sequencer.deinterlace_selected_movies)];",
         );
 
         // scene.freestyle_fill_range_by_selection: camera-space distances of selected meshes.
